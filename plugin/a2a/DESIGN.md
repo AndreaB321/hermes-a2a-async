@@ -220,9 +220,11 @@ result is always injected with the context of the profile whose pending
 record it is — never the process's launch profile. The follower runs one
 daemon thread per followed task (`SubscribeToTask`, resubscribe with backoff,
 GetTask fallback) plus one tick thread (rescan the pending dir, GetTask every
-pending task, retry refused injections). Exactly once: `_deliver` checks and
+pending task, retry refused injections). Records are keyed by peer, RPC URL and task id.
+Once per process run: `_deliver` checks and
 updates an in-memory delivered set and deletes the record under one lock, and
-stop takes the same lock, so stream + poll + reload cannot inject twice.
+stop takes the same lock, so stream + poll + reload cannot inject twice. A crash between an accepted
+injection and the tombstone rename delivers the result again after restart.
 Injection prefers the caller's `session_key` (captured like kanban's notify
 target); the `SessionSource`-shaped origin is used only when no key was
 captured. The injected text ends with a note that it is a remote agent's
@@ -234,19 +236,20 @@ without injection: the record is deleted and the task counted delivered.
 
 ## File transfer (`exchange.py`, same host only)
 
-All local agents run as one Unix user in one gateway process, so a file moves as a hard link
+All local agents run as one Unix user in one gateway process, so a file moves as a copy
 through one shared folder, `<root>/a2a_exchange/<context_id>/`. `<root>` is
 `get_default_hermes_root(home=get_hermes_home())`: it strips a `profiles/<name>` suffix, so the
 default profile and every named profile resolve the same folder. On the wire a file is a v1.0
 Part `{url: file://..., filename, mediaType, metadata: {size, sha256}}`.
 
-- **Sender** (`tools.py`): files are checked (regular, ≤100 MB, ≤10), refused for a non-loopback
+- **Sender** (`tools.py`): files are checked (regular, last component not a symlink, ≤100 MB, ≤10), refused for a non-loopback
   peer URL and again for a non-loopback RPC URL from the card, then staged as
-  `<context>/<message id>-<name>`. The context id is generated before staging.
+  `<context>/<message id>-<name>`. The context id is generated before staging; an unsafe one is refused before anything is written,
+  and staged copies are removed when the send is refused.
 - **Receiver** (`adapter._receive_files`): a part is accepted only when its path lies inside the
   exchange folder of the message's own context, every component below the exchange root opens
   with `O_NOFOLLOW` (no symlink, file or parent), the file is regular, and size and sha256 match.
-  It is linked (same inode re-checked) or copied (hashed while copied) into the receiving profile's
+  It is copied (hashed while copied) into the receiving profile's
   `cache/documents/`; the agent gets that path, never the sender's. Inline `raw` parts (within the
   1 MiB body cap) are saved there too. Refusals become `[file refused: <name>: <reason>]` notes.
 - **Results**: `[A2A_FILE] <path>` lines of the final reply and attachments sent during the turn
@@ -254,13 +257,13 @@ Part `{url: file://..., filename, mediaType, metadata: {size, sha256}}`.
   task of the context). The base adapter sends a turn's attachments after its final text, so while
   the turn runs `send()` holds the final reply until `on_processing_complete` (30 s backstop);
   outside a running turn it resolves at once as before. A result file is accepted only when its
-  realpath lies inside the task's own context folder; it is linked into `<context>/out/` and
+  realpath lies inside the task's own context folder; it is copied into `<context>/out/` and
   returned as a `files` artifact. Bare paths in an A2A reply stay text (`extract_local_files` is
   a no-op here).
 - **Caller**: the blocking reply and the follower (poll, stream artifacts, final Task) verify the
-  file parts with the receiver's checks and link them into `<profile home>/a2a_files/<context_id>/`.
+  file parts with the receiver's checks and copy them into `<profile home>/a2a_files/<context_id>/`.
 - **Clean-up**: files under the exchange root and `a2a_files/` whose later of mtime and ctime is
-  older than 7 days (a hard link keeps the original mtime; linking bumps ctime), on adapter start
+  older than 7 days, on adapter start
   and every 6 h from the follower tick.
 
 ## Persistence (survives compaction)
@@ -296,8 +299,16 @@ them (#11025 requirement). The `a2a_history` tool recalls them by context id.
   thread running the tool loop). The task's async row is read before its
   Future resolves, since the waiter thread releases it at once. It marks
   it CANCELED, and a final reply the turn still sends completes nothing (its
-  task id is no longer pending). A blocking task is marked CANCELED and its
-  reply dropped, but its turn is not stopped. The caller's follower injects a
+  task id is no longer pending). Every task of a context shares its gateway
+  session, so a blocking task's turn is stopped the same way only when that
+  task is the context's running one (its oldest pending task still waiting,
+  its reply not held for attachments), decided under the pending lock before
+  it is marked CANCELED. The runner's interrupt discards the events queued
+  behind that turn whatever `discard_pending` says, so the other pending
+  tasks of the context end FAILED at once, with a text naming the cancelled
+  task. A blocking task queued behind another one's turn is only marked
+  CANCELED and its waiter resolved: the running turn goes on, and its own
+  turn, if it still runs, completes nothing. The caller's follower injects a
   short "cancelled" note for a CANCELED result.
 - **DID / Ed25519 identity, OAuth2 scopes, x402 micropayments** (#14559
   bindu) — heavy, niche; revisit if there's real demand.
@@ -309,6 +320,10 @@ plugins/platforms/a2a/
 ├── __init__.py      # register(): platform adapter + client tools
 ├── adapter.py       # inbound A2A v1.0 server (stdlib http.server)
 ├── tools.py         # outbound client tools
+├── follower.py      # follows async tasks, injects their results
+├── exchange.py      # same-host file exchange
+├── ask.py           # side question on a running task (hermes/askTask)
+├── card_signature.py # Agent Card signing and verification
 ├── protocol.py      # Agent Card, JSON-RPC framing, task store, persistence
 ├── security.py      # auth/identity, injection filters, redaction, audit
 ├── DESIGN.md

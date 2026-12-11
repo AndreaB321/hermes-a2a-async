@@ -1,0 +1,181 @@
+From b93ff8b73175f7c56540082e0df19b174714e6dd Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 07:52:45 +0000
+Subject: [PATCH 21/22] docs(a2a): bring README, DESIGN and manifest in line
+ with the code
+
+Nine tools, files are copied not hard-linked, what the sender checks,
+when a2a_call falls back to blocking, delivery guarantee wording.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md   | 25 ++++++++++++++++---------
+ plugins/platforms/a2a/README.md   | 21 +++++++++++++--------
+ plugins/platforms/a2a/__init__.py |  2 +-
+ plugins/platforms/a2a/plugin.yaml |  4 ++--
+ plugins/platforms/a2a/tools.py    |  2 +-
+ 5 files changed, 33 insertions(+), 21 deletions(-)
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index 6c5553ecb7..2923d3f9b3 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -220,9 +220,11 @@ result is always injected with the context of the profile whose pending
+ record it is — never the process's launch profile. The follower runs one
+ daemon thread per followed task (`SubscribeToTask`, resubscribe with backoff,
+ GetTask fallback) plus one tick thread (rescan the pending dir, GetTask every
+-pending task, retry refused injections). Exactly once: `_deliver` checks and
++pending task, retry refused injections). Records are keyed by peer, RPC URL and task id.
++Once per process run: `_deliver` checks and
+ updates an in-memory delivered set and deletes the record under one lock, and
+-stop takes the same lock, so stream + poll + reload cannot inject twice.
++stop takes the same lock, so stream + poll + reload cannot inject twice. A crash between an accepted
++injection and the tombstone rename delivers the result again after restart.
+ Injection prefers the caller's `session_key` (captured like kanban's notify
+ target); the `SessionSource`-shaped origin is used only when no key was
+ captured. The injected text ends with a note that it is a remote agent's
+@@ -234,19 +236,20 @@ without injection: the record is deleted and the task counted delivered.
+ 
+ ## File transfer (`exchange.py`, same host only)
+ 
+-All local agents run as one Unix user in one gateway process, so a file moves as a hard link
++All local agents run as one Unix user in one gateway process, so a file moves as a copy
+ through one shared folder, `<root>/a2a_exchange/<context_id>/`. `<root>` is
+ `get_default_hermes_root(home=get_hermes_home())`: it strips a `profiles/<name>` suffix, so the
+ default profile and every named profile resolve the same folder. On the wire a file is a v1.0
+ Part `{url: file://..., filename, mediaType, metadata: {size, sha256}}`.
+ 
+-- **Sender** (`tools.py`): files are checked (regular, ≤100 MB, ≤10), refused for a non-loopback
++- **Sender** (`tools.py`): files are checked (regular, last component not a symlink, ≤100 MB, ≤10), refused for a non-loopback
+   peer URL and again for a non-loopback RPC URL from the card, then staged as
+-  `<context>/<message id>-<name>`. The context id is generated before staging.
++  `<context>/<message id>-<name>`. The context id is generated before staging; an unsafe one is refused before anything is written,
++  and staged copies are removed when the send is refused.
+ - **Receiver** (`adapter._receive_files`): a part is accepted only when its path lies inside the
+   exchange folder of the message's own context, every component below the exchange root opens
+   with `O_NOFOLLOW` (no symlink, file or parent), the file is regular, and size and sha256 match.
+-  It is linked (same inode re-checked) or copied (hashed while copied) into the receiving profile's
++  It is copied (hashed while copied) into the receiving profile's
+   `cache/documents/`; the agent gets that path, never the sender's. Inline `raw` parts (within the
+   1 MiB body cap) are saved there too. Refusals become `[file refused: <name>: <reason>]` notes.
+ - **Results**: `[A2A_FILE] <path>` lines of the final reply and attachments sent during the turn
+@@ -254,13 +257,13 @@ Part `{url: file://..., filename, mediaType, metadata: {size, sha256}}`.
+   task of the context). The base adapter sends a turn's attachments after its final text, so while
+   the turn runs `send()` holds the final reply until `on_processing_complete` (30 s backstop);
+   outside a running turn it resolves at once as before. A result file is accepted only when its
+-  realpath lies inside the task's own context folder; it is linked into `<context>/out/` and
++  realpath lies inside the task's own context folder; it is copied into `<context>/out/` and
+   returned as a `files` artifact. Bare paths in an A2A reply stay text (`extract_local_files` is
+   a no-op here).
+ - **Caller**: the blocking reply and the follower (poll, stream artifacts, final Task) verify the
+-  file parts with the receiver's checks and link them into `<profile home>/a2a_files/<context_id>/`.
++  file parts with the receiver's checks and copy them into `<profile home>/a2a_files/<context_id>/`.
+ - **Clean-up**: files under the exchange root and `a2a_files/` whose later of mtime and ctime is
+-  older than 7 days (a hard link keeps the original mtime; linking bumps ctime), on adapter start
++  older than 7 days, on adapter start
+   and every 6 h from the follower tick.
+ 
+ ## Persistence (survives compaction)
+@@ -317,6 +320,10 @@ plugins/platforms/a2a/
+ ├── __init__.py      # register(): platform adapter + client tools
+ ├── adapter.py       # inbound A2A v1.0 server (stdlib http.server)
+ ├── tools.py         # outbound client tools
++├── follower.py      # follows async tasks, injects their results
++├── exchange.py      # same-host file exchange
++├── ask.py           # side question on a running task (hermes/askTask)
++├── card_signature.py # Agent Card signing and verification
+ ├── protocol.py      # Agent Card, JSON-RPC framing, task store, persistence
+ ├── security.py      # auth/identity, injection filters, redaction, audit
+ ├── DESIGN.md
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 26f7f67ae6..55af42a321 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -32,7 +32,7 @@ a2a_agents:
+ 
+ ## Outbound — call other agents
+ 
+-The agent gets eight tools:
++The agent gets nine tools:
+ 
+ - `a2a_discover(url)` — what can this agent do?
+ - `a2a_call(agent, message, context_id?, wait?)` — send it a task, get the reply.
+@@ -140,24 +140,29 @@ It uses `hermes/askTask`, a **Hermes extension** to A2A JSON-RPC (params
+ 
+ `a2a_call` runs blocking instead, and says so in its result, when the A2A
+ platform is not connected in this process for the calling profile (e.g. the
+-CLI), when `allow_gateway_injection` is not granted, or when the call has no
+-session to deliver to. A peer that finishes at once has its reply returned
++CLI), when `allow_gateway_injection` is not granted, when the call has no
++session to deliver to, when the calling turn is itself serving an A2A task
++or its session cannot be woken later, or when the profile already follows
++50 pending async tasks. A peer that finishes at once has its reply returned
+ directly, with no pending record.
+ 
+ ### Files (same host only)
+ 
+-`a2a_call` takes `files: [paths]` (at most 10 files of 100 MB). Each file is hard-linked (copied
+-across devices) into `<root>/a2a_exchange/<context_id>/`, where `<root>` is the Hermes root home
++`a2a_call` takes `files: [paths]` (at most 10 files of 100 MB). Each file is copied
++into `<root>/a2a_exchange/<context_id>/`, where `<root>` is the Hermes root home
+ shared by every profile (`~/.hermes`), and sent as a `file://` part with its size and sha256. The
+ peer must be on this host: a non-loopback peer URL (or an Agent Card pointing the RPC off-host) is
+-refused with "file transfer to remote peers is not supported" and nothing is sent.
++refused with "file transfer to remote peers is not supported" and nothing is sent. A path whose
++last component is a symlink is refused, and so is an unsafe context id, before anything is
++written. There is no restriction on which directories a file may be sent from. Staged copies are
++removed when the send is refused.
+ 
+-The receiving agent gets each file linked into its own document cache (`cache/documents/`) and
++The receiving agent gets each file copied into its own document cache (`cache/documents/`) and
+ the path in the task text. It returns files by writing them into the context folder named in the
+ task and adding a line `[A2A_FILE] <path>` to its final reply, or by sending them as attachments
+ (`MEDIA:` tags). Only files inside that context folder are returned; anything else (another
+ context, `~/.hermes/.env`, any other path) is refused with a `[file refused: ...]` note. The caller
+-verifies each returned file and links it into `<profile home>/a2a_files/<context_id>/`; the reply
++verifies each returned file and copies it into `<profile home>/a2a_files/<context_id>/`; the reply
+ lists `[file received: <path>]`. Exchange and received files older than 7 days are deleted on
+ adapter start and every 6 hours.
+ 
+diff --git a/plugins/platforms/a2a/__init__.py b/plugins/platforms/a2a/__init__.py
+index 6351459c4d..d73054ba7f 100644
+--- a/plugins/platforms/a2a/__init__.py
++++ b/plugins/platforms/a2a/__init__.py
+@@ -1,5 +1,5 @@
+ """A2A (Agent-to-Agent) plugin: registers the inbound ``a2a`` platform adapter and the
+-eight outbound client tools of the ``a2a`` toolset through the public PluginContext."""
++nine outbound client tools of the ``a2a`` toolset through the public PluginContext."""
+ 
+ from __future__ import annotations
+ 
+diff --git a/plugins/platforms/a2a/plugin.yaml b/plugins/platforms/a2a/plugin.yaml
+index 520aa6d0d7..a1f597ae32 100644
+--- a/plugins/platforms/a2a/plugin.yaml
++++ b/plugins/platforms/a2a/plugin.yaml
+@@ -6,8 +6,8 @@ description: >
+   A2A (Agent-to-Agent) protocol v1.0 support for Hermes Agent — both directions
+   of the open Linux Foundation standard for inter-agent communication.
+ 
+-  OUTBOUND (client tools): a2a_discover, a2a_call, a2a_list, a2a_history, and
+-  a2a_orchestrate let the agent fetch another agent's Agent Card and send it
++  OUTBOUND (client tools): a2a_discover, a2a_call, a2a_list, a2a_history,
++  a2a_orchestrate, a2a_task_get, a2a_task_cancel, a2a_task_list and a2a_ask let the agent fetch another agent's Agent Card and send it
+   tasks over JSON-RPC — works with any A2A-compliant peer (Hermes, LangChain,
+   CrewAI, Google ADK, OpenClaw, ...).
+ 
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index f50a696c6f..425ca3d136 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -180,7 +180,7 @@ def _record_reply(payload: Any, ctx: str, rpc_id: str) -> tuple[str, str, str]:
+ 
+ 
+ def _with_result_files(text: str, task: Any, context_id: str) -> str:
+-    """``text`` plus the peer's result files, verified and linked into this profile's
++    """``text`` plus the peer's result files, verified and copied into this profile's
+     ``a2a_files/<context_id>/`` (one ``[file received: <path>]`` or refusal line each)."""
+     lines = exchange.import_results(task, context_id) if protocol.is_file_safe_context_id(context_id) else ""
+     return "\n\n".join(filter(None, [text, lines]))
+-- 
+2.47.3
+

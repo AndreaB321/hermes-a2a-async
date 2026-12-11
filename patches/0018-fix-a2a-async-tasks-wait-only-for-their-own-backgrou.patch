@@ -1,0 +1,385 @@
+From 44f0735232cb578b11157e08f0d7f6552ec25611 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 07:29:04 +0000
+Subject: [PATCH 18/22] fix(a2a): async tasks wait only for their own
+ background processes; stale grace timers
+
+An async task's final reply left it WORKING while its session ran any notifying background
+process, including one already running when the task was dispatched (a server left by an
+earlier task, or the process of a cancelled one): the task stayed open for that process's whole
+life, the context refused every new message as busy, and the old process's notice turn became
+the task's result. Dispatch now records the notifying processes already running in the session
+(their registry ids); _complete_reply and the settle sweep wait only for processes outside that
+baseline, which is dropped when the task ends.
+
+A final reply held for its turn's attachments armed a grace timer that was never cancelled, so
+the timer of an async task's first deferral could release the reply its notice turn held under
+the same task id and complete it before that turn's attachments arrived. Releasing or replacing
+a held reply now cancels its timer.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py         |  57 +++++--
+ tests/plugins/test_a2a_review2_server.py | 193 +++++++++++++++++++++++
+ 2 files changed, 233 insertions(+), 17 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_review2_server.py
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 1431f38bc9..292e4d4ebd 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -104,18 +104,18 @@ _INTERRUPTED_TEXT = "[interrupted: the agent's gateway restarted before the task
+ _NO_REPLY_TEXT = "[the agent ended its turn without a reply]"
+ 
+ 
+-def _notifying_processes_running(session_key: str) -> bool:
+-    """Whether gateway session ``session_key`` owns a running background process that will notify the
+-    session when it exits (``notify_on_complete``; the process registry's per-session listing)."""
++def _notifying_processes(session_key: str) -> frozenset[str]:
++    """Registry ids of the running background processes of gateway session ``session_key`` that will
++    notify the session when they exit (``notify_on_complete``; the per-session listing)."""
+     if not session_key:
+-        return False
++        return frozenset()
+     try:
+         from terminal_backends.process_registry import process_registry
+-        return any(p.get("status") == "running" and p.get("notify_on_complete")
+-                   for p in process_registry.list_sessions(session_key=session_key))
++        return frozenset(p["session_id"] for p in process_registry.list_sessions(session_key=session_key)
++                         if p.get("status") == "running" and p.get("notify_on_complete"))
+     except Exception:
+         logger.debug("A2A: process registry unavailable", exc_info=True)
+-        return False
++        return frozenset()
+ 
+ 
+ def _reply_timeout() -> float:
+@@ -430,10 +430,14 @@ class A2AAdapter(BasePlatformAdapter):
+         # context_id -> task_id (one live async task per context; a new message there is refused).
+         self._async_tasks: dict[str, tuple[str, str, float]] = {}
+         self._async_contexts: dict[str, str] = {}
++        # task_id -> notifying processes its session already ran when it was dispatched (an earlier
++        # task's): the task never waits for them.
++        self._bg_baseline: dict[str, frozenset[str]] = {}
+         # D9 result files. task_id -> session key of its turn; final reply text held until the
+         # turn's attachments are in; attachment paths sent during the turn.
+         self._task_sessions: dict[str, str] = {}
+         self._deferred: dict[str, str] = {}
++        self._deferred_timers: dict[str, asyncio.TimerHandle] = {}  # grace timer of each held reply
+         self._task_files: dict[str, list[str]] = {}
+         # Async tasks waiting for background work: task_id -> {"reply": the final reply that made it
+         # wait, "idle_since": when the watchdog first saw no such process or turn (None meanwhile)}.
+@@ -505,7 +509,9 @@ class A2AAdapter(BasePlatformAdapter):
+             self._active_tasks.clear()
+             self._async_tasks.clear()
+             self._async_contexts.clear()
++            self._bg_baseline.clear()
+             self._deferred.clear()
++            self._deferred_timers.clear()
+             self._awaiting_bg.clear()
+ 
+     def _watchdog_loop(self) -> None:
+@@ -549,10 +555,11 @@ class A2AAdapter(BasePlatformAdapter):
+         process ended and no final reply followed (its notice was lost or brought none)."""
+         now = time.time() if now is None else now
+         with self._pending_lock:
+-            waiting = [(tid, self._async_tasks.get(tid, ("", "", 0.0))[1]) for tid in self._awaiting_bg]
++            waiting = [(tid, self._async_tasks.get(tid, ("", "", 0.0))[1], self._bg_baseline.get(tid, frozenset()))
++                       for tid in self._awaiting_bg]
+         settled = []
+-        for tid, session_key in waiting:
+-            busy = self._session_running(session_key) or _notifying_processes_running(session_key)
++        for tid, session_key, baseline in waiting:
++            busy = self._session_running(session_key) or bool(_notifying_processes(session_key) - baseline)
+             with self._pending_lock:
+                 state = self._awaiting_bg.get(tid)
+                 if state is None or busy or state["idle_since"] is None:
+@@ -736,6 +743,7 @@ class A2AAdapter(BasePlatformAdapter):
+             self._active_tasks.discard(task_id)
+             self._task_sessions.pop(task_id, None)
+             self._deferred.pop(task_id, None)
++            self._deferred_timers.pop(task_id, None)  # if still armed, it finds nothing to release
+             self._task_files.pop(task_id, None)
+             self._awaiting_bg.pop(task_id, None)
+             entry = self._pending.pop(task_id, None)
+@@ -771,11 +779,13 @@ class A2AAdapter(BasePlatformAdapter):
+     def _complete_reply(self, task_id: str, text: str) -> bool:
+         """Complete ``task_id`` with the final reply of a turn, unless it is an async task whose
+         session still runs a background process that will wake it on exit (the agent moved a long
+-        command to the background): it then stays WORKING with the reply as progress, and the next
+-        final reply on its context completes it (``send``) or the watchdog settles it."""
++        command to the background) and that was not running yet when the task was dispatched: it
++        then stays WORKING with the reply as progress, and the next final reply on its context
++        completes it (``send``) or the watchdog settles it."""
+         with self._pending_lock:
+             session_key = self._async_tasks.get(task_id, ("", "", 0.0))[1]
+-        if _notifying_processes_running(session_key):
++            baseline = self._bg_baseline.get(task_id, frozenset())
++        if _notifying_processes(session_key) - baseline:
+             with self._pending_lock:
+                 entry = self._pending.get(task_id)
+                 waits = entry is not None and not entry[1].done()
+@@ -809,6 +819,7 @@ class A2AAdapter(BasePlatformAdapter):
+     def _release_async(self, task_id: str) -> None:
+         with self._pending_lock:
+             entry = self._async_tasks.pop(task_id, None)
++            self._bg_baseline.pop(task_id, None)
+             if entry and self._async_contexts.get(entry[0]) == task_id:
+                 self._async_contexts.pop(entry[0], None)
+ 
+@@ -918,8 +929,10 @@ class A2AAdapter(BasePlatformAdapter):
+             self._task_sessions[task_id] = session_key
+         if async_mode:
+             logger.info("A2A: async task %s of context %s recorded with session key %r", task_id, context_id, session_key)
++            baseline = _notifying_processes(session_key)
+             with self._pending_lock:
+                 self._async_tasks[task_id] = (context_id, session_key, time.time())
++                self._bg_baseline[task_id] = baseline
+                 self._async_contexts[context_id] = task_id
+         try:
+             asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
+@@ -1352,8 +1365,10 @@ class A2AAdapter(BasePlatformAdapter):
+         elif self._turn_running(task_id):
+             # The turn's attachments are sent AFTER its final text (D9): hold the reply until
+             # on_processing_complete, so they are part of the result (grace timer as backstop).
++            self._take_deferred(task_id)  # a later turn's reply replaces the held one and its timer
+             self._deferred[task_id] = content or ""
+-            asyncio.get_running_loop().call_later(_ATTACHMENT_GRACE, self._release_deferred, task_id)
++            self._deferred_timers[task_id] = asyncio.get_running_loop().call_later(
++                _ATTACHMENT_GRACE, self._release_deferred, task_id)
+         elif not self._complete_reply(task_id, content or ""):
+             logger.debug("A2A: send() for context %s had no pending waiter", chat_id)
+         return SendResult(success=True, message_id=str(int(time.time() * 1000)))
+@@ -1368,8 +1383,16 @@ class A2AAdapter(BasePlatformAdapter):
+         session_key = self._task_sessions.get(task_id)
+         return bool(session_key) and session_key in self._active_sessions
+ 
++    def _take_deferred(self, task_id: str) -> Optional[str]:
++        """Pop the reply held for ``task_id`` and disarm its grace timer: an earlier deferral's timer
++        must not release a reply a later turn of the same task holds (the notice turn of an async
++        task waiting for background work)."""
++        if (timer := self._deferred_timers.pop(task_id, None)) is not None:
++            timer.cancel()
++        return self._deferred.pop(task_id, None)
++
+     def _release_deferred(self, task_id: str) -> None:
+-        if (text := self._deferred.pop(task_id, None)) is not None:
++        if (text := self._take_deferred(task_id)) is not None:
+             self._complete_reply(task_id, text)
+ 
+     def _collect_attachment(self, chat_id: str, path: str, reply_to: Optional[str]) -> SendResult:
+@@ -1433,10 +1456,10 @@ class A2AAdapter(BasePlatformAdapter):
+         if awaiting := self._awaiting_task_of(str(getattr(getattr(event, "source", None), "chat_id", "") or "")):
+             # The turn whose reply made the task wait has ended; any other turn on the context was
+             # started by the gateway (a process notice) and its final reply is the task's.
+-            held = self._deferred.pop(awaiting, None) if awaiting != task_id else None
++            held = self._take_deferred(awaiting) if awaiting != task_id else None
+             if held is not None or (awaiting != task_id and outcome == ProcessingOutcome.SUCCESS and _streamed):
+                 self._complete_reply(awaiting, _streamed if held is None else held)
+-        elif task_id and (held := self._deferred.pop(task_id, None)) is not None:
++        elif task_id and (held := self._take_deferred(task_id)) is not None:
+             self._complete_reply(task_id, held)  # final text + attachments are in
+         elif task_id and outcome in (ProcessingOutcome.FAILURE, ProcessingOutcome.CANCELLED):
+             self._resolve_task(task_id, *{
+diff --git a/tests/plugins/test_a2a_review2_server.py b/tests/plugins/test_a2a_review2_server.py
+new file mode 100644
+index 0000000000..8a187aca68
+--- /dev/null
++++ b/tests/plugins/test_a2a_review2_server.py
+@@ -0,0 +1,193 @@
++"""A2A async tasks beside background processes, server side (second review).
++
++A task waits only for the notifying background processes its own work started: a process that was
++already running in the context's session when the task was dispatched (left by an earlier task, or
++by a cancelled one) neither keeps it WORKING nor lends it its notice turn's reply. And a final reply
++held for its turn's attachments is released only by its own grace timer, never by the timer of an
++earlier deferral of the same task."""
++
++from __future__ import annotations
++
++import asyncio
++import itertools
++import time
++
++import pytest
++
++import plugins.platforms.a2a.adapter as mod
++from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
++from plugins.platforms.a2a import exchange, protocol
++from terminal_backends.process_registry import ProcessSession, process_registry
++from tests.plugins.test_a2a_async import _send as _send_ctx
++from tests.plugins.test_a2a_background_wait import (INTERIM, _adapter, _get_task, _live, _no_tokens, _on_loop, _rpc,
++                                                    _start, _status_text, _turn, _wait_terminal)
++
++KEY = "a2a-review2-session"
++_ids = itertools.count()
++
++
++def _keyed_adapter(monkeypatch):
++    """The background-wait adapter, its tasks dispatched under the known session ``KEY``."""
++    adapter, url, seen = _adapter(monkeypatch)
++    adapter._event_session_key = lambda _event: KEY  # type: ignore[method-assign]
++    return adapter, url, seen
++
++
++def _process(monkeypatch, *, notify: bool = True) -> ProcessSession:
++    """A running background process of session ``KEY`` in the real process registry."""
++    proc = ProcessSession(id=f"proc_a2a_review2_{next(_ids)}_{time.time_ns()}", command="sleep 1000",
++                          session_key=KEY, notify_on_complete=notify, started_at=time.time())
++    monkeypatch.setitem(process_registry._running, proc.id, proc)
++    return proc
++
++
++def _notice(event) -> MessageEvent:
++    """The turn the gateway injects when a background process exits: internal, with no message id,
++    so its final reply carries no anchor (``_reply_anchor_for_event``)."""
++    return MessageEvent(text="[background process exited]", message_type=MessageType.TEXT,
++                        source=event.source, internal=True)
++
++
++def _until(predicate, timeout: float = 10.0) -> None:
++    deadline = time.monotonic() + timeout
++    while not predicate():
++        assert time.monotonic() < deadline
++        time.sleep(0.01)
++
++
++@pytest.mark.parametrize("running", [True, False], ids=["deferred-reply", "direct-reply"])
++def test_process_running_before_the_task_does_not_hold_it(monkeypatch, running):
++    """G1: a notifying process of the session registered before SendMessage does not keep the new
++    async task open: the task completes with its turn's reply, the context takes new messages, and
++    the old process's notice turn, when it ends, changes nothing."""
++    adapter, url, seen = _keyed_adapter(monkeypatch)
++    old = _process(monkeypatch)
++
++    def flow():
++        task, event, key = _start(adapter, url, seen, monkeypatch)
++        _turn(adapter, event, key, "OWN ANSWER", reply_to=event.message_id, running=running)
++        done = _wait_terminal(url, task["id"])
++        old.exited = True
++        _turn(adapter, _notice(event), key, "OLD PROCESS OUTPUT", reply_to=None, running=running)
++        after = _get_task(url, task["id"])
++        follow_up = _send_ctx(url, "next question", ctx=task["contextId"])
++        return done, after, follow_up
++
++    done, after, follow_up = _live(adapter, flow)
++    assert done["status"]["state"] == protocol.STATE_COMPLETED, done
++    assert protocol.extract_text(done["artifacts"][0]) == "OWN ANSWER"
++    assert after["status"]["state"] == protocol.STATE_COMPLETED
++    assert protocol.extract_text(after["artifacts"][0]) == "OWN ANSWER"
++    assert follow_up["status"]["state"] == protocol.STATE_WORKING, follow_up
++
++
++@pytest.mark.parametrize("running", [True, False], ids=["deferred-reply", "direct-reply"])
++def test_process_started_by_the_task_still_holds_it_beside_an_older_one(monkeypatch, running):
++    """G2: with an older notifying process still running, a process started during the task keeps
++    it WORKING until the notice turn of that process replies."""
++    adapter, url, seen = _keyed_adapter(monkeypatch)
++    _process(monkeypatch)  # older, never exits during the test
++
++    def flow():
++        task, event, key = _start(adapter, url, seen, monkeypatch)
++        own = _process(monkeypatch)
++        _turn(adapter, event, key, INTERIM, reply_to=event.message_id, running=running)
++        waiting = _get_task(url, task["id"])
++        own.exited = True
++        _turn(adapter, _notice(event), key, "FINE-T1", reply_to=None, running=running)
++        return waiting, _wait_terminal(url, task["id"])
++
++    waiting, done = _live(adapter, flow)
++    assert waiting["status"]["state"] == protocol.STATE_WORKING, waiting
++    assert _status_text(waiting) == "waiting for background process: " + INTERIM
++    assert done["status"]["state"] == protocol.STATE_COMPLETED, done
++    assert protocol.extract_text(done["artifacts"][0]) == "FINE-T1"
++
++
++def test_settle_sweep_ignores_a_process_older_than_the_task(monkeypatch):
++    """The watchdog settles a waiting task ten minutes after its own process ended, although an
++    older notifying process of the session is still running."""
++    adapter, url, seen = _keyed_adapter(monkeypatch)
++    _process(monkeypatch)
++
++    def flow():
++        task, event, key = _start(adapter, url, seen, monkeypatch)
++        own = _process(monkeypatch)
++        _turn(adapter, event, key, INTERIM, reply_to=event.message_id, running=False)
++        t0 = 1_000_000.0
++        assert adapter._settle_background_once(now=t0) == []  # its own process runs
++        own.exited = True
++        assert adapter._settle_background_once(now=t0 + 10) == []  # first idle tick
++        assert adapter._settle_background_once(now=t0 + 10 + 600) == [task["id"]]
++        return _wait_terminal(url, task["id"])
++
++    done = _live(adapter, flow)
++    assert done["status"]["state"] == protocol.STATE_COMPLETED, done
++    assert protocol.extract_text(done["artifacts"][0]) == INTERIM
++
++
++@pytest.mark.parametrize("end", ["complete", "cancel"])
++def test_baseline_is_dropped_when_the_task_ends(monkeypatch, end):
++    """G3: the set of processes recorded at dispatch lives as long as the task: the adapter holds
++    no entry for it once the task completed or was cancelled."""
++    adapter, url, seen = _keyed_adapter(monkeypatch)
++    old = _process(monkeypatch)
++
++    def flow():
++        task, event, key = _start(adapter, url, seen, monkeypatch)
++        recorded = adapter._bg_baseline.get(task["id"])
++        own = _process(monkeypatch)
++        _turn(adapter, event, key, INTERIM, reply_to=event.message_id, running=False)
++        if end == "cancel":
++            _rpc(url, "CancelTask", {"id": task["id"]})
++        else:
++            own.exited = True
++            _turn(adapter, _notice(event), key, "FINE-T1", reply_to=None, running=False)
++        state = _wait_terminal(url, task["id"])["status"]["state"]
++        _until(lambda: task["id"] not in adapter._async_tasks)
++        return recorded, state, task["id"] in adapter._bg_baseline, len(adapter._bg_baseline)
++
++    recorded, state, kept, size = _live(adapter, flow)
++    assert recorded == frozenset({old.id})
++    assert state == (protocol.STATE_CANCELED if end == "cancel" else protocol.STATE_COMPLETED)
++    assert not kept and size == 0
++
++
++def test_old_grace_timer_does_not_release_the_notice_turns_reply(monkeypatch):
++    """G4: the first final reply is held for attachments (grace timer armed), the turn ends and the
++    task waits for its process; the process exits and the notice turn's final reply is held under
++    the same task. The first timer must not complete the task with it before that turn's
++    attachments arrive: the turn's end releases it, attachments included."""
++    adapter, url, seen = _keyed_adapter(monkeypatch)
++
++    def flow():
++        task, event, key = _start(adapter, url, seen, monkeypatch)
++        ctx = event.source.chat_id
++        own = _process(monkeypatch)
++        monkeypatch.setattr(mod, "_ATTACHMENT_GRACE", 0.3)
++        adapter._active_sessions[key] = asyncio.Event()
++        _on_loop(adapter, adapter.send(ctx, INTERIM, reply_to=event.message_id, metadata={"notify": True}))
++        adapter._active_sessions.pop(key, None)
++        _on_loop(adapter, adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS))
++        assert _get_task(url, task["id"])["status"]["state"] == protocol.STATE_WORKING
++
++        monkeypatch.setattr(mod, "_ATTACHMENT_GRACE", 60.0)
++        own.exited = True
++        notice = _notice(event)
++        adapter._active_sessions[key] = asyncio.Event()  # the notice turn runs
++        _on_loop(adapter, adapter.send(ctx, "FINE-T1", reply_to=None, metadata={"notify": True}))
++        time.sleep(0.6)  # past the first deferral's 0.3 s timer
++        mid = _get_task(url, task["id"])
++        out = exchange.context_dir(ctx) / "late.bin"
++        out.write_bytes(b"attachment of the notice turn")
++        _on_loop(adapter, adapter.send_document(ctx, str(out), reply_to=None))
++        adapter._active_sessions.pop(key, None)
++        _on_loop(adapter, adapter.on_processing_complete(notice, ProcessingOutcome.SUCCESS))
++        return mid, _wait_terminal(url, task["id"])
++
++    mid, done = _live(adapter, flow)
++    assert mid["status"]["state"] == protocol.STATE_WORKING, mid
++    assert done["status"]["state"] == protocol.STATE_COMPLETED, done
++    assert protocol.extract_text(done["artifacts"][0]) == "FINE-T1"
++    files = [p for a in done["artifacts"] for p in a["parts"] if "text" not in p]
++    assert len(files) == 1, done["artifacts"]
+-- 
+2.47.3
+

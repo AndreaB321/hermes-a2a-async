@@ -36,12 +36,12 @@ def test_get_cancel_list_against_a_live_peer(monkeypatch, tmp_path):
         counters_after_get_list = (peer._turns._turns.get(context_id), protocol.metrics.outbound_total)
         cancelled = tools.a2a_task_cancel({"task_id": tid})
         sent_after_cancel = protocol.metrics.outbound_total
-        assert _until(lambda: tid in fol._delivered, timeout=15)
+        assert _until(lambda: follower._key(rec) in fol._delivered, timeout=15)
         time.sleep(0.6)  # a tick or two of the follower: an injection would land here
         by_agent = tools.a2a_task_get({"task_id": tid, "agent": "peer"})
         unknown = tools.a2a_task_get({"task_id": tid})
         return (tid, context_id, turns_before, sent_before, no_progress, progress, listed, listed_other,
-                counters_after_get_list, cancelled, sent_after_cancel, by_agent, unknown, _get_task(peer_url, tid))
+                counters_after_get_list, cancelled, sent_after_cancel, by_agent, unknown, _get_task(peer_url, tid), rec)
 
     async def run():
         assert await peer.connect()
@@ -51,7 +51,7 @@ def test_get_cancel_list_against_a_live_peer(monkeypatch, tmp_path):
             await peer.disconnect()
 
     (tid, context_id, turns_before, sent_before, no_progress, progress, listed, listed_other, counters_after_get_list,
-     cancelled, sent_after_cancel, by_agent, unknown, peer_task) = asyncio.run(run())
+     cancelled, sent_after_cancel, by_agent, unknown, peer_task, rec) = asyncio.run(run())
 
     assert "· working]" in no_progress and "No progress message yet" in no_progress
     assert f"task {tid}" in progress and "· working]" in progress
@@ -64,7 +64,7 @@ def test_get_cancel_list_against_a_live_peer(monkeypatch, tmp_path):
     assert "· canceled]" in cancelled and "No '[A2A result]' message will follow" in cancelled
     assert peer_task["status"]["state"] == protocol.STATE_CANCELED
     assert ctx.calls == []  # the follower saw CANCELED and injected nothing
-    assert not (_home() / "a2a_pending" / f"{tid}.json").exists()
+    assert not (_home() / "a2a_pending" / f"{follower._key(rec)}.json").exists()
     assert "· canceled]" in by_agent  # no pending record any more: resolved through 'agent'
     assert unknown.startswith("Error:") and "pass 'agent'" in unknown
 

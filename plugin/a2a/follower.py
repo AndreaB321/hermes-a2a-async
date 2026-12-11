@@ -1,16 +1,19 @@
 """Async ``a2a_call`` results: pending records and the per-profile follower that delivers them.
 
-An async call leaves ``<profile home>/a2a_pending/<task>.json`` (peer name, rpc url, task and context
-ids, the caller's session key / origin — never a token). The follower of that profile, started by the
+An async call leaves ``<profile home>/a2a_pending/<key>.json`` (peer name, rpc url, task and context
+ids, the caller's session key / origin — never a token). The key hashes (peer name, rpc url, task id):
+task ids are chosen by the peer, so two peers may return the same one. Records and tombstones written
+before that key existed are named ``<task>.json`` and are still followed and delivered where they lie. The follower of that profile, started by the
 A2A adapter's ``connect()`` in the adapter's profile scope, holds a ``SubscribeToTask`` stream per
 record, polls ``GetTask`` every tick as a safety net, and on a terminal state persists the reply to the
 conversation log and injects it into the caller's session with the profile's own ``PluginContext``.
-Once the injection is accepted the record becomes the tombstone ``<task>.delivered.json`` (result text
+Once the injection is accepted the record becomes the tombstone ``<key>.delivered.json`` (result text
 and delivery time kept: "accepted" only means the turn was scheduled, so ``a2a_task_get`` can still
 hand the result back); an in-memory delivered set, checked and updated under one lock with that
-rename, and a scan that never loads a tombstone make stream + poll + reload deliver at most once.
-A record whose peer left the config, or whose GetTask failed for ``UNREACHABLE_LIMIT``, is delivered
-once as lost.
+rename, and a scan that never loads a tombstone make stream + poll + reload deliver at most once. A new
+call that gets back the id of a delivered task (same peer and url) clears that tombstone: it is a new task.
+A record whose peer left the config or now points at another endpoint, or whose GetTask failed for
+``UNREACHABLE_LIMIT``, is delivered once as lost.
 
 Registries are keyed by profile home (``hermes_home_key``): ``register(ctx)`` runs under the
 plugin manager's home scope, the adapter under its profile's runtime scope, and a tool call under
@@ -26,6 +29,7 @@ import logging
 import os
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Optional
@@ -40,9 +44,13 @@ PENDING_DIR = "a2a_pending"
 POLL_INTERVAL = 30.0  # seconds between GetTask safety-net polls / directory rescans / inject retries
 MAX_BACKOFF = 30.0  # cap of the resubscribe backoff
 MAX_ATTEMPTS = 20  # refused injections before a record is set aside as .failed
+MAX_PENDING = 50  # undelivered records a follower tracks; a2a_call runs blocking beyond that
 _STREAM_READ_TIMEOUT = 90.0  # a Hermes peer sends a keepalive every 5 s
 _LOST = "lost"
+_STATE_AUTH_REQUIRED = "TASK_STATE_AUTH_REQUIRED"  # v1.0; v0.3 spells it ``auth-required``
 _CLIENT_TERMINAL = protocol.TERMINAL_STATES | {protocol.STATE_INPUT_REQUIRED}
+_KNOWN_STATES = _CLIENT_TERMINAL | {protocol.STATE_SUBMITTED, protocol.STATE_WORKING, _STATE_AUTH_REQUIRED}
+_UNKNOWN = "unknown"  # a peer state outside _KNOWN_STATES, as shown and stored
 CLEANUP_INTERVAL = 6 * 3600.0  # seconds between exchange / received-files clean-ups (D9)
 DELIVERED_SUFFIX = ".delivered.json"  # tombstone of a delivered record
 DELIVERED_LISTED = 24 * 3600.0  # a2a_task_list shows tombstones this recent
@@ -50,6 +58,8 @@ DELIVERED_KEPT = 7 * 86400.0  # the clean-up removes older tombstones
 UNREACHABLE_LIMIT = 24 * 3600.0  # GetTask failing this long (never "not found") gives the result up
 _PEER_REMOVED = ("lost: peer '{peer}' is no longer configured (a2a_agents), so the result of this task "
                  "cannot be fetched. Send the request again if it is still needed.")
+_PEER_MOVED = ("lost: the endpoint of peer '{peer}' changed in the config (a2a_agents), so the result of this "
+               "task cannot be fetched from the old endpoint. Send the request again if it is still needed.")
 _PEER_UNREACHABLE = ("lost: peer unreachable. GetTask has failed for {hours:g} h, so the result of this "
                      "task is given up. Send the request again if it is still needed.")
 
@@ -130,9 +140,13 @@ def short_state(state: str) -> str:
 
 
 def _norm_state(state: Any) -> str:
-    """v1.0 ``TASK_STATE_*``; a v0.3 lowercase state (``input-required``) is mapped onto it."""
+    """v1.0 ``TASK_STATE_*``; a v0.3 lowercase state (``input-required``) is mapped onto it. The peer
+    chooses this string and it is shown to the model and stored: any other value is ``unknown``."""
     state = str(state or "")
-    return state if not state or state.startswith("TASK_STATE_") else "TASK_STATE_" + state.upper().replace("-", "_")
+    if not state:
+        return ""
+    state = state if state.startswith("TASK_STATE_") else "TASK_STATE_" + state.upper().replace("-", "_")
+    return state if state in _KNOWN_STATES else _UNKNOWN
 
 
 def is_client_terminal(state: str) -> bool:
@@ -140,15 +154,32 @@ def is_client_terminal(state: str) -> bool:
     return _norm_state(state) in _CLIENT_TERMINAL
 
 
-def _record_name(task_id: str) -> str:
-    """Peer-chosen ids name a file only when they are plain ASCII; anything else is hashed."""
+def _key(rec: dict) -> str:
+    """A pending call's identity and file stem: a hash of (peer name, rpc url, task id)."""
+    raw = json.dumps([rec.get("peer") or "", rec.get("rpc_url") or "", rec["task_id"]])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:40]
+
+
+def _legacy_name(task_id: str) -> str:
+    """The file name a record had before the key: the task id when plain ASCII, else its hash."""
     if protocol.is_file_safe_context_id(task_id) and 0 < len(task_id) <= 128:
         return f"{task_id}.json"
     return f"{hashlib.sha256(task_id.encode('utf-8')).hexdigest()[:40]}.json"
 
 
-def _tombstone_name(task_id: str) -> str:
-    return _record_name(task_id)[:-len(".json")] + DELIVERED_SUFFIX
+def _record_path(pending_dir: Path, rec: dict) -> Path:
+    """The record file of ``rec``: ``<key>.json``, or its ``<task>.json`` while that legacy file still
+    holds this same call (peer, url and task id read back, so another peer's legacy file never matches)."""
+    path = pending_dir / f"{_key(rec)}.json"
+    if not path.exists():
+        legacy = pending_dir / _legacy_name(rec["task_id"])
+        if (old := _read(legacy)) is not None and _key(old) == _key(rec):
+            return legacy
+    return path
+
+
+def _tombstone(path: Path) -> Path:
+    return path.with_name(path.name[:-len(".json")] + DELIVERED_SUFFIX)
 
 
 def capture_caller() -> Optional[dict[str, Any]]:
@@ -204,9 +235,9 @@ class ResultFollower:
         self._scope = scope
         self.poll_interval, self.max_backoff, self.max_attempts = poll_interval, max_backoff, max_attempts
         self._lock = threading.RLock()
-        self._records: dict[str, dict] = {}  # task_id -> pending record (the dict also written to disk)
-        self._followed: set[str] = set()  # task ids with a live subscription thread
-        self._delivered: set[str] = set()  # task ids whose injection was accepted (or set aside)
+        self._records: dict[str, dict] = {}  # _key -> pending record (the dict also written to disk)
+        self._followed: set[str] = set()  # keys with a live subscription thread
+        self._delivered: set[str] = set()  # keys whose injection was accepted (or set aside)
         self._stop = threading.Event()
         self.running = False
         self._last_cleanup = time.time()  # the adapter's connect() ran one
@@ -239,27 +270,36 @@ class ResultFollower:
     # ── records ──────────────────────────────────────────────────────────────
     def _write(self, rec: dict) -> None:
         mkdir_under_hermes_home(self.pending_dir)
-        path = self.pending_dir / _record_name(rec["task_id"])
+        path = _record_path(self.pending_dir, rec)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
 
     def add(self, rec: dict) -> None:
-        """A new async call (tool thread): write its record, then follow it at once."""
-        rec = {**rec, "attempts": 0}
-        self._write(rec)
+        """A new async call (tool thread): write its record, then follow it at once. The peer just
+        answered this SendMessage, so a delivered task of the same key is an old one: its tombstones
+        and delivered mark go, or the new result would never be delivered."""
+        rec, key = {**rec, "attempts": 0}, _key(rec)
+        with self._lock:
+            self._delivered.discard(key)
+            for name in (f"{key}.json", _legacy_name(rec["task_id"])):
+                tomb = _tombstone(self.pending_dir / name)
+                if (old := _read(tomb)) is not None and _key(old) == key:
+                    with contextlib.suppress(FileNotFoundError):
+                        tomb.unlink()
+            self._write(rec)
         self._track(rec)
 
     def _track(self, rec: dict) -> None:
-        tid = rec["task_id"]
+        key = _key(rec)
         with self._lock:
-            if not self.running or tid in self._delivered:
+            if not self.running or key in self._delivered:
                 return
-            rec = self._records.setdefault(tid, rec)
-            if "result" in rec or tid in self._followed:
+            rec = self._records.setdefault(key, rec)
+            if "result" in rec or key in self._followed:
                 return
-            self._followed.add(tid)
-        self._run_thread(lambda: self._follow(rec), f"a2a-follow-{tid[:8]}")
+            self._followed.add(key)
+        self._run_thread(lambda: self._follow(rec), f"a2a-follow-{rec['task_id'][:8]}")
 
     def scan(self) -> None:
         """Load records written to this profile's pending dir that are not followed yet."""
@@ -267,7 +307,7 @@ class ResultFollower:
             for path in sorted(self.pending_dir.glob("*.json")):
                 if path.name.startswith(".") or path.name.endswith(DELIVERED_SUFFIX):
                     continue
-                if (path.parent / (path.name[:-len(".json")] + DELIVERED_SUFFIX)).exists():
+                if _tombstone(path).exists():
                     # already delivered (a tool rewrote the record after the rename): never again
                     with contextlib.suppress(OSError):
                         path.unlink()
@@ -286,13 +326,13 @@ class ResultFollower:
                 rec.setdefault("attempts", 0)
                 self._track(rec)
 
-    def update(self, task_id: str, **fields: Any) -> Optional[dict]:
-        """Change fields of a followed (or on-disk) record under the delivery lock; None when the
-        task is not pending here any more."""
+    def update(self, target: dict, **fields: Any) -> Optional[dict]:
+        """Change fields of the followed (or on-disk) record of ``target`` (its peer, rpc url and task
+        id) under the delivery lock; None when that call is not pending here any more."""
         with self._lock:
-            if task_id in self._delivered:
+            if _key(target) in self._delivered:
                 return None
-            rec = self._records.get(task_id) or _read(self.pending_dir / _record_name(task_id))
+            rec = self._records.get(_key(target)) or _read(_record_path(self.pending_dir, target))
             if rec is None:
                 return None
             rec.update(fields)
@@ -310,8 +350,12 @@ class ResultFollower:
         """GetTask -> (state, text) when terminal or lost, else None (still running / unreachable).
         Lost also when the peer left the config, or GetTask has failed for ``UNREACHABLE_LIMIT``."""
         from . import tools
-        if rec.get("peer") and tools._resolve_peer(rec["peer"]) is None:
-            return _LOST, _PEER_REMOVED.format(peer=rec["peer"])
+        if rec.get("peer"):
+            peer = tools._resolve_peer(rec["peer"])
+            if peer is None:
+                return _LOST, _PEER_REMOVED.format(peer=rec["peer"])
+            if _endpoint_moved(rec, peer):
+                return _LOST, _PEER_MOVED.format(peer=rec["peer"])
         headers, params = task_request(rec)
         body = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "GetTask", "params": params}
         try:
@@ -319,17 +363,22 @@ class ResultFollower:
         except Exception as e:
             logger.debug("A2A: GetTask %s at %s failed: %s", rec["task_id"], rec["rpc_url"], e)
             return self._unreachable(rec)
+        if not isinstance(resp, dict):  # JSON null, a list...: not a JSON-RPC answer
+            logger.debug("A2A: GetTask %s at %s answered %s", rec["task_id"], rec["rpc_url"], type(resp).__name__)
+            return self._unreachable(rec)
         if "error" in resp:
             return (_LOST, "") if self._not_found(resp["error"]) else self._unreachable(rec)
         self._mark_unreachable(rec, None)
         task = resp.get("result")
-        state = _norm_state(((task or {}).get("status") or {}).get("state")) if isinstance(task, dict) else ""
+        if not isinstance(task, dict) or not isinstance(task.get("status") or {}, dict):
+            return self._unreachable(rec)  # not a Task: counts as a failed GetTask
+        state = _norm_state((task.get("status") or {}).get("state"))
         return (state, self._result_text(rec, task)) if is_client_terminal(state) else None
 
     def _mark_unreachable(self, rec: dict, since: Optional[float]) -> None:
         """Set (``since``) or clear (None) the start of a GetTask failure run, on disk too."""
         with self._lock:
-            if rec["task_id"] in self._delivered or rec.get("unreachable_since") == since:
+            if self._stale(rec) or rec.get("unreachable_since") == since:
                 return
             if since is None:
                 rec.pop("unreachable_since", None)
@@ -355,6 +404,10 @@ class ResultFollower:
         """One SubscribeToTask stream -> (state, text) on a terminal event or "task not found", else
         None when the stream ends (or fails) first."""
         from hermes_cli.urllib_security import open_credentialed_url
+
+        from . import tools
+        if rec.get("peer") and _endpoint_moved(rec, tools._resolve_peer(rec["peer"])):
+            return None  # the poll reports it lost
         headers, params = task_request(rec)
         body = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "SubscribeToTask", "params": params}
         req = urllib.request.Request(rec["rpc_url"], data=json.dumps(body).encode("utf-8"), method="POST", headers={
@@ -420,9 +473,9 @@ class ResultFollower:
     def _follow(self, rec: dict) -> None:
         """Subscription thread: stream until terminal; a stream that ends early is checked with
         GetTask and resubscribed with backoff (capped)."""
-        tid, backoff = rec["task_id"], 1.0
+        key, backoff = _key(rec), 1.0
         try:
-            while not self._stop.is_set() and tid not in self._delivered:
+            while not self._stop.is_set() and key not in self._delivered:
                 outcome = self._subscribe(rec) or self._poll(rec)
                 if outcome is not None:
                     self._deliver(rec, *outcome)
@@ -430,9 +483,12 @@ class ResultFollower:
                 if self._stop.wait(backoff):
                     return
                 backoff = min(backoff * 2, self.max_backoff)
+        except Exception:
+            logger.warning("A2A: following task %s failed; the periodic GetTask poll takes it over", rec["task_id"],
+                           exc_info=True)
         finally:
             with self._lock:
-                self._followed.discard(tid)
+                self._followed.discard(key)
 
     def _tick_loop(self) -> None:
         while not self._stop.wait(self.poll_interval):
@@ -453,12 +509,21 @@ class ResultFollower:
         for rec in records:
             if self._stop.is_set():
                 return
-            if isinstance(result := rec.get("result"), dict):
-                self._deliver(rec, result["state"], result.get("text", ""))
-            elif (outcome := self._poll(rec)) is not None:
-                self._deliver(rec, *outcome)
+            try:
+                if isinstance(result := rec.get("result"), dict):
+                    self._deliver(rec, result["state"], result.get("text", ""))
+                elif (outcome := self._poll(rec)) is not None:
+                    self._deliver(rec, *outcome)
+            except Exception:  # one bad record must not stop the others
+                logger.warning("A2A: async result follower tick failed for task %s", rec.get("task_id"), exc_info=True)
 
     # ── delivery ─────────────────────────────────────────────────────────────
+    def _stale(self, rec: dict) -> bool:
+        """Under the lock: ``rec`` was delivered (or set aside), or a newer call that got the same task
+        id back has replaced it; a late outcome or write of it must not touch the newer record."""
+        key = _key(rec)
+        return key in self._delivered or self._records.get(key, rec) is not rec
+
     def _inject(self, rec: dict, content: str) -> bool:
         try:
             if rec.get("session_key"):
@@ -473,38 +538,37 @@ class ResultFollower:
         """Persist and inject one terminal result; True when the injection was accepted. Holding the
         lock, the delivered set and the record file change together, so a second sighting (stream and
         poll, or a reload) never injects again."""
-        tid = rec["task_id"]
+        tid, key = rec["task_id"], _key(rec)
         with self._lock:
             if self._stop.is_set():
                 return False
-            if tid in self._delivered:
+            if self._stale(rec):
                 return False
-            rec = self._records.get(tid) or rec
             if "result" not in rec:
                 rec["result"] = {"state": state, "text": text}
             if not rec.get("persisted"):
                 protocol.persist_message(rec["context_id"], "agent", text or f"[{short_state(state)}]", tid)
                 protocol.metrics.inbound_total += 1
                 rec["persisted"] = True
-            path = self.pending_dir / _record_name(tid)
+            path = _record_path(self.pending_dir, rec)
             if _norm_state(state) == protocol.STATE_CANCELED and (
                     rec.get("caller_cancelled") or (_read(path) or {}).get("caller_cancelled")):
                 # a2a_task_cancel asked for it and already told the caller: nothing to inject. The file
                 # is re-read because the tool may have marked it from another process.
-                self._delivered.add(tid)
-                self._records.pop(tid, None)
+                self._delivered.add(key)
+                self._records.pop(key, None)
                 with contextlib.suppress(FileNotFoundError):
                     path.unlink()
                 logger.info("A2A: task %s from %s cancelled by the caller; no result injected", tid, rec["peer"])
                 return False
             if self._inject(rec, format_result(rec)):
                 # Accepted only means scheduled: keep the result as a tombstone, never re-delivered.
-                self._delivered.add(tid)
-                self._records.pop(tid, None)
+                self._delivered.add(key)
+                self._records.pop(key, None)
                 rec["delivered_at"] = self.clock()
                 try:
                     self._write(rec)
-                    os.replace(path, self.pending_dir / _tombstone_name(tid))
+                    os.replace(path, _tombstone(path))
                 except OSError:
                     logger.warning("A2A: could not keep the delivered result of task %s", tid, exc_info=True)
                     with contextlib.suppress(OSError):
@@ -519,8 +583,8 @@ class ResultFollower:
                 self._write(rec)
                 with contextlib.suppress(OSError):
                     os.replace(path, path.with_name(path.name + ".failed"))
-                self._delivered.add(tid)
-                self._records.pop(tid, None)
+                self._delivered.add(key)
+                self._records.pop(key, None)
             else:
                 logger.warning("A2A: result of task %s not accepted for injection (attempt %d); retrying next tick",
                                tid, rec["attempts"])
@@ -528,6 +592,11 @@ class ResultFollower:
             return False
 
     # ── tool-side helpers ────────────────────────────────────────────────────
+    def at_capacity(self) -> bool:
+        """Whether this follower already tracks ``MAX_PENDING`` undelivered records."""
+        with self._lock:
+            return len(self._records) >= MAX_PENDING
+
     def injection_allowed(self) -> bool:
         """Whether this profile's config grants the plugin gateway injection (same key the host reads)."""
         from . import tools
@@ -538,14 +607,45 @@ class ResultFollower:
 
 def task_request(rec: dict) -> tuple[dict, dict]:
     """(headers, params) for a task RPC (GetTask, SubscribeToTask, CancelTask) on a pending record's
-    peer; the auth header is re-resolved from config each time."""
+    peer; the auth header is re-resolved from config each time, and left out when that peer now points
+    at another endpoint than the record's (a task tool's target built from the current endpoint,
+    ``pending`` False, is not a record)."""
     from . import tools
     peer = tools._resolve_peer(rec["peer"]) if rec.get("peer") else None
+    if rec.get("pending") is not False and _endpoint_moved(rec, peer):
+        peer = None  # the current token never goes to the old endpoint
     headers = tools._auth_header((peer or {}).get("auth", {}) or {})
     params: dict[str, Any] = {"id": rec["task_id"]}
     if rec.get("tenant"):
         params["tenant"] = rec["tenant"]
     return headers, params
+
+
+def _origin(url: str) -> tuple[str, str, Optional[int]]:
+    parts = urllib.parse.urlsplit(url or "")
+    scheme = parts.scheme.lower()
+    return scheme, (parts.hostname or "").lower(), parts.port or {"http": 80, "https": 443}.get(scheme)
+
+
+def origin_key(url: str) -> str:
+    """``scheme://host:port`` of ``url`` (default ports filled in), as stored in a record's ``peer_origin``."""
+    scheme, host, port = _origin(url)
+    return f"{scheme}://{host}:{port}"
+
+
+def _endpoint_moved(rec: dict, peer: Optional[dict]) -> bool:
+    """Whether the configured ``peer`` of ``rec`` now points at another scheme, host or port than it did
+    when the record was created (the operator moved it). The record's rpc url may come from the peer's
+    Agent Card, on another origin than the configured URL, so it is the configured URL's origin at that
+    moment (``peer_origin``) that is compared. A record without it (an earlier version's) and a peer
+    named by its URL are never moved."""
+    stored = rec.get("peer_origin")
+    if not stored or peer is None or str(rec.get("peer") or "").startswith(("http://", "https://")):
+        return False
+    try:
+        return origin_key(peer.get("url", "")) != stored
+    except ValueError:  # an unparsable port
+        return True
 
 
 def _read(path: Path) -> Optional[dict]:
@@ -556,14 +656,14 @@ def _read(path: Path) -> Optional[dict]:
     return None
 
 
-def read_record(task_id: str) -> Optional[dict]:
-    """This profile's pending record of ``task_id``, None once delivered (or never made here)."""
-    return _read(get_hermes_home() / PENDING_DIR / _record_name(task_id))
+def find_records(task_id: str) -> list[dict]:
+    """This profile's pending records of ``task_id``: one per peer that returned that id, oldest first."""
+    return [rec for rec in list_records() if rec["task_id"] == task_id]
 
 
-def read_delivered(task_id: str) -> Optional[dict]:
-    """The tombstone of ``task_id`` (its result text and ``delivered_at``), None if not delivered."""
-    return _read(get_hermes_home() / PENDING_DIR / _tombstone_name(task_id))
+def find_delivered(task_id: str) -> list[dict]:
+    """The tombstones of ``task_id`` (result text and ``delivered_at``), any age: one per peer."""
+    return [rec for rec in list_delivered(max_age=float("inf")) if rec["task_id"] == task_id]
 
 
 def list_records() -> list[dict]:
@@ -585,12 +685,13 @@ def list_delivered(max_age: float = DELIVERED_LISTED, now: Optional[float] = Non
     return []
 
 
-def update_record(task_id: str, **fields: Any) -> Optional[dict]:
-    """Change fields of this profile's pending record through its follower (under the delivery lock)
-    or, with none running in this process, in the file; None when there is no such record."""
+def update_record(target: dict, **fields: Any) -> Optional[dict]:
+    """Change fields of this profile's pending record of ``target`` (its peer, rpc url and task id)
+    through its follower (under the delivery lock) or, with none running in this process, in the file;
+    None when there is no such record."""
     if (fol := current_follower()) is not None:
-        return fol.update(task_id, **fields)
-    path = get_hermes_home() / PENDING_DIR / _record_name(task_id)
+        return fol.update(target, **fields)
+    path = _record_path(get_hermes_home() / PENDING_DIR, target)
     if (rec := _read(path)) is None:
         return None
     rec.update(fields)
@@ -601,14 +702,16 @@ def update_record(task_id: str, **fields: Any) -> Optional[dict]:
 
 
 def new_record(*, peer: str, rpc_url: str, task_id: str, context_id: str, tenant: str,
-               caller: dict[str, Any], state: str = "") -> dict[str, Any]:
+               caller: dict[str, Any], state: str = "", peer_url: str = "") -> dict[str, Any]:
     rec: dict[str, Any] = {"peer": peer, "rpc_url": rpc_url, "task_id": task_id, "context_id": context_id,
                            "session_key": caller.get("session_key") or "", "origin": caller.get("origin"),
                            "created_at": time.time(), "state": _norm_state(state)}
     if tenant:
         rec["tenant"] = tenant
+    if peer_url:  # the configured url of the peer now: what a later config change is compared with
+        rec["peer_origin"] = origin_key(peer_url)
     return rec
 
 
-__all__ = ["ResultFollower", "capture_caller", "current_follower", "format_result", "list_delivered", "list_records",
-           "new_record", "read_delivered", "read_record", "register_context", "start_follower", "stop_follower", "task_request", "update_record"]
+__all__ = ["ResultFollower", "capture_caller", "current_follower", "find_delivered", "find_records", "format_result",
+           "list_delivered", "list_records", "new_record", "register_context", "start_follower", "stop_follower", "task_request", "update_record"]

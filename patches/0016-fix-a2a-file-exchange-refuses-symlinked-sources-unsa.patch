@@ -1,0 +1,387 @@
+From ef398317b777c33433764c9742b3b6102d961978 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 07:11:25 +0000
+Subject: [PATCH 16/22] fix(a2a): file exchange refuses symlinked sources,
+ unsafe context ids and a symlinked context folder
+
+- check_outbound refuses a path whose final component is a symlink and records the size it
+  saw; stage_outbound opens each source with O_NOFOLLOW and requires, by fstat, the regular
+  file of that size.
+- A send with files and a context id that is not one safe path component is refused before
+  anything is written; exchange.context_dir and the caller-side import_results refuse such ids.
+- The context folder must be a real directory directly under the real exchange root: a symlink
+  there is refused on import, export and staging.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/exchange.py       |  89 ++++++++++++----
+ plugins/platforms/a2a/tools.py          |  18 ++--
+ tests/plugins/test_a2a_review2_files.py | 130 ++++++++++++++++++++++++
+ 3 files changed, 211 insertions(+), 26 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_review2_files.py
+
+diff --git a/plugins/platforms/a2a/exchange.py b/plugins/platforms/a2a/exchange.py
+index 010cf30bd4..93da87b5bd 100644
+--- a/plugins/platforms/a2a/exchange.py
++++ b/plugins/platforms/a2a/exchange.py
+@@ -28,10 +28,12 @@ import urllib.parse
+ import urllib.request
+ import uuid
+ from pathlib import Path
+-from typing import Any, Optional
++from typing import Any, NamedTuple, Optional
+ 
+ from hermes_constants import get_default_hermes_root, get_hermes_home, mkdir_under_hermes_home
+ 
++from . import protocol
++
+ EXCHANGE_DIR = "a2a_exchange"
+ FILES_DIR = "a2a_files"  # <caller home>/a2a_files/<context_id>/: result files a caller received
+ OUT_DIR = "out"  # <exchange>/<context_id>/out/: result files a receiving agent returned
+@@ -52,8 +54,31 @@ def exchange_root() -> Path:
+     return get_default_hermes_root(home=get_hermes_home()) / EXCHANGE_DIR
+ 
+ 
++def _checked_context_id(context_id: str) -> str:
++    """``context_id`` when it is one safe path component (ASCII letters, digits, ``-``, ``_``).
++    Raises ValueError: any other id (``..``, ``/``, empty) could name a folder outside the root."""
++    if not context_id or not protocol.is_file_safe_context_id(context_id):
++        raise ValueError(f"unsafe context id for file transfer: {context_id!r}")
++    return context_id
++
++
+ def context_dir(context_id: str) -> Path:
+-    return exchange_root() / context_id
++    """``<exchange root>/<context_id>``. Raises ValueError for an unsafe id."""
++    return exchange_root() / _checked_context_id(context_id)
++
++
++def _real_context_dir(context_id: str) -> str:
++    """The context folder spelled under the REAL exchange root, its own name left unresolved, and
++    refused (FileRefused) unless it is a real directory there: a symlink is never followed."""
++    folder = context_dir(context_id)
++    real = os.path.join(os.path.realpath(folder.parent), folder.name)
++    try:
++        st = os.lstat(real)
++    except OSError:
++        raise FileRefused("exchange folder missing") from None
++    if not stat.S_ISDIR(st.st_mode):
++        raise FileRefused("exchange folder of this context is not a real directory")
++    return real
+ 
+ 
+ def refused_note(name: str, reason: str) -> str:
+@@ -109,11 +134,11 @@ def task_file_parts(task: Any) -> list[dict]:
+ # ── low-level: verified open, hash, copy ─────────────────────────────────────
+ 
+ def _open_below(base: Path, path: str) -> tuple[int, int, str]:
+-    """Open ``path`` inside ``base`` without following any symlink below ``base``:
+-    (file fd, parent dir fd, leaf name). Raises FileRefused."""
++    """Open ``path`` inside ``base`` without following any symlink from ``base`` itself down
++    (only ``base``'s parent is resolved): (file fd, parent dir fd, leaf name). Raises FileRefused."""
+     if not path or not os.path.isabs(path) or os.path.normpath(path) != path:
+         raise FileRefused("not a normalized absolute path")
+-    real_base = os.path.realpath(base)
++    real_base = os.path.join(os.path.realpath(base.parent), base.name)
+     rel = None
+     for spelling in (str(base), real_base):
+         candidate = os.path.relpath(path, spelling)
+@@ -122,9 +147,9 @@ def _open_below(base: Path, path: str) -> tuple[int, int, str]:
+             break
+     if rel is None:
+         raise FileRefused("outside this context's exchange folder")
+-    parts = rel.split(os.sep)
++    parts = [base.name, *rel.split(os.sep)]
+     try:
+-        dir_fd = os.open(real_base, os.O_RDONLY | os.O_DIRECTORY)
++        dir_fd = os.open(os.path.dirname(real_base), os.O_RDONLY | os.O_DIRECTORY)
+     except OSError:
+         raise FileRefused("exchange folder missing") from None
+     try:
+@@ -198,8 +223,15 @@ def _unique(dest_dir: Path, name: str) -> Path:
+ 
+ # ── sender: stage files into the exchange folder ─────────────────────────────
+ 
+-def check_outbound(paths: Any) -> list[str]:
+-    """Validate the ``files`` argument of a2a_call -> absolute paths. Raises ValueError."""
++class Outbound(NamedTuple):
++    """A file ``check_outbound`` accepted: its absolute path and the size it had then."""
++    path: str
++    size: int
++
++
++def check_outbound(paths: Any) -> list[Outbound]:
++    """Validate the ``files`` argument of a2a_call -> the accepted files. A symlink as the file
++    itself is refused. Raises ValueError."""
+     if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
+         raise ValueError("'files' must be a list of file paths")
+     if len(paths) > MAX_FILES:
+@@ -208,29 +240,43 @@ def check_outbound(paths: Any) -> list[str]:
+     for raw in paths:
+         path = os.path.abspath(os.path.expanduser(raw.strip()))
+         try:
+-            st = os.stat(path)
++            st = os.lstat(path)
+         except OSError:
+             raise ValueError(f"file not found: {raw}") from None
++        if stat.S_ISLNK(st.st_mode):
++            raise ValueError(f"symlink not allowed: {raw}")
+         if not stat.S_ISREG(st.st_mode):
+             raise ValueError(f"not a regular file: {raw}")
+         if st.st_size > MAX_FILE_BYTES:
+             raise ValueError(f"file larger than {MAX_FILE_BYTES // (1024 * 1024)} MB: {raw}")
+-        out.append(path)
++        out.append(Outbound(path, st.st_size))
+     return out
+ 
+ 
+-def stage_outbound(paths: list[str], context_id: str, scope: str) -> list[dict]:
+-    """Copy each file into ``<exchange>/<context_id>/<scope>-<name>`` -> its file parts."""
++def stage_outbound(files: list[Outbound], context_id: str, scope: str) -> list[dict]:
++    """Copy each file into ``<exchange>/<context_id>/<scope>-<name>`` -> its file parts. The
++    context folder must be a real directory (never a symlink); each source is opened without
++    following a symlink and must still be the regular file of the size ``check_outbound`` saw."""
+     folder = context_dir(context_id)
+-    mkdir_under_hermes_home(folder)
++    if not os.path.lexists(folder):
++        mkdir_under_hermes_home(folder)
++    try:
++        _real_context_dir(context_id)
++    except FileRefused as e:
++        raise ValueError(f"{e}: {folder}") from None
+     parts = []
+-    for path in paths:
++    for path, size in files:
+         name = os.path.basename(path)
+-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
++        try:
++            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
++        except OSError as e:
++            if e.errno == errno.ELOOP:
++                raise ValueError(f"symlink not allowed: {path}") from None
++            raise
+         try:
+             st = os.fstat(fd)
+-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
+-                raise ValueError(f"not a regular file within the size limit: {path}")
++            if not stat.S_ISREG(st.st_mode) or st.st_size != size or st.st_size > MAX_FILE_BYTES:
++                raise ValueError(f"not the regular file of {size} bytes that was checked: {path}")
+             dest = _unique(folder, f"{scope[:12]}-{_safe_name(name)}")
+             sha = _copy(fd, dest)
+             parts.append(file_part(dest, name, st.st_size, sha))
+@@ -310,7 +356,10 @@ def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[lis
+     A file is accepted ONLY when its realpath lies inside the task's own context folder, which
+     keeps every other Hermes home path (``.env``, ``auth.json``, other contexts) out."""
+     folder = context_dir(context_id)
+-    real_folder = os.path.realpath(folder)
++    try:
++        real_folder = _real_context_dir(context_id)
++    except FileRefused as e:
++        return [], [refused_note(os.path.basename(raw.strip()), str(e)) for raw in paths]
+     parts, notes, seen = [], [], set()
+     for raw in paths:
+         name = os.path.basename(raw.strip())
+@@ -352,6 +401,8 @@ def import_results(task: Any, context_id: str) -> str:
+     parts = task_file_parts(task)
+     if not parts or not context_id:
+         return ""
++    if not protocol.is_file_safe_context_id(context_id):
++        return "\n".join(refused_note(_safe_name(p.get("filename") or ""), "unsafe context id") for p in parts)
+     paths, notes = import_parts(parts, context_id, get_hermes_home() / FILES_DIR / context_id)
+     lines = [f"[file received: {p}]" for p in paths] + notes
+     return "\n".join(lines)
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index dc60996dad..de05f0edd3 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -96,24 +96,28 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
+ 
+ 
+ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: str,
+-                       configuration: Optional[dict] = None, files: Optional[list[str]] = None) -> tuple[Any, str, str, str, str]:
++                       configuration: Optional[dict] = None,
++                       files: Optional[list[exchange.Outbound]] = None) -> tuple[Any, str, str, str, str]:
+     """POST one SendMessage -> (payload, context_id, rpc_url, rpc_id, tenant). Raises urllib errors /
+     ValueError for the caller to format; handles redaction, audit, outbound persistence, metrics.
+-    ``files`` (checked paths): staged into the shared exchange folder of the context and sent as
+-    ``file://`` Parts; only to a loopback endpoint (D9)."""
++    ``files`` (from ``exchange.check_outbound``): staged into the shared exchange folder of the context and sent as
++    ``file://`` Parts; only to a loopback endpoint and a context id that is one safe path component (D9)."""
++    ctx = context_id or protocol.new_context_id()
++    if files and not protocol.is_file_safe_context_id(ctx):  # often copied from a peer's reply
++        raise ValueError(f"Error: unsafe context id for file transfer: {ctx!r} (only ASCII letters, digits, "
++                         f"'-' and '_'; omit context_id to start a new conversation); nothing was sent.")
+     headers = _auth_header(peer.get("auth", {}) or {})
+     timeout = int(peer.get("timeout", _DEFAULT_TIMEOUT))
+     rpc_url, tenant = _peer_endpoint(agent_label, peer)
+     if files and not exchange.is_loopback_url(rpc_url):  # the card may point the RPC elsewhere
+         raise ValueError(f"Error: {exchange.REMOTE_REFUSED} (peer '{agent_label}' is served at {rpc_url}).")
+-    ctx = context_id or protocol.new_context_id()
+     safe_message = security.redact_outbound(message)
+     # v1.0: contextId lives inside the Message, not at the params top level.
+     rpc_params: dict[str, Any] = {"message": protocol.text_message(protocol.ROLE_USER, safe_message, context_id=ctx)}
+     rpc_body: dict[str, Any] = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "SendMessage", "params": rpc_params}
+     if files:
+         rpc_params["message"]["parts"] += exchange.stage_outbound(files, ctx, rpc_body["id"])
+-        safe_message += "\n" + "\n".join(f"[file sent: {os.path.basename(f)}]" for f in files)
++        safe_message += "\n" + "\n".join(f"[file sent: {os.path.basename(f.path)}]" for f in files)
+     if tenant:
+         rpc_body["params"]["tenant"] = tenant
+     if configuration:
+@@ -147,7 +151,7 @@ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
+ 
+ 
+ def _send_task(agent_label: str, peer: dict, message: str, context_id: str,
+-               files: Optional[list[str]] = None) -> tuple[str, str, str]:
++               files: Optional[list[exchange.Outbound]] = None) -> tuple[str, str, str]:
+     """One blocking SendMessage to a peer -> (reply_text, context_id, state)."""
+     payload, ctx, _rpc, rpc_id, _tenant = _post_send_message(agent_label, peer, message, context_id, files=files)
+     return _record_reply(payload, ctx, rpc_id)
+@@ -303,7 +307,7 @@ def _call_error(agent: str, e: Exception) -> str:
+ 
+ 
+ def _call_blocking(agent: str, peer: dict, message: str, context_id: str, note: str = "",
+-                   files: Optional[list[str]] = None) -> str:
++                   files: Optional[list[exchange.Outbound]] = None) -> str:
+     try:
+         reply, reply_ctx, state = _send_task(agent, peer, message, context_id, files=files)
+     except Exception as e:
+diff --git a/tests/plugins/test_a2a_review2_files.py b/tests/plugins/test_a2a_review2_files.py
+new file mode 100644
+index 0000000000..b11e1c1f02
+--- /dev/null
++++ b/tests/plugins/test_a2a_review2_files.py
+@@ -0,0 +1,130 @@
++"""A2A same-host file transfer (D9), path safety: a symlink sent as a file, an unsafe context id
++on a send with files, and a context folder that is a symlink are refused, and nothing is written
++outside the exchange root."""
++
++from __future__ import annotations
++
++import hashlib
++import os
++import re
++from pathlib import Path
++
++import pytest
++
++from plugins.platforms.a2a import exchange, tools
++from tests.plugins.test_a2a_async_client import _call, _config, _home
++
++
++def _tree(top: Path) -> set[str]:
++    """Every entry below ``top`` (symlinks not followed)."""
++    found = set()
++    for dirpath, dirnames, filenames in os.walk(top):
++        found.update(os.path.join(dirpath, n) for n in dirnames + filenames)
++    return found
++
++
++def _part(path: Path, name: str) -> dict:
++    data = path.read_bytes()
++    return exchange.file_part(path, name, len(data), hashlib.sha256(data).hexdigest())
++
++
++# ── G1: a symlink is never sent as a file ────────────────────────────────────
++
++def test_check_outbound_refuses_a_symlink_and_accepts_a_plain_file(tmp_path):
++    plain = tmp_path / "notes.txt"
++    plain.write_text("hello")
++    secret = tmp_path / "secret.txt"
++    secret.write_text("API_KEY=x")
++    link = tmp_path / "harmless.txt"
++    link.symlink_to(secret)
++    with pytest.raises(ValueError, match=re.escape(f"symlink not allowed: {link}")):
++        exchange.check_outbound([str(link)])
++    assert exchange.check_outbound([str(plain)]) == [exchange.Outbound(str(plain), 5)]
++
++
++def test_staging_refuses_a_file_swapped_after_the_check(tmp_path):
++    src = tmp_path / "notes.txt"
++    src.write_text("hello")
++    secret = tmp_path / "secret.txt"
++    secret.write_text("API_KEY=x")
++    [checked] = exchange.check_outbound([str(src)])
++    src.unlink()
++    src.symlink_to(secret)  # swapped for a link between the check and the copy
++    with pytest.raises(ValueError, match="symlink not allowed"):
++        exchange.stage_outbound([checked], "ctx-swap-link", "rpc1")
++    src.unlink()
++    src.write_text("hello, but longer")  # swapped for another regular file
++    with pytest.raises(ValueError, match="that was checked"):
++        exchange.stage_outbound([checked], "ctx-swap-size", "rpc2")
++    staged = [p for p in _tree(exchange.exchange_root()) if os.path.isfile(p)]
++    assert staged == []
++
++
++# ── G2: a send with files refuses an unsafe context id before writing anything ──
++
++@pytest.mark.parametrize("bad", ["../../x", "/abs/x"])
++def test_send_with_unsafe_context_id_writes_nothing(monkeypatch, tmp_path, bad):
++    context_id = str(tmp_path / "abs" / "x") if bad.startswith("/") else bad
++    src = tmp_path / "a.txt"
++    src.write_text("x")
++    _config(monkeypatch, "http://127.0.0.1:9/", is_async=False)
++    monkeypatch.setattr(tools, "_peer_endpoint", lambda *a: ("http://127.0.0.1:9/", ""))
++    posted = []
++    monkeypatch.setattr(tools, "_http_post_json", lambda *a, **k: posted.append(a) or {"result": {}})
++    before = _tree(tmp_path)
++    out = _call({"files": [str(src)], "context_id": context_id})
++    assert "unsafe context id for file transfer" in out and "nothing was sent" in out, out
++    assert not posted
++    assert _tree(tmp_path) == before
++
++
++@pytest.mark.parametrize("bad", ["../escaped", "/abs/x", "a/b", ""])
++def test_context_dir_refuses_an_unsafe_id(bad):
++    with pytest.raises(ValueError, match="unsafe context id"):
++        exchange.context_dir(bad)
++
++
++def test_caller_side_import_refuses_an_unsafe_context_id(tmp_path):
++    bad = "../../escaped"
++    outside = Path(os.path.normpath(exchange.exchange_root() / bad))
++    outside.mkdir(parents=True)
++    (outside / "r.bin").write_bytes(b"result")
++    before = _tree(tmp_path)
++    task = {"artifacts": [{"parts": [_part(outside / "r.bin", "r.bin")]}]}
++    lines = exchange.import_results(task, bad)
++    assert "[file refused: r.bin: unsafe context id]" in lines and "[file received:" not in lines
++    assert _tree(tmp_path) == before
++
++
++# ── G3: a context folder that is a symlink is refused everywhere ─────────────
++
++def test_symlinked_context_folder_refused_for_import_export_and_staging(tmp_path):
++    ctx = "ctx-linked"
++    elsewhere = tmp_path / "elsewhere"
++    elsewhere.mkdir()
++    (elsewhere / "r.bin").write_bytes(b"not for the peer")
++    exchange.exchange_root().mkdir(parents=True)
++    folder = exchange.context_dir(ctx)
++    folder.symlink_to(elsewhere, target_is_directory=True)
++    before = _tree(tmp_path)
++
++    # import: by the link's spelling and by the target's
++    dest = _home() / "received"
++    parts = [_part(elsewhere / "r.bin", "direct.bin"),
++             {**_part(elsewhere / "r.bin", "via-link.bin"), "url": exchange.file_url(folder / "r.bin")}]
++    paths, notes = exchange.import_parts(parts, ctx, dest)
++    assert paths == [] and len(notes) == 2, notes
++    # export: a result file named through the link or at the target
++    out_parts, out_notes = exchange.export_results([str(folder / "r.bin"), str(elsewhere / "r.bin")], ctx, "task1")
++    assert out_parts == [] and len(out_notes) == 2, out_notes
++    assert all("not a real directory" in n for n in out_notes)
++    # staging: a send's files are not copied through the link
++    src = tmp_path / "a.txt"
++    src.write_text("x")
++    checked = exchange.check_outbound([str(src)])
++    before_src = _tree(tmp_path)
++    with pytest.raises(ValueError, match="not a real directory"):
++        exchange.stage_outbound(checked, ctx, "rpc1")
++
++    assert _tree(tmp_path) == before_src == before | {str(src)}
++    assert sorted(p.name for p in elsewhere.iterdir()) == ["r.bin"]
+-- 
+2.47.3
+

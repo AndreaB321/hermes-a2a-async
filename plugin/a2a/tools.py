@@ -96,24 +96,30 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
 
 
 def _post_send_message(agent_label: str, peer: dict, message: str, context_id: str,
-                       configuration: Optional[dict] = None, files: Optional[list[str]] = None) -> tuple[Any, str, str, str, str]:
+                       configuration: Optional[dict] = None,
+                       files: Optional[list[exchange.Outbound]] = None) -> tuple[Any, str, str, str, str]:
     """POST one SendMessage -> (payload, context_id, rpc_url, rpc_id, tenant). Raises urllib errors /
     ValueError for the caller to format; handles redaction, audit, outbound persistence, metrics.
-    ``files`` (checked paths): staged into the shared exchange folder of the context and sent as
-    ``file://`` Parts; only to a loopback endpoint (D9)."""
+    ``files`` (from ``exchange.check_outbound``): staged into the shared exchange folder of the context and sent as
+    ``file://`` Parts; only to a loopback endpoint and a context id that is one safe path component (D9)."""
+    ctx = context_id or protocol.new_context_id()
+    if files and not protocol.is_file_safe_context_id(ctx):  # often copied from a peer's reply
+        raise ValueError(f"Error: unsafe context id for file transfer: {ctx!r} (only ASCII letters, digits, "
+                         f"'-' and '_'; omit context_id to start a new conversation); nothing was sent.")
     headers = _auth_header(peer.get("auth", {}) or {})
     timeout = int(peer.get("timeout", _DEFAULT_TIMEOUT))
     rpc_url, tenant = _peer_endpoint(agent_label, peer)
     if files and not exchange.is_loopback_url(rpc_url):  # the card may point the RPC elsewhere
         raise ValueError(f"Error: {exchange.REMOTE_REFUSED} (peer '{agent_label}' is served at {rpc_url}).")
-    ctx = context_id or protocol.new_context_id()
     safe_message = security.redact_outbound(message)
     # v1.0: contextId lives inside the Message, not at the params top level.
     rpc_params: dict[str, Any] = {"message": protocol.text_message(protocol.ROLE_USER, safe_message, context_id=ctx)}
     rpc_body: dict[str, Any] = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "SendMessage", "params": rpc_params}
+    staged: list[dict] = []
     if files:
-        rpc_params["message"]["parts"] += exchange.stage_outbound(files, ctx, rpc_body["id"])
-        safe_message += "\n" + "\n".join(f"[file sent: {os.path.basename(f)}]" for f in files)
+        staged = exchange.stage_outbound(files, ctx, rpc_body["id"])
+        rpc_params["message"]["parts"] += staged
+        safe_message += "\n" + "\n".join(f"[file sent: {os.path.basename(f.path)}]" for f in files)
     if tenant:
         rpc_body["params"]["tenant"] = tenant
     if configuration:
@@ -121,10 +127,17 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
     security.audit("outbound", agent_label, rpc_body["id"], safe_message)
     protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
     protocol.metrics.outbound_total += 1
-    resp = _http_post_json(rpc_url, rpc_body, headers, timeout)
-    if "error" in resp:
-        raise ValueError(f"Peer '{agent_label}' returned an error: {resp['error'].get('message', resp['error'])}")
-    return protocol.unwrap_send_message_response(resp.get("result", {})), ctx, rpc_url, rpc_body["id"], tenant
+    try:
+        resp = _http_post_json(rpc_url, rpc_body, headers, timeout)
+        if "error" in resp:
+            raise ValueError(f"Peer '{agent_label}' returned an error: {resp['error'].get('message', resp['error'])}")
+    except BaseException:  # the send was refused or never arrived: the staged copies would only linger
+        exchange.remove_staged(staged, ctx)
+        raise
+    payload = protocol.unwrap_send_message_response(resp.get("result", {}))
+    if staged and isinstance(payload, dict) and (payload.get("status") or {}).get("state") == protocol.STATE_REJECTED:
+        exchange.remove_staged(staged, ctx)  # busy context, anti-loop...: the peer took no file
+    return payload, ctx, rpc_url, rpc_body["id"], tenant
 
 
 def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
@@ -147,7 +160,7 @@ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
 
 
 def _send_task(agent_label: str, peer: dict, message: str, context_id: str,
-               files: Optional[list[str]] = None) -> tuple[str, str, str]:
+               files: Optional[list[exchange.Outbound]] = None) -> tuple[str, str, str]:
     """One blocking SendMessage to a peer -> (reply_text, context_id, state)."""
     payload, ctx, _rpc, rpc_id, _tenant = _post_send_message(agent_label, peer, message, context_id, files=files)
     return _record_reply(payload, ctx, rpc_id)
@@ -167,7 +180,7 @@ def _record_reply(payload: Any, ctx: str, rpc_id: str) -> tuple[str, str, str]:
 
 
 def _with_result_files(text: str, task: Any, context_id: str) -> str:
-    """``text`` plus the peer's result files, verified and linked into this profile's
+    """``text`` plus the peer's result files, verified and copied into this profile's
     ``a2a_files/<context_id>/`` (one ``[file received: <path>]`` or refusal line each)."""
     lines = exchange.import_results(task, context_id) if protocol.is_file_safe_context_id(context_id) else ""
     return "\n\n".join(filter(None, [text, lines]))
@@ -246,6 +259,14 @@ def a2a_call(args: dict, **_: Any) -> str:
         return _call_blocking(agent, peer, message, context_id,
                               note=_BLOCKING_NO_INJECTION.format(plugin_id=getattr(fol.ctx, "plugin_id", "platforms/a2a")),
                               files=files)
+    from gateway.session_context import async_delivery_supported, get_session_env
+    if get_session_env("HERMES_SESSION_PLATFORM", "") == "a2a" or not async_delivery_supported():
+        # Serving an inbound A2A task, this turn's reply completes that task; a later result would
+        # land in a session with no open task and be dropped.
+        return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_WAKE, files=files)
+    if fol.at_capacity():
+        return _call_blocking(agent, peer, message, context_id,
+                              note=_BLOCKING_AT_CAPACITY.format(limit=_follower.MAX_PENDING), files=files)
     if (caller := _follower.capture_caller()) is None:
         return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_SESSION, files=files)
     try:
@@ -254,15 +275,17 @@ def a2a_call(args: dict, **_: Any) -> str:
     except Exception as e:
         return _call_error(agent, e)
     task_id = str(payload.get("id") or "") if isinstance(payload, dict) else ""
-    state = str(((payload.get("status") or {}) if isinstance(payload, dict) else {}).get("state") or "")
+    state = _follower._norm_state(((payload.get("status") or {}) if isinstance(payload, dict) else {}).get("state"))
     if not task_id or not state or _follower.is_client_terminal(state):  # answered at once: no pending record
         return _format_reply(agent, *_record_reply(payload, ctx, rpc_id), note=_BLOCKING_TERMINAL if task_id else "")
     reply_ctx = str(payload.get("contextId") or ctx)
     fol.add(_follower.new_record(peer=agent, rpc_url=rpc_url, task_id=task_id, context_id=reply_ctx,
-                                 tenant=tenant, caller=caller, state=state))
-    return (f"[{agent} · context {reply_ctx} · {_follower.short_state(state)}]\n"
-            f"Task {task_id} accepted; the peer is working on it asynchronously. Its result will arrive later "
-            f"as a new message starting with '[A2A result] peer={agent} task={task_id}'. Do not poll or call "
+                                 tenant=tenant, caller=caller, state=state,
+                                 peer_url=str(peer.get("url") or "")))
+    shown_task = security.safe_label(task_id)  # the peer chose both ids; the record keeps them raw
+    return (f"[{agent} · context {security.safe_label(reply_ctx)} · {_follower.short_state(state)}]\n"
+            f"Task {shown_task} accepted; the peer is working on it asynchronously. Its result will arrive later "
+            f"as a new message starting with '[A2A result] peer={agent} task={shown_task}'. Do not poll or call "
             f"again for it; carry on with other work.")
 
 
@@ -271,6 +294,10 @@ _BLOCKING_NO_FOLLOWER = ("ran blocking: no A2A result follower runs for this pro
 _BLOCKING_NO_INJECTION = ("ran blocking: async results need plugins.entries.{plugin_id}.allow_gateway_injection: "
                           "true in config.yaml")
 _BLOCKING_NO_SESSION = "ran blocking: no caller session to deliver a later result to"
+_BLOCKING_NO_WAKE = ("ran blocking: this session cannot be woken later to receive the result (it serves an "
+                     "inbound A2A task, or its channel has no async delivery)")
+_BLOCKING_AT_CAPACITY = ("ran blocking: the limit of {limit} pending async tasks for this profile is reached; "
+                         "calls run async again once some of those results have arrived")
 _BLOCKING_TERMINAL = "the peer finished at once, so no async result will follow"
 
 
@@ -291,7 +318,7 @@ def _call_error(agent: str, e: Exception) -> str:
 
 
 def _call_blocking(agent: str, peer: dict, message: str, context_id: str, note: str = "",
-                   files: Optional[list[str]] = None) -> str:
+                   files: Optional[list[exchange.Outbound]] = None) -> str:
     try:
         reply, reply_ctx, state = _send_task(agent, peer, message, context_id, files=files)
     except Exception as e:
@@ -300,11 +327,12 @@ def _call_blocking(agent: str, peer: dict, message: str, context_id: str, note: 
 
 
 def _format_reply(agent: str, reply: str, reply_ctx: str, state: str, note: str = "") -> str:
-    short_state = state.replace("TASK_STATE_", "").replace("_", "-").lower()  # v0.3 states pass through
-    header = f"[{agent} · context {reply_ctx}" + (f" · {short_state}" if state else "") + "]"
+    from . import follower as _follower
+    state, shown_ctx = _follower._norm_state(state), security.safe_label(reply_ctx)  # both chosen by the peer
+    header = f"[{agent} · context {shown_ctx}" + (f" · {_follower.short_state(state)}" if state else "") + "]"
     body = reply or "(no text reply)"
     if state == protocol.STATE_INPUT_REQUIRED:
-        body += f"\n\n(The peer needs more input — answer by calling a2a_call again with context_id '{reply_ctx}'.)"
+        body += f"\n\n(The peer needs more input — answer by calling a2a_call again with context_id '{shown_ctx}'.)"
     return f"{header}\n{body}" + (f"\n\n(Async call {note}.)" if note else "")
 
 
@@ -348,16 +376,52 @@ def a2a_history(args: dict, **_: Any) -> str:
     return "\n".join(lines)
 
 
+def _task_args(args: dict) -> tuple[str, str]:
+    """(task_id, agent) arguments of a task tool."""
+    return (str(args.get("task_id") or args.get("taskId") or args.get("id") or "").strip(),
+            str(args.get("agent") or args.get("agent_name") or "").strip())
+
+
+def _task_records(task_id: str, agent: str) -> tuple[list[dict], list[dict]]:
+    """(pending records, delivered tombstones) of ``task_id`` in this profile. Peers choose task ids,
+    so several peers may share one; when ``agent`` is the peer of some of them, only that peer's count."""
+    from . import follower as _follower
+    pending, done = _follower.find_records(task_id), _follower.find_delivered(task_id)
+    if agent and any(rec.get("peer") == agent for rec in pending + done):
+        pending, done = ([rec for rec in recs if rec.get("peer") == agent] for recs in (pending, done))
+    return pending, done
+
+
+def _names_other_peer(agent: str, rec: dict) -> bool:
+    """Whether ``agent`` (a configured peer name or URL) is a peer other than the record's."""
+    if not agent or agent == rec.get("peer"):
+        return False
+    named, own = _resolve_peer(agent), _resolve_peer(str(rec.get("peer") or ""))
+    return named is not None and (own is None or named.get("url") != own.get("url"))
+
+
+def _pick(task_id: str, recs: list[dict], agent: str) -> tuple[Optional[dict], str]:
+    """The one record of ``recs`` -> (record, ""); (None, error naming the peers) when several remain
+    and ``agent`` does not choose among them; (None, "") when there is none or ``agent`` names another
+    peer (the caller then resolves ``agent`` itself)."""
+    if len(recs) == 1 and not _names_other_peer(agent, recs[0]):
+        return recs[0], ""
+    if recs and (not agent or any(rec.get("peer") == agent for rec in recs)):
+        peers = ", ".join(sorted({f"'{rec.get('peer', '?')}'" for rec in recs}))
+        return None, (f"Error: task '{task_id}' matches async calls to more than one peer ({peers}); pass "
+                      f"'agent' with the name of the peer you mean.")
+    return None, ""
+
+
 def _task_target(args: dict) -> tuple[Optional[dict], str]:
     """(target, error) for a task tool: ``target`` is the pending record of ``task_id`` in this
     profile, else one built from ``agent`` (a configured peer name or URL); ``pending`` says which."""
-    task_id = str(args.get("task_id") or args.get("taskId") or args.get("id") or "").strip()
-    agent = str(args.get("agent") or args.get("agent_name") or "").strip()
+    task_id, agent = _task_args(args)
     if not task_id:
         return None, "Error: 'task_id' is required."
-    from . import follower as _follower
-    if rec := _follower.read_record(task_id):
-        return {**rec, "pending": True}, ""
+    rec, error = _pick(task_id, _task_records(task_id, agent)[0], agent)
+    if rec is not None or error:
+        return ({**rec, "pending": True} if rec is not None else None), error
     if not agent:
         return None, (f"Error: task '{task_id}' is not one of this profile's pending async calls (see "
                       f"a2a_task_list); pass 'agent' (the peer it was sent to).")
@@ -387,15 +451,25 @@ def _task_header(target: dict, task: dict, state: str) -> str:
 
 def _short_state(state: str) -> str:
     from . import follower as _follower
+    if state == _follower._LOST:  # the follower's own state of a result that cannot arrive
+        return state
     return _follower.short_state(_follower._norm_state(state)) if state else "unknown"
+
+
+def _peer_error(target: dict, message: Any) -> str:
+    """A peer's error message as framed, filtered peer text (it chose every character of it)."""
+    return security.frame_peer_reply(target["peer"], target["task_id"], str(message))
 
 
 def a2a_task_get(args: dict, **_: Any) -> str:
     """GetTask on the peer: state, latest progress text, final text once terminal."""
     from . import follower as _follower
-    task_id = str(args.get("task_id") or args.get("taskId") or args.get("id") or "").strip()
-    if task_id and not _follower.read_record(task_id) and (done := _follower.read_delivered(task_id)):
-        return _delivered_result(done)
+    task_id, agent = _task_args(args)
+    pending, done = _task_records(task_id, agent) if task_id else ([], [])
+    if not pending:
+        rec, error = _pick(task_id, done, agent)
+        if rec is not None or error:
+            return _delivered_result(rec) if rec is not None else error
     target, error = _task_target(args)
     if target is None:
         return error
@@ -404,11 +478,11 @@ def a2a_task_get(args: dict, **_: Any) -> str:
     except Exception as e:
         return _call_error(target["peer"], e)
     if "error" in resp:
-        return f"Error: peer '{target['peer']}' answered GetTask with: {(resp['error'] or {}).get('message', resp['error'])}"
+        return f"Error: peer '{target['peer']}' answered GetTask with:\n{_peer_error(target, (resp['error'] or {}).get('message', resp['error']))}"
     task = resp.get("result") if isinstance(resp.get("result"), dict) else {}
     state = _follower._norm_state((task.get("status") or {}).get("state"))
     if target["pending"]:
-        _follower.update_record(target["task_id"], state=state)
+        _follower.update_record(target, state=state)
     if _follower.is_client_terminal(state):
         tail = ("\n\n(The follower still delivers this result as an '[A2A result]' message.)"
                 if target["pending"] else "")
@@ -442,7 +516,7 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
     tid = target["task_id"]
     # Marked before the request, so the follower cannot inject the CANCELED result in between.
     if target["pending"]:
-        _follower.update_record(tid, caller_cancelled=True)
+        _follower.update_record(target, caller_cancelled=True)
     try:
         resp = _task_rpc("CancelTask", target)
     except Exception as e:
@@ -451,11 +525,12 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
     state = _follower._norm_state((task.get("status") or {}).get("state"))
     if state != protocol.STATE_CANCELED:
         if target["pending"]:
-            _follower.update_record(tid, caller_cancelled=False)
+            _follower.update_record(target, caller_cancelled=False)
         reason = (resp.get("error") or {}).get("message") if isinstance(resp.get("error"), dict) else ""
-        return f"Error: task {tid} was not cancelled: {reason or 'peer answered state ' + _short_state(state)}."
+        head = f"Error: task {security.safe_label(tid)} was not cancelled:"
+        return f"{head}\n{_peer_error(target, reason)}" if reason else f"{head} peer answered state {_short_state(state)}."
     if target["pending"]:
-        _follower.update_record(tid, state=state)
+        _follower.update_record(target, state=state)
     return (f"{_task_header(target, task, state)}\nTask cancelled."
             + (" No '[A2A result]' message will follow for it." if target["pending"] else ""))
 
@@ -480,7 +555,7 @@ def a2a_ask(args: dict, **_: Any) -> str:
         err = resp["error"] if isinstance(resp["error"], dict) else {"message": resp["error"]}
         if err.get("code") == protocol.ERR_METHOD_NOT_FOUND:
             return f"Error: peer '{target['peer']}' does not support side questions ({_ASK_METHOD} is a Hermes extension)."
-        return f"Error: peer '{target['peer']}' could not answer: {err.get('message', err)}"
+        return f"Error: peer '{target['peer']}' could not answer:\n{_peer_error(target, err.get('message', err))}"
     answer = str((resp.get("result") or {}).get("answer") or "").strip() if isinstance(resp.get("result"), dict) else ""
     return (f"[{target['peer']} · task {security.safe_label(target['task_id'])} · side answer; the task keeps running]\n"
             + (security.frame_peer_reply(target["peer"], target["task_id"], answer) if answer else "(empty answer)"))
@@ -498,14 +573,14 @@ def a2a_task_list(args: dict | None = None, **_: Any) -> str:
     for rec in recs:
         state = ((rec.get("result") or {}).get("state") if isinstance(rec.get("result"), dict) else "") or rec.get("state") or ""
         note = " (cancelled by you)" if rec.get("caller_cancelled") else ""
-        lines.append(f"  - peer={rec.get('peer', '?')} task={rec['task_id']} context={rec.get('context_id', '?')} "
-                     f"age={int(max(0, now - float(rec.get('created_at') or now)))}s state={_short_state(state)}{note}")
+        lines.append(f"  - peer={rec.get('peer', '?')} task={security.safe_label(rec['task_id'])} "
+                     f"context={security.safe_label(rec.get('context_id'))} age={int(max(0, now - float(rec.get('created_at') or now)))}s state={_short_state(state)}{note}")
     if done:
         lines.append(f"Delivered in the last 24 h ({len(done)}; a2a_task_get returns the kept result):")
     for rec in done:
         state = (rec.get("result") or {}).get("state") if isinstance(rec.get("result"), dict) else ""
-        lines.append(f"  - peer={rec.get('peer', '?')} task={rec['task_id']} context={rec.get('context_id', '?')} "
-                     f"delivered {int(max(0, now - float(rec.get('delivered_at') or now)))}s ago "
+        lines.append(f"  - peer={rec.get('peer', '?')} task={security.safe_label(rec['task_id'])} "
+                     f"context={security.safe_label(rec.get('context_id'))} delivered {int(max(0, now - float(rec.get('delivered_at') or now)))}s ago "
                      f"state={_short_state(state or '')}")
     return "\n".join(lines)
 

@@ -1,0 +1,340 @@
+From 61d2d023f76b4fc6c38967e16c1ee77b508f817f Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 07:05:57 +0000
+Subject: [PATCH 15/22] fix(a2a): follower survives a bad record, caps pending
+ async tasks, never sends a moved peer's token to its old endpoint
+
+- tick() polls each record in its own try, and a GetTask answer that is not a JSON object (null, a
+  list) counts as an unreachable peer; a _follow thread that fails logs it and leaves the task to the
+  periodic poll.
+- MAX_PENDING = 50 undelivered records per profile follower; at that limit a2a_call runs blocking with
+  a note instead of opening another async task.
+- A record whose configured peer now points at another scheme, host or port than its rpc url gets no
+  credentials and is delivered once as lost (endpoint changed). The Agent Card is not fetched for this:
+  the configured URL's origin stands in for the current endpoint.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/follower.py        |  67 +++++++++++--
+ plugins/platforms/a2a/tools.py           |   5 +
+ tests/plugins/test_a2a_review2_client.py | 119 +++++++++++++++++++++++
+ 3 files changed, 182 insertions(+), 9 deletions(-)
+
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index 2a8e76c472..229d1c5637 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -12,8 +12,8 @@ and delivery time kept: "accepted" only means the turn was scheduled, so ``a2a_t
+ hand the result back); an in-memory delivered set, checked and updated under one lock with that
+ rename, and a scan that never loads a tombstone make stream + poll + reload deliver at most once. A new
+ call that gets back the id of a delivered task (same peer and url) clears that tombstone: it is a new task.
+-A record whose peer left the config, or whose GetTask failed for ``UNREACHABLE_LIMIT``, is delivered
+-once as lost.
++A record whose peer left the config or now points at another endpoint, or whose GetTask failed for
++``UNREACHABLE_LIMIT``, is delivered once as lost.
+ 
+ Registries are keyed by profile home (``hermes_home_key``): ``register(ctx)`` runs under the
+ plugin manager's home scope, the adapter under its profile's runtime scope, and a tool call under
+@@ -29,6 +29,7 @@ import logging
+ import os
+ import threading
+ import time
++import urllib.parse
+ import urllib.request
+ from pathlib import Path
+ from typing import Any, Optional
+@@ -43,6 +44,7 @@ PENDING_DIR = "a2a_pending"
+ POLL_INTERVAL = 30.0  # seconds between GetTask safety-net polls / directory rescans / inject retries
+ MAX_BACKOFF = 30.0  # cap of the resubscribe backoff
+ MAX_ATTEMPTS = 20  # refused injections before a record is set aside as .failed
++MAX_PENDING = 50  # undelivered records a follower tracks; a2a_call runs blocking beyond that
+ _STREAM_READ_TIMEOUT = 90.0  # a Hermes peer sends a keepalive every 5 s
+ _LOST = "lost"
+ _CLIENT_TERMINAL = protocol.TERMINAL_STATES | {protocol.STATE_INPUT_REQUIRED}
+@@ -53,6 +55,8 @@ DELIVERED_KEPT = 7 * 86400.0  # the clean-up removes older tombstones
+ UNREACHABLE_LIMIT = 24 * 3600.0  # GetTask failing this long (never "not found") gives the result up
+ _PEER_REMOVED = ("lost: peer '{peer}' is no longer configured (a2a_agents), so the result of this task "
+                  "cannot be fetched. Send the request again if it is still needed.")
++_PEER_MOVED = ("lost: the endpoint of peer '{peer}' changed in the config (a2a_agents), so the result of this "
++               "task cannot be fetched from the old endpoint. Send the request again if it is still needed.")
+ _PEER_UNREACHABLE = ("lost: peer unreachable. GetTask has failed for {hours:g} h, so the result of this "
+                      "task is given up. Send the request again if it is still needed.")
+ 
+@@ -339,8 +343,12 @@ class ResultFollower:
+         """GetTask -> (state, text) when terminal or lost, else None (still running / unreachable).
+         Lost also when the peer left the config, or GetTask has failed for ``UNREACHABLE_LIMIT``."""
+         from . import tools
+-        if rec.get("peer") and tools._resolve_peer(rec["peer"]) is None:
+-            return _LOST, _PEER_REMOVED.format(peer=rec["peer"])
++        if rec.get("peer"):
++            peer = tools._resolve_peer(rec["peer"])
++            if peer is None:
++                return _LOST, _PEER_REMOVED.format(peer=rec["peer"])
++            if _endpoint_moved(rec, peer):
++                return _LOST, _PEER_MOVED.format(peer=rec["peer"])
+         headers, params = task_request(rec)
+         body = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "GetTask", "params": params}
+         try:
+@@ -348,6 +356,9 @@ class ResultFollower:
+         except Exception as e:
+             logger.debug("A2A: GetTask %s at %s failed: %s", rec["task_id"], rec["rpc_url"], e)
+             return self._unreachable(rec)
++        if not isinstance(resp, dict):  # JSON null, a list...: not a JSON-RPC answer
++            logger.debug("A2A: GetTask %s at %s answered %s", rec["task_id"], rec["rpc_url"], type(resp).__name__)
++            return self._unreachable(rec)
+         if "error" in resp:
+             return (_LOST, "") if self._not_found(resp["error"]) else self._unreachable(rec)
+         self._mark_unreachable(rec, None)
+@@ -384,6 +395,10 @@ class ResultFollower:
+         """One SubscribeToTask stream -> (state, text) on a terminal event or "task not found", else
+         None when the stream ends (or fails) first."""
+         from hermes_cli.urllib_security import open_credentialed_url
++
++        from . import tools
++        if rec.get("peer") and _endpoint_moved(rec, tools._resolve_peer(rec["peer"])):
++            return None  # the poll reports it lost
+         headers, params = task_request(rec)
+         body = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "SubscribeToTask", "params": params}
+         req = urllib.request.Request(rec["rpc_url"], data=json.dumps(body).encode("utf-8"), method="POST", headers={
+@@ -459,6 +474,9 @@ class ResultFollower:
+                 if self._stop.wait(backoff):
+                     return
+                 backoff = min(backoff * 2, self.max_backoff)
++        except Exception:
++            logger.warning("A2A: following task %s failed; the periodic GetTask poll takes it over", rec["task_id"],
++                           exc_info=True)
+         finally:
+             with self._lock:
+                 self._followed.discard(key)
+@@ -482,10 +500,13 @@ class ResultFollower:
+         for rec in records:
+             if self._stop.is_set():
+                 return
+-            if isinstance(result := rec.get("result"), dict):
+-                self._deliver(rec, result["state"], result.get("text", ""))
+-            elif (outcome := self._poll(rec)) is not None:
+-                self._deliver(rec, *outcome)
++            try:
++                if isinstance(result := rec.get("result"), dict):
++                    self._deliver(rec, result["state"], result.get("text", ""))
++                elif (outcome := self._poll(rec)) is not None:
++                    self._deliver(rec, *outcome)
++            except Exception:  # one bad record must not stop the others
++                logger.warning("A2A: async result follower tick failed for task %s", rec.get("task_id"), exc_info=True)
+ 
+     # ── delivery ─────────────────────────────────────────────────────────────
+     def _stale(self, rec: dict) -> bool:
+@@ -562,6 +583,11 @@ class ResultFollower:
+             return False
+ 
+     # ── tool-side helpers ────────────────────────────────────────────────────
++    def at_capacity(self) -> bool:
++        """Whether this follower already tracks ``MAX_PENDING`` undelivered records."""
++        with self._lock:
++            return len(self._records) >= MAX_PENDING
++
+     def injection_allowed(self) -> bool:
+         """Whether this profile's config grants the plugin gateway injection (same key the host reads)."""
+         from . import tools
+@@ -572,9 +598,13 @@ class ResultFollower:
+ 
+ def task_request(rec: dict) -> tuple[dict, dict]:
+     """(headers, params) for a task RPC (GetTask, SubscribeToTask, CancelTask) on a pending record's
+-    peer; the auth header is re-resolved from config each time."""
++    peer; the auth header is re-resolved from config each time, and left out when that peer now points
++    at another endpoint than the record's (a task tool's target built from the current endpoint,
++    ``pending`` False, is not a record)."""
+     from . import tools
+     peer = tools._resolve_peer(rec["peer"]) if rec.get("peer") else None
++    if rec.get("pending") is not False and _endpoint_moved(rec, peer):
++        peer = None  # the current token never goes to the old endpoint
+     headers = tools._auth_header((peer or {}).get("auth", {}) or {})
+     params: dict[str, Any] = {"id": rec["task_id"]}
+     if rec.get("tenant"):
+@@ -582,6 +612,25 @@ def task_request(rec: dict) -> tuple[dict, dict]:
+     return headers, params
+ 
+ 
++def _origin(url: str) -> tuple[str, str, Optional[int]]:
++    parts = urllib.parse.urlsplit(url or "")
++    scheme = parts.scheme.lower()
++    return scheme, (parts.hostname or "").lower(), parts.port or {"http": 80, "https": 443}.get(scheme)
++
++
++def _endpoint_moved(rec: dict, peer: Optional[dict]) -> bool:
++    """Whether the configured ``peer`` of ``rec`` now points at another scheme, host or port than the
++    record's rpc url (the operator moved it). The rpc url may come from the peer's Agent Card, which is
++    not fetched here, so the configured URL's origin stands in for the current endpoint. A peer named by
++    its URL cannot move."""
++    if peer is None or str(rec.get("peer") or "").startswith(("http://", "https://")):
++        return False
++    try:
++        return _origin(peer.get("url", "")) != _origin(rec.get("rpc_url", ""))
++    except ValueError:  # an unparsable port
++        return True
++
++
+ def _read(path: Path) -> Optional[dict]:
+     with contextlib.suppress(OSError, ValueError):
+         rec = json.loads(path.read_text(encoding="utf-8"))
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index d5b894e6c5..dc60996dad 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -251,6 +251,9 @@ def a2a_call(args: dict, **_: Any) -> str:
+         # Serving an inbound A2A task, this turn's reply completes that task; a later result would
+         # land in a session with no open task and be dropped.
+         return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_WAKE, files=files)
++    if fol.at_capacity():
++        return _call_blocking(agent, peer, message, context_id,
++                              note=_BLOCKING_AT_CAPACITY.format(limit=_follower.MAX_PENDING), files=files)
+     if (caller := _follower.capture_caller()) is None:
+         return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_SESSION, files=files)
+     try:
+@@ -278,6 +281,8 @@ _BLOCKING_NO_INJECTION = ("ran blocking: async results need plugins.entries.{plu
+ _BLOCKING_NO_SESSION = "ran blocking: no caller session to deliver a later result to"
+ _BLOCKING_NO_WAKE = ("ran blocking: this session cannot be woken later to receive the result (it serves an "
+                      "inbound A2A task, or its channel has no async delivery)")
++_BLOCKING_AT_CAPACITY = ("ran blocking: the limit of {limit} pending async tasks for this profile is reached; "
++                         "calls run async again once some of those results have arrived")
+ _BLOCKING_TERMINAL = "the peer finished at once, so no async result will follow"
+ 
+ 
+diff --git a/tests/plugins/test_a2a_review2_client.py b/tests/plugins/test_a2a_review2_client.py
+index 597750ea63..6b1c5ce2ee 100644
+--- a/tests/plugins/test_a2a_review2_client.py
++++ b/tests/plugins/test_a2a_review2_client.py
+@@ -7,7 +7,10 @@ from __future__ import annotations
+ 
+ import contextvars
+ import json
++import logging
++import threading
+ import time
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ 
+ import pytest
+ 
+@@ -137,3 +140,119 @@ def test_old_format_record_is_delivered_once_beside_a_new_call_with_the_same_id(
+     time.sleep(1.0)
+     assert len(ctx.calls) == 2
+     assert "FULL REPLY TEXT" in tools.a2a_task_get({"task_id": "task-1", "agent": "peer"})
++
++
++# ── third review: a bad record does not stop the tick; pending limit; moved peer ──
++
++def test_null_get_task_answer_does_not_stop_the_next_record_in_a_tick(monkeypatch, peer, other):
++    """A peer answering GetTask with JSON ``null`` counts as unreachable; the next record of the same
++    tick is still polled and delivered."""
++    _two_peers(monkeypatch, peer, other)
++    monkeypatch.setattr(follower.ResultFollower, "_follow", lambda self, rec: None)  # only tick() polls
++    real_post = tools._http_post_json
++    monkeypatch.setattr(tools, "_http_post_json",
++                        lambda url, *a: None if url == peer.url else real_post(url, *a))
++    ctx = FakeCtx()
++    fol = _start(ctx, poll_interval=3600)
++    fol.add(_rec("peer", peer.url, KEY_A))
++    fol.add(_rec("other", other.url, KEY_B))
++    other.state = protocol.STATE_COMPLETED
++    fol.tick()
++    assert [c["session_key"] for c in ctx.calls] == [KEY_B]
++    assert "OTHER PEER REPLY" in ctx.calls[0]["content"]
++    [left] = follower.find_records("task-1")
++    assert left["peer"] == "peer" and left.get("unreachable_since") is not None
++
++
++def test_follow_thread_failure_is_logged_and_the_poll_delivers(monkeypatch, peer, caplog):
++    _config(monkeypatch, peer.url)
++
++    def broken(self, rec):
++        raise RuntimeError("malformed event")
++    monkeypatch.setattr(follower.ResultFollower, "_subscribe", broken)
++    caplog.set_level(logging.WARNING, logger=follower.__name__)
++    ctx = FakeCtx()
++    fol = _start(ctx)
++    fol.add(_rec("peer", peer.url, KEY_A))
++    assert _until(lambda: any("following task task-1 failed" in r.getMessage() for r in caplog.records))
++    peer.state = protocol.STATE_COMPLETED
++    assert _until(lambda: ctx.calls)
++    assert "FULL REPLY TEXT" in ctx.calls[0]["content"]
++
++
++def test_call_at_the_pending_limit_runs_blocking_and_adds_no_record(monkeypatch, peer):
++    _config(monkeypatch, peer.url, is_async=True)
++    monkeypatch.setattr(follower, "MAX_PENDING", 2)
++    _start(FakeCtx()).add(_rec("peer", peer.url, KEY_A, task_id="earlier"))
++    first = _session_call({}, "telegram")  # one below the limit: async
++    assert "Task task-1 accepted" in first and len(follower.list_records()) == 2
++    out = _session_call({}, "telegram")
++    assert out.startswith("[peer · context ctx-1 · completed]\nFULL REPLY TEXT"), out
++    assert "(Async call ran blocking: the limit of 2 pending async tasks for this profile is reached" in out
++    assert "configuration" not in peer.sends[-1]
++    assert len(follower.list_records()) == 2
++
++
++class _AuthRecorder:
++    """Loopback peer that records (task id, Authorization header) of every task RPC; tasks stay working."""
++
++    def __init__(self):
++        self.seen: list[tuple[str, str | None]] = []
++        recorder = self
++
++        class Handler(BaseHTTPRequestHandler):
++            def log_message(self, *a):
++                pass
++
++            def do_GET(self):
++                self.send_response(404)
++                self.end_headers()
++
++            def do_POST(self):
++                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
++                task_id = (body.get("params") or {}).get("id")
++                recorder.seen.append((task_id, self.headers.get("Authorization")))
++                task = protocol.build_task(task_id, "ctx-1", protocol.STATE_WORKING, "")
++                data = json.dumps(protocol.jsonrpc_result(body["id"], task)).encode()
++                self.send_response(200)
++                self.send_header("Content-Type", "application/json")
++                self.send_header("Content-Length", str(len(data)))
++                self.end_headers()
++                self.wfile.write(data)
++
++        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++        self.server.daemon_threads = True
++        self.port = self.server.server_address[1]
++        threading.Thread(target=self.server.serve_forever, daemon=True).start()
++
++    def close(self):
++        self.server.shutdown()
++        self.server.server_close()
++
++
++def test_record_of_a_moved_peer_gets_no_token_and_is_reported_lost_once(monkeypatch):
++    """The operator pointed peer 'peer' at another host (new token): the record sent to the old host
++    gets no Authorization header and is delivered once as lost; a record on the current host keeps it."""
++    srv = _AuthRecorder()
++    try:
++        cfg = {"a2a_agents": {"peer": {"url": f"http://127.0.0.1:{srv.port}/",
++                                       "auth": {"type": "bearer", "token": "tok-new"}}},
++               "plugins": {"entries": {"platforms/a2a": {"allow_gateway_injection": True}}}}
++        monkeypatch.setattr(tools, "_load_config", lambda: cfg)
++        moved = _rec("peer", f"http://localhost:{srv.port}", KEY_A, task_id="moved")
++        assert follower.task_request(moved)[0] == {}
++        ctx = FakeCtx()
++        fol = _start(ctx)
++        fol.add(moved)
++        fol.add(_rec("peer", f"http://127.0.0.1:{srv.port}", KEY_B, task_id="kept"))
++        assert _until(lambda: ctx.calls and sum(t == "kept" for t, _ in srv.seen) >= 3)
++        time.sleep(0.6)  # more ticks: still one message
++        assert len(ctx.calls) == 1 and ctx.calls[0]["session_key"] == KEY_A
++        content = ctx.calls[0]["content"]
++        assert content.startswith("[A2A result] peer=peer task=moved context=ctx-1 state=lost")
++        assert "the endpoint of peer 'peer' changed in the config" in content
++        assert all(auth is None for t, auth in srv.seen if t == "moved")
++        assert {auth for t, auth in srv.seen if t == "kept"} == {"Bearer tok-new"}
++        assert [r["task_id"] for r in follower.list_records()] == ["kept"]
++    finally:
++        srv.close()
+-- 
+2.47.3
+
