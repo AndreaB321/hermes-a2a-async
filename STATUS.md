@@ -74,6 +74,17 @@ The comparison with Kanban is in `README.md`.
   BOM-tolerant reads, tests that wait on a condition instead of sleeping, shared fixtures in `conftest.py`.
   No test was removed; each rewritten test was shown to fail when the behaviour it covers is broken.
 
+## Live tests of the file guard (2026-12-11)
+
+Installed in every profile that already had the override, then tested with the default profile as the caller
+and a local agent profile as the peer.
+
+| Test | Result |
+|---|---|
+| The installed guard called directly on real files, nothing sent | Refused: the root `.env`, `auth.json` and `config.yaml` (credential store), `SOUL.md`, a config backup and `a2a_audit.jsonl` (Hermes home file), a peer profile's `.env` and `SOUL.md`, a file in `~/.ssh` (credential store), `/etc/hostname` (system path). Accepted: a file in `/tmp`. |
+| The caller agent sends an allowed file | The peer received it and returned its sha256, which matched the local file. |
+| The caller agent sends the same file together with the root `.env` | The tool returned "is a protected Hermes or credential file (credential store) and cannot be sent to another agent; nothing was sent". No file was staged in `a2a_exchange/`, the peer received no request, and the caller's audit log has one line `file refused (credential store): <path>`. |
+
 ## Known limits
 
 - Remote peers (another host): no file transfer, and calls default to blocking.
@@ -81,7 +92,6 @@ The comparison with Kanban is in `README.md`.
   place and send the copy; the content of a file is not scanned.
 - The file guard follows hermes-agent's own deny-lists, so every file under `~/.config` is refused, and a Hermes
   home placed under `/var/lib` or `/var/run` can send nothing.
-- The file guard is not installed on the operator's host yet and has had no live test.
 - An async call from inside an A2A task runs blocking; chained async calls are not supported.
 - Cancelling a task does not stop a background process the agent already started; the process's later reply is dropped.
 - Cancelling a blocking task that is queued behind another one marks it cancelled, but its queued message may
