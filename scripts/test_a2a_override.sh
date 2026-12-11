@@ -123,5 +123,35 @@ cp "$r/config.yaml" "$T/orig"
 out="$(run remove --root "$r")"
 check "remove flow style: WARN and unchanged" bash -c "grep -q '^WARN .*could not edit safely; remove platforms/a2a from plugins.enabled by hand' <<<'$out' && cmp -s '$T/orig' '$r/config.yaml'"
 
+# install updates only the homes that already have the override
+r="$(mkroot later $'plugins:\n  enabled:\n    - foo\n')"
+mkdir -p "$r/profiles/old"; printf 'plugins:\n  enabled:\n    - bar\n' > "$r/profiles/old/config.yaml"
+run install --root "$r" >/dev/null
+check "first install: covers the root and the existing profile" bash -c "[[ -f '$r/plugins/platforms/a2a/.a2a-override-source' && -f '$r/profiles/old/plugins/platforms/a2a/.a2a-override-source' ]]"
+mkdir -p "$r/profiles/new" "$r/profiles/new2"
+printf 'plugins:\n  enabled:\n    - baz\n' > "$r/profiles/new/config.yaml"; cp "$r/profiles/new/config.yaml" "$r/profiles/new2/config.yaml"
+cp "$r/profiles/new/config.yaml" "$T/new_before"
+rm "$r/profiles/old/plugins/platforms/a2a/plugin.yaml"
+out="$(run install --root "$r")"
+check "later install: a profile created since is left alone" bash -c "[[ ! -e '$r/profiles/new/plugins' && ! -e '$r/profiles/new/config.yaml.a2a-override.bak' ]] && cmp -s '$T/new_before' '$r/profiles/new/config.yaml'"
+check "later install: the skipped profile is named with the way to add it" grep -q "^skipped $r/profiles/new: no override here (add it with: install --profile new, or install --all)" <<<"$out"
+check "later install: homes that have the override are updated" test -f "$r/profiles/old/plugins/platforms/a2a/plugin.yaml"
+run install --root "$r" --profile new >/dev/null
+check "--profile: the named profile gets plugin and entry" bash -c "$(declare -f has_entry enabled_list); [[ -f '$r/profiles/new/plugins/platforms/a2a/.a2a-override-source' ]] && has_entry '$r/profiles/new/config.yaml'"
+check "--profile: other new profiles stay untouched" test ! -e "$r/profiles/new2/plugins"
+out="$(run install --root "$r" --profile nope)"; rc=$?
+check "--profile: unknown name fails and changes nothing" bash -c "[[ $rc != 0 ]] && grep -q 'no such profile: nope' <<<'$out' && [[ ! -e '$r/profiles/new2/plugins' ]]"
+run install --root "$r" --all >/dev/null
+check "--all: every home gets the override" test -f "$r/profiles/new2/plugins/platforms/a2a/.a2a-override-source"
+out="$(run remove --root "$r" --all)"; rc=$?
+check "--all is refused outside install" bash -c "[[ $rc == 2 ]] && [[ -f '$r/plugins/platforms/a2a/.a2a-override-source' ]]"
+r="$(mkroot rootlater $'plugins:\n  enabled:\n    - foo\n')"
+mkdir -p "$r/profiles/p"; printf 'plugins:\n  enabled:\n    - bar\n' > "$r/profiles/p/config.yaml"
+run install --root "$r" >/dev/null; run remove --root "$r" >/dev/null
+run install --root "$r" --profile p >/dev/null   # nothing installed any more: a first install again, covers all
+run remove --root "$r" >/dev/null; mkdir -p "$r/profiles/p/plugins/platforms/a2a"; echo "x" > "$r/profiles/p/plugins/platforms/a2a/.a2a-override-source"
+run install --root "$r" --profile default >/dev/null
+check "--profile default: adds the root home" test -f "$r/plugins/platforms/a2a/.a2a-override-source"
+
 echo "$((n-fails))/$n passed"
 exit $((fails > 0))

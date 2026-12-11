@@ -104,8 +104,8 @@ cd hermes-a2a-async
 Then install the override and restart the gateway:
 
 ```bash
-scripts/a2a_override.sh install      # copies plugin/a2a into <home>/plugins/platforms/a2a of every Hermes home
-                                     # and adds platforms/a2a to each profile's plugins.enabled
+scripts/a2a_override.sh install      # first install: copies plugin/a2a into <home>/plugins/platforms/a2a of every
+                                     # Hermes home and adds platforms/a2a to each profile's plugins.enabled
 systemctl --user restart hermes-gateway.service
 scripts/a2a_override.sh status       # installed revision per home, and upstream drift of the bundled plugin
 ```
@@ -113,6 +113,14 @@ scripts/a2a_override.sh status       # installed revision per home, and upstream
 When `install` or `remove` edits a `config.yaml`, it keeps the previous file as
 `config.yaml.a2a-override.bak`. A config it cannot edit safely is left unchanged, with a warning.
 `bash scripts/test_a2a_override.sh` tests the script against temporary roots.
+
+Once the override is installed somewhere, `install` only updates the homes that already have it. A profile
+created later is left alone and listed as `skipped`. To add it:
+
+```bash
+scripts/a2a_override.sh install --profile NAME    # one profile ("default" is the root home); can be repeated
+scripts/a2a_override.sh install --all             # every Hermes home
+```
 
 To update an existing installation to the latest version of this repository:
 

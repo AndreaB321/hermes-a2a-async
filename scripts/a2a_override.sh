@@ -1,21 +1,30 @@
 #!/usr/bin/env bash
 # Install, remove or inspect the async A2A plugin as a per-profile override of
 # Hermes' bundled plugin (<home>/plugins/platforms/a2a in every Hermes home).
-# Usage: a2a_override.sh install|remove|status [--root ~/.hermes]
+# Usage: a2a_override.sh install|remove|status [--root ~/.hermes] [--all] [--profile NAME]...
+#
+# install: the first install on a host (no home has the override yet) covers
+# every Hermes home. After that, install only updates the homes that already
+# have it, so a profile created later is never changed without being named:
+# add one with --profile NAME ("default" is the root home), or all with --all.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$REPO/plugin/a2a"
 ROOT="${HERMES_ROOT:-$HOME/.hermes}"
 MARK=".a2a-override-source"
-usage() { echo "usage: $0 install|remove|status [--root DIR]" >&2; exit 2; }
+usage() { echo "usage: $0 install|remove|status [--root DIR] [--all] [--profile NAME]..." >&2; exit 2; }
 cmd="${1:-status}"; shift || true
+ALL=0; ADD=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --root) [[ $# -ge 2 ]] || usage; ROOT="$2"; shift 2;;
+    --all) ALL=1; shift;;
+    --profile) [[ $# -ge 2 && -n "$2" && "$2" != */* && "$2" != .* ]] || usage; ADD+=("$2"); shift 2;;
     *) usage;;
   esac
 done
+[[ "$cmd" == install || ( "$ALL" == 0 && ${#ADD[@]} -eq 0 ) ]] || usage
 BUNDLED="$ROOT/hermes-agent/plugins/platforms/a2a"
 
 homes() {
@@ -160,8 +169,25 @@ case "$cmd" in
   install)
     [[ -f "$SRC/plugin.yaml" ]] || { echo "missing $SRC/plugin.yaml" >&2; exit 1; }
     rev="$(src_rev)"; rc=0
+    for name in ${ADD[@]+"${ADD[@]}"}; do
+      [[ "$name" == default ]] && h="$ROOT" || h="$ROOT/profiles/$name"
+      [[ -f "$h/config.yaml" ]] || { echo "no such profile: $name ($h/config.yaml not found)" >&2; exit 1; }
+    done
+    # First install on this host: no home carries the marker yet.
+    first=1
+    while read -r h; do [[ -f "$h/plugins/platforms/a2a/$MARK" ]] && first=0; done < <(homes)
     while read -r h; do
       dst="$h/plugins/platforms/a2a"
+      if [[ "$ALL" == 0 && "$first" == 0 && ! -f "$dst/$MARK" ]]; then
+        name="$(basename "$h")"; [[ "$h" == "$ROOT" ]] && name=default
+        named=0
+        for a in ${ADD[@]+"${ADD[@]}"}; do [[ "$a" == "$name" ]] && named=1; done
+        if [[ "$named" == 0 ]]; then
+          [[ -d "$dst" ]] || echo "skipped $h: no override here (add it with: install --profile $name, or install --all)"
+          [[ -d "$dst" ]] && echo "SKIP $dst: exists and was not installed by this script" >&2
+          continue
+        fi
+      fi
       if [[ -d "$dst" && ! -f "$dst/$MARK" ]]; then
         echo "SKIP $dst: exists and was not installed by this script" >&2; continue
       fi
