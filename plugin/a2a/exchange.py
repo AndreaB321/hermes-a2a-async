@@ -1,0 +1,399 @@
+"""Same-host file transfer for A2A (D9): the shared exchange area and every check on it.
+
+All local agents run as one Unix user in one gateway process, each in its own profile home, so a
+file moves as a copy (a reflink where the filesystem can) through ONE shared directory:
+``<root>/a2a_exchange/<context_id>/``, where ``<root>`` is the Hermes ROOT home
+(``hermes_constants.get_default_hermes_root(home=<this profile's home>)``: it strips a
+``profiles/<name>`` suffix, so the default profile and every named profile name the same folder).
+
+On the wire a file is an A2A v1.0 Part ``{"url": "file://...", "filename", "mediaType",
+"metadata": {"size", "sha256"}}``. A receiver trusts nothing in it: the path must lie inside the
+exchange folder of the message's own context, every component below the exchange root is opened
+with ``O_NOFOLLOW`` (no symlink anywhere), the file must be regular, and size and sha256 must match.
+Accepted files are copied into the receiver's own home; the sender's path is never handed on. No
+hard link is ever made: a shared inode would let either side change the other's file.
+Remote peers (non-loopback URL) are refused: the file:// URI only means something on this host."""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import ipaddress
+import mimetypes
+import os
+import re
+import stat
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from hermes_constants import get_default_hermes_root, get_hermes_home, mkdir_under_hermes_home
+
+EXCHANGE_DIR = "a2a_exchange"
+FILES_DIR = "a2a_files"  # <caller home>/a2a_files/<context_id>/: result files a caller received
+OUT_DIR = "out"  # <exchange>/<context_id>/out/: result files a receiving agent returned
+MAX_FILE_BYTES = 100 * 1024 * 1024
+MAX_FILES = 10
+MAX_AGE_SECONDS = 7 * 86400
+REMOTE_REFUSED = "file transfer to remote peers is not supported"
+FILE_LINE = "[A2A_FILE]"
+_FILE_LINE_RE = re.compile(r"^[ \t]*\[A2A_FILE\][ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
+_CHUNK = 1 << 20
+
+
+class FileRefused(Exception):
+    """A file that may not cross: the message is the reason shown in ``[file refused: ...]``."""
+
+
+def exchange_root() -> Path:
+    return get_default_hermes_root(home=get_hermes_home()) / EXCHANGE_DIR
+
+
+def context_dir(context_id: str) -> Path:
+    return exchange_root() / context_id
+
+
+def refused_note(name: str, reason: str) -> str:
+    return f"[file refused: {name + ': ' if name else ''}{reason}]"
+
+
+def is_loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url or "").hostname or "").lower().rstrip(".")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _safe_name(name: str) -> str:
+    base = os.path.basename(str(name or "").replace("\\", "/"))
+    safe = re.sub(r"[^\w.\-]", "_", base).lstrip(".")[:120]
+    return safe or "file"
+
+
+def file_url(path: Path) -> str:
+    return "file://" + urllib.request.pathname2url(str(path))
+
+
+def file_part(path: Path, name: str, size: int, sha256: str) -> dict:
+    return {"url": file_url(path), "filename": name,
+            "mediaType": mimetypes.guess_type(name)[0] or "application/octet-stream",
+            "metadata": {"size": size, "sha256": sha256}}
+
+
+def file_parts(message: Any) -> list[dict]:
+    """The ``file://`` parts of a Message / Artifact / params payload (v1.0 ``url`` member)."""
+    msg = message.get("message", message) if isinstance(message, dict) else {}
+    parts = msg.get("parts", []) if isinstance(msg, dict) else []
+    return [p for p in parts if isinstance(p, dict) and str(p.get("url") or "").startswith("file:")]
+
+
+def raw_parts(message: Any) -> list[dict]:
+    msg = message.get("message", message) if isinstance(message, dict) else {}
+    parts = msg.get("parts", []) if isinstance(msg, dict) else []
+    return [p for p in parts if isinstance(p, dict) and isinstance(p.get("raw"), str)]
+
+
+def task_file_parts(task: Any) -> list[dict]:
+    """Every ``file://`` part of a Task's artifacts."""
+    if not isinstance(task, dict):
+        return []
+    return [p for art in task.get("artifacts") or [] if isinstance(art, dict) for p in file_parts(art)]
+
+
+# ── low-level: verified open, hash, copy ─────────────────────────────────────
+
+def _open_below(base: Path, path: str) -> tuple[int, int, str]:
+    """Open ``path`` inside ``base`` without following any symlink below ``base``:
+    (file fd, parent dir fd, leaf name). Raises FileRefused."""
+    if not path or not os.path.isabs(path) or os.path.normpath(path) != path:
+        raise FileRefused("not a normalized absolute path")
+    real_base = os.path.realpath(base)
+    rel = None
+    for spelling in (str(base), real_base):
+        candidate = os.path.relpath(path, spelling)
+        if candidate != os.curdir and not candidate.startswith(os.pardir):
+            rel = candidate
+            break
+    if rel is None:
+        raise FileRefused("outside this context's exchange folder")
+    parts = rel.split(os.sep)
+    try:
+        dir_fd = os.open(real_base, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        raise FileRefused("exchange folder missing") from None
+    try:
+        for comp in parts[:-1]:
+            nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError as e:
+        os.close(dir_fd)
+        raise FileRefused("symlink in path" if e.errno in (errno.ELOOP, errno.ENOTDIR) else "not found") from None
+    return fd, dir_fd, parts[-1]
+
+
+def _sha256_fd(fd: int) -> str:
+    h = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    while chunk := os.read(fd, _CHUNK):
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def _copy(fd: int, dest: Path, expected_sha: str = "") -> str:
+    """Copy the open file ``fd`` to the new file ``dest`` -> the sha256 of the copy. Never a hard
+    link: sender and receiver each get their own inode, so neither can change the other's file.
+    ``copy_file_range`` lets the kernel share extents copy-on-write where the filesystem can
+    (a reflink); otherwise it is a plain copy. At most ``MAX_FILE_BYTES`` are copied (a file that
+    grew past the limit is refused). ``expected_sha``: refuse (and remove) on mismatch."""
+    out = os.open(dest, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        total, ranged = 0, hasattr(os, "copy_file_range")
+        while total <= MAX_FILE_BYTES:
+            want = MAX_FILE_BYTES + 1 - total
+            if ranged:
+                try:
+                    n = os.copy_file_range(fd, out, want)
+                except OSError as e:
+                    if total or e.errno not in (errno.EXDEV, errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP,
+                                                errno.EPERM, errno.EBADF):
+                        raise
+                    ranged = False
+                    continue
+            else:
+                chunk = os.read(fd, min(_CHUNK, want))
+                n = len(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(out, view):]
+            if not n:
+                break
+            total += n
+        if total > MAX_FILE_BYTES:
+            raise FileRefused("larger than the size limit")
+        sha = _sha256_fd(out)
+    except BaseException:
+        os.close(out)
+        dest.unlink(missing_ok=True)
+        raise
+    os.close(out)
+    if expected_sha and sha != expected_sha.lower():
+        dest.unlink(missing_ok=True)
+        raise FileRefused("sha256 mismatch")
+    return sha
+
+
+def _unique(dest_dir: Path, name: str) -> Path:
+    dest = dest_dir / name
+    return dest if not os.path.lexists(dest) else dest_dir / f"{uuid.uuid4().hex[:8]}-{name}"
+
+
+# ── sender: stage files into the exchange folder ─────────────────────────────
+
+def check_outbound(paths: Any) -> list[str]:
+    """Validate the ``files`` argument of a2a_call -> absolute paths. Raises ValueError."""
+    if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
+        raise ValueError("'files' must be a list of file paths")
+    if len(paths) > MAX_FILES:
+        raise ValueError(f"at most {MAX_FILES} files per call")
+    out = []
+    for raw in paths:
+        path = os.path.abspath(os.path.expanduser(raw.strip()))
+        try:
+            st = os.stat(path)
+        except OSError:
+            raise ValueError(f"file not found: {raw}") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {raw}")
+        if st.st_size > MAX_FILE_BYTES:
+            raise ValueError(f"file larger than {MAX_FILE_BYTES // (1024 * 1024)} MB: {raw}")
+        out.append(path)
+    return out
+
+
+def stage_outbound(paths: list[str], context_id: str, scope: str) -> list[dict]:
+    """Copy each file into ``<exchange>/<context_id>/<scope>-<name>`` -> its file parts."""
+    folder = context_dir(context_id)
+    mkdir_under_hermes_home(folder)
+    parts = []
+    for path in paths:
+        name = os.path.basename(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
+                raise ValueError(f"not a regular file within the size limit: {path}")
+            dest = _unique(folder, f"{scope[:12]}-{_safe_name(name)}")
+            sha = _copy(fd, dest)
+            parts.append(file_part(dest, name, st.st_size, sha))
+        finally:
+            os.close(fd)
+    return parts
+
+
+# ── receiver: verify a file:// part and copy it into the receiver's home ─────
+
+def import_part(part: dict, context_id: str, dest_dir: Path, prefix: str = "") -> Path:
+    """Verify one ``file://`` part against ``<exchange>/<context_id>/`` and copy it into
+    ``dest_dir``. Returns the local path; raises FileRefused."""
+    url = urllib.parse.urlsplit(str(part.get("url") or ""))
+    if url.scheme != "file" or url.netloc not in ("", "localhost"):
+        raise FileRefused("not a local file:// URI")
+    meta = part.get("metadata") if isinstance(part.get("metadata"), dict) else {}
+    size, sha = meta.get("size"), str(meta.get("sha256") or "")
+    if not isinstance(size, int) or isinstance(size, bool) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+        raise FileRefused("size or sha256 missing")
+    if size > MAX_FILE_BYTES:
+        raise FileRefused("larger than the size limit")
+    fd, dir_fd, leaf = _open_below(context_dir(context_id), urllib.request.url2pathname(url.path))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise FileRefused("not a regular file")
+        if st.st_size != size:
+            raise FileRefused("size mismatch")
+        mkdir_under_hermes_home(dest_dir)
+        dest = _unique(dest_dir, prefix + _safe_name(part.get("filename") or leaf))
+        _copy(fd, dest, expected_sha=sha)
+        return dest
+    finally:
+        os.close(fd)
+        os.close(dir_fd)
+
+
+def import_parts(parts: list[dict], context_id: str, dest_dir: Path, prefix: str = "") -> tuple[list[Path], list[str]]:
+    """(accepted local paths, refusal notes) for the file parts of one message / task."""
+    paths, notes = [], []
+    for i, part in enumerate(parts):
+        name = _safe_name(part.get("filename") or "") if part.get("filename") else ""
+        if i >= MAX_FILES:
+            notes.append(refused_note(name, f"more than {MAX_FILES} files"))
+            continue
+        try:
+            paths.append(import_part(part, context_id, dest_dir, prefix))
+        except FileRefused as e:
+            notes.append(refused_note(name, str(e)))
+        except OSError as e:
+            notes.append(refused_note(name, f"unreadable ({e.strerror or e})"))
+    return paths, notes
+
+
+def save_raw(part: dict, dest_dir: Path, prefix: str = "") -> Path:
+    """An inline ``raw`` (base64) part, already within the request body cap, saved to ``dest_dir``."""
+    import base64
+    data = base64.b64decode(part["raw"], validate=True)
+    mkdir_under_hermes_home(dest_dir)
+    dest = _unique(dest_dir, prefix + _safe_name(part.get("filename") or "file"))
+    with open(dest, "xb") as out:
+        out.write(data)
+    return dest
+
+
+# ── returning results: [A2A_FILE] lines and attachments ──────────────────────
+
+def split_file_lines(text: str) -> tuple[str, list[str]]:
+    """(text without its ``[A2A_FILE] <path>`` lines, the paths)."""
+    paths = _FILE_LINE_RE.findall(text or "")
+    return (re.sub(r"\n{3,}", "\n\n", _FILE_LINE_RE.sub("", text or "")).strip() if paths else text), paths
+
+
+def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[list[dict], list[str]]:
+    """Result files of a task -> (file parts under ``<exchange>/<context_id>/out/``, refusal notes).
+    A file is accepted ONLY when its realpath lies inside the task's own context folder, which
+    keeps every other Hermes home path (``.env``, ``auth.json``, other contexts) out."""
+    folder = context_dir(context_id)
+    real_folder = os.path.realpath(folder)
+    parts, notes, seen = [], [], set()
+    for raw in paths:
+        name = os.path.basename(raw.strip())
+        real = os.path.realpath(os.path.expanduser(raw.strip()))
+        if real in seen:
+            continue
+        seen.add(real)
+        if len(parts) >= MAX_FILES:
+            notes.append(refused_note(name, f"more than {MAX_FILES} files"))
+            continue
+        if not os.path.isabs(os.path.expanduser(raw.strip())) or os.path.commonpath([real, real_folder]) != real_folder:
+            notes.append(refused_note(name, f"only files inside {folder} can be returned"))
+            continue
+        try:
+            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            notes.append(refused_note(name, "not found"))
+            continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
+                notes.append(refused_note(name, "not a regular file within the size limit"))
+                continue
+            out = folder / OUT_DIR
+            mkdir_under_hermes_home(out)
+            dest = _unique(out, f"{task_id[:12]}-{_safe_name(name)}")
+            sha = _copy(fd, dest)
+            parts.append(file_part(dest, name, st.st_size, sha))
+        except (OSError, FileRefused) as e:
+            notes.append(refused_note(name, str(e)))
+        finally:
+            os.close(fd)
+    return parts, notes
+
+
+def import_results(task: Any, context_id: str) -> str:
+    """Caller side: verify the file parts of a peer's Task and copy them into
+    ``<this home>/a2a_files/<context_id>/``; the lines to append to the reply text."""
+    parts = task_file_parts(task)
+    if not parts or not context_id:
+        return ""
+    paths, notes = import_parts(parts, context_id, get_hermes_home() / FILES_DIR / context_id)
+    lines = [f"[file received: {p}]" for p in paths] + notes
+    return "\n".join(lines)
+
+
+# ── clean-up ─────────────────────────────────────────────────────────────────
+
+def _age_reference(st: os.stat_result) -> float:
+    # The later of mtime and ctime: when the entry arrived here (also for one made by an older
+    # version as a hard link, which kept the original's mtime).
+    return max(st.st_mtime, st.st_ctime)
+
+
+def cleanup(home: Optional[Path] = None, max_age: float = MAX_AGE_SECONDS, now: Optional[float] = None) -> int:
+    """Delete files older than ``max_age`` under ``<root>/a2a_exchange/`` and
+    ``<home>/a2a_files/``, then the directories left empty. Returns the files removed."""
+    home = Path(home) if home is not None else get_hermes_home()
+    cutoff = (now if now is not None else time.time()) - max_age
+    removed, emptied = 0, set()
+    for top in (get_default_hermes_root(home=home) / EXCHANGE_DIR, home / FILES_DIR):
+        if not top.is_dir() or top.is_symlink():
+            continue
+        for dirpath, dirnames, filenames in os.walk(top, topdown=False):
+            for name in filenames:
+                path = os.path.join(dirpath, name)
+                try:
+                    if _age_reference(os.lstat(path)) < cutoff:
+                        os.unlink(path)
+                        removed += 1
+                        emptied.add(dirpath)
+                except OSError:
+                    continue
+            for name in dirnames:
+                path = os.path.join(dirpath, name)
+                try:
+                    if os.path.islink(path):
+                        if _age_reference(os.lstat(path)) < cutoff:
+                            os.unlink(path)
+                    elif not os.listdir(path) and (path in emptied or os.lstat(path).st_mtime < cutoff):
+                        os.rmdir(path)
+                        emptied.add(dirpath)
+                except OSError:
+                    continue
+    return removed
+
