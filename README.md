@@ -3,6 +3,25 @@
 An extended version of Hermes Agent's bundled A2A (agent-to-agent) plugin. It is installed as a per-profile
 override and leaves the Hermes core untouched.
 
+## Why
+
+The A2A plugin bundled with Hermes Agent makes every call a blocking one. Three limits followed from that:
+
+- **The caller is unusable while the peer works.** `a2a_call` returns only when the peer has answered, so the
+  calling agent cannot talk to its user, or do anything else, for the whole duration of the task.
+- **Long tasks hit a timeout.** The caller waits 120 s by default and the receiving side keeps a reply window of
+  300 s (`A2A_REPLY_TIMEOUT`). Both can be raised, but a task that outlives them is reported as failed while the
+  peer is still working, and the result is lost.
+- **Files cannot be passed.** The bundled plugin has no file transfer, and a request is capped at 1 MB.
+
+On a host with several agent profiles, the practical answer was to send long work through the Kanban board
+instead. That frees the chat, but every card waits for the dispatcher and starts a new worker process with no
+memory of the conversation.
+
+This project keeps A2A as the single channel between agents and removes the three limits: calls can be
+asynchronous, a task has no reply window, and files of up to 100 MB can be exchanged between agents on the
+same host.
+
 ## What it adds
 
 | Capability | How it works |
@@ -17,6 +36,33 @@ override and leaves the Hermes core untouched.
 
 Full design: `plugin/a2a/README.md` and `plugin/a2a/DESIGN.md`.
 
+## Kanban and A2A compared
+
+The same kind of request (a read-only status check, delegated by a caller agent to a peer agent on the same
+host) was run three times on the same morning: through a Kanban card, through a blocking A2A call and through
+an async A2A call. One run each, so the figures show the shape of each path and are not a benchmark.
+
+![Timeline of the three runs](docs/timeline.svg)
+
+| | Kanban card | A2A, blocking | A2A, async |
+|---|---|---|---|
+| Request to final answer | 142 s | 67 s | 68 s |
+| Chat with the caller is free after | 11 s | 67 s | 12 s |
+| Wait before the peer starts | 47 s (dispatcher interval of 60 s) | under 1 s | under 1 s |
+| Peer working time | 71 s | 47 s | 48 s |
+| From the peer's result to the caller's wake-up | 3 s | not needed | 17 ms |
+| Caller turns | 2 | 1 | 2 |
+| Caller model calls | 4 | 3 | 4 |
+| Where the peer works | new worker process, no memory of the conversation | its live gateway session | its live gateway session |
+| Record left behind | card with events, outcome and summary | audit lines and the saved conversation | audit lines, the saved conversation and a delivery record |
+| On failure | the board's retry limit applies | the caller gets the error, no automatic retry | the caller gets the error, no automatic retry |
+
+In the blocking run the peer's working time is drawn in a different colour: the caller cannot be used during
+that time, so two agents are occupied by one request. The async call gives the chat back as early as Kanban
+does, without the dispatcher queue. The difference in peer working time (71 s against 47 to 48 s) comes from
+requests that were worded differently and from single runs; it is not evidence that the peer works faster
+over A2A.
+
 ## Layout
 
 | Path | What it is |
@@ -26,6 +72,7 @@ Full design: `plugin/a2a/README.md` and `plugin/a2a/DESIGN.md`.
 | `patches/` | The same change as `git format-patch` commits against `BASE_COMMIT`, ready for an upstream PR. |
 | `BASE_COMMIT` | The hermes-agent commit the plugin was built and tested on. |
 | `scripts/a2a_override.sh` | Installs, removes and reports on the override. |
+| `docs/` | The chart used in this README. |
 
 ## Install
 
@@ -59,6 +106,26 @@ a2a_agents:
     async: true
 ```
 
+## Instructions for the calling agent
+
+The tools describe the mechanism themselves: the description of `a2a_call` says that an async call returns a
+task id at once, the reply to the call says that the result will arrive as a message starting with
+`[A2A result]`, and that message says it was written by another agent. The mode comes from the peer's `async`
+setting, so the agent does not choose it.
+
+What the tools cannot know belongs in the agent's instruction file (`SOUL.md`):
+
+- After an async call, tell the user in one line that the request is in progress and end the turn. Report the
+  result when the `[A2A result]` message arrives. Do not send the task again and do not poll.
+- Pass `wait=true` when the next step needs the answer within the same turn, or when the user is waiting for a
+  short confirmation.
+- One task at a time per conversation with each peer.
+- What a request must contain, since the peer sees only the message: the goal, the exact objects involved, the
+  constraints and what the result must contain.
+
+A change to `SOUL.md` reaches new conversations only. A conversation that is already open keeps the
+instructions it started with, until `hermes sessions refresh-prompts` is run.
+
 ## Remove
 
 ```bash
@@ -69,8 +136,26 @@ scripts/a2a_override.sh remove && systemctl --user restart hermes-gateway.servic
 
 ## After every `hermes update`
 
-Run `scripts/a2a_override.sh status`. If the bundled plugin changed since `BASE_COMMIT`, rebase the patches onto the
-new hermes-agent, run the tests, sync `plugin/a2a` and reinstall.
+Run `scripts/a2a_override.sh status` (`status` is the default command). The last line reports the changes to the
+bundled plugin since `BASE_COMMIT`:
+
+- `none`: the override still applies.
+- a list of changed files, or `unknown (base commit not found ...)`: rebase the patches onto the new
+  hermes-agent, run the tests, sync `plugin/a2a` and reinstall.
+
+`status` compares only the files of the bundled A2A plugin. An update can break the override without touching
+them, for example by renaming a core function the plugin calls. So also run the tests against the updated
+core, in a temporary copy that leaves the checkout untouched:
+
+```bash
+tmp="$(mktemp -d)"
+git -C ~/.hermes/hermes-agent archive HEAD | tar -x -C "$tmp"
+rm -rf "$tmp/plugins/platforms/a2a" && cp -a plugin/a2a "$tmp/plugins/platforms/a2a"
+cp tests/*.py "$tmp/tests/plugins/"
+(cd "$tmp" && TZ=UTC PYTHONHASHSEED=0 ~/.hermes/hermes-agent/venv/bin/python -m pytest \
+    tests/plugins/test_a2a_*.py -q -p no:cacheprovider)
+rm -rf "$tmp"
+```
 
 ## Tests
 

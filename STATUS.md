@@ -45,6 +45,20 @@ A code review of the first version led to these changes, each with tests that fa
 - Installer: safe `config.yaml` edit with a backup, `remove` also drops the `plugins.enabled` entry, unknown
   arguments are refused, `status` reports a missing base commit.
 
+## Live tests after the review fixes (2026-12-11)
+
+The caller was the default profile and the peer a local agent profile; the request was a read-only status check.
+
+| Test | Result |
+|---|---|
+| Blocking call | The answer came back in the same turn, 67 s after the user's request. Request and reply are in both audit logs and in the saved conversation. |
+| Async call | The caller answered the user after 12 s and ended the turn. The peer worked for 48 s. The result was injected into the same chat 17 ms after the peer finished, and the caller reported it 68 s after the user's request. |
+| Same request through a Kanban card, for comparison | 142 s in total, of which 47 s waiting for the dispatcher. |
+| A newly enabled peer | An async task sent with the caller's token was accepted at once and completed; a wrong token was refused with HTTP 401. |
+| Core updates | hermes-agent was updated twice during the day (`7e0c21cc20`, then `19ff1bea80`). `status` reported no change to the bundled plugin, and the 395 tests passed against both. |
+
+The comparison with Kanban is in `README.md`.
+
 ## Known limits
 
 - Remote peers (another host): no file transfer, and calls default to blocking.
