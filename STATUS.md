@@ -22,6 +22,13 @@ Built on hermes-agent `8a257b680e`. Installed as an override in all eight homes 
 Bugs found live and fixed: the side question lacked the task's own request; an interim reply ended a task whose
 command was still running in the background; an empty turn end at shutdown was reported as completed.
 
+## Deployment on this host (2026-12-11)
+
+- Override installed in all eight Hermes homes.
+- Asynchronous by default: hone-agent, work-agent, te-agent and techbot (from the default profile); work-agent and te-agent (from techbot).
+- Immediate (blocking): hassio-agent, email-agent. The remote peer stays blocking.
+- techbot's SOUL tells it to end the turn after an async call and wait to be woken. The default profile keeps routing local work through kanban.
+
 ## Known limits
 
 - Remote peers (another host): no file transfer, and calls default to blocking.
