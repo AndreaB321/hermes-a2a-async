@@ -76,6 +76,16 @@ over A2A.
 
 ## Install
 
+Clone the repository on the host that runs Hermes Agent, as the user that owns `~/.hermes`. Keep the clone:
+`status`, later updates and `remove` are run from it.
+
+```bash
+git clone https://github.com/AndreaB321/hermes-a2a-async.git
+cd hermes-a2a-async
+```
+
+Then install the override and restart the gateway:
+
 ```bash
 scripts/a2a_override.sh install      # copies plugin/a2a into <home>/plugins/platforms/a2a of every Hermes home
                                      # and adds platforms/a2a to each profile's plugins.enabled
@@ -86,6 +96,14 @@ scripts/a2a_override.sh status       # installed revision per home, and upstream
 When `install` or `remove` edits a `config.yaml`, it keeps the previous file as
 `config.yaml.a2a-override.bak`. A config it cannot edit safely is left unchanged, with a warning.
 `bash scripts/test_a2a_override.sh` tests the script against temporary roots.
+
+To update an existing installation to the latest version of this repository:
+
+```bash
+git pull
+scripts/a2a_override.sh install
+systemctl --user restart hermes-gateway.service
+```
 
 Async results need, in every profile that **calls** peers:
 
