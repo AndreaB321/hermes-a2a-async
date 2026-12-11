@@ -4,7 +4,10 @@ Built on hermes-agent `8a257b680e`. Installed as an override in every Hermes hom
 
 ## Unit tests
 
-`scripts/run_tests.sh tests/plugins/test_a2a_*.py` gives 25 files and 395 tests, all passing.
+`scripts/run_tests.sh tests/plugins/test_a2a_*.py` gives 26 files and 445 tests, all passing, on the base commit
+and on hermes-agent `28e99c8c` (2026-12-11).
+`python scripts/check`, the lint that hermes-agent's CI runs, passes on the patch series (25 checks). Two advisory
+notes remain, on the two places that start a plain thread (`ask.py`, `follower.py`).
 `bash scripts/test_a2a_override.sh` gives 35 checks, all passing.
 
 ## Live tests (2026-12-11, first version, before the review fixes below)
@@ -59,11 +62,36 @@ The caller was the default profile and the peer a local agent profile; the reque
 
 The comparison with Kanban is in `README.md`.
 
+## File guard and lint (2026-12-11)
+
+- `a2a_call(files=[...])` refuses protected files: credential stores in the user's home and in every Hermes home,
+  system paths, files with more than one hard link, and everything inside a Hermes home except its work areas.
+  The decision is made on the opened file (its path is read from the descriptor), so a symlinked or swapped
+  parent directory cannot hide the target. One protected file refuses the whole call, and each one gets a line
+  in `a2a_audit.jsonl`. 50 tests, which fail without the guard. Two independent reviews: the first found two
+  ways around the guard, both fixed; the second passed it with five low-severity items, all fixed.
+- The series passes hermes-agent's lint: narrower `except` clauses or logged tracebacks, type narrowing,
+  BOM-tolerant reads, tests that wait on a condition instead of sleeping, shared fixtures in `conftest.py`.
+  No test was removed; each rewritten test was shown to fail when the behaviour it covers is broken.
+
+## Live tests of the file guard (2026-12-11)
+
+Installed in every profile that already had the override, then tested with the default profile as the caller
+and a local agent profile as the peer.
+
+| Test | Result |
+|---|---|
+| The installed guard called directly on real files, nothing sent | Refused: the root `.env`, `auth.json` and `config.yaml` (credential store), `SOUL.md`, a config backup and `a2a_audit.jsonl` (Hermes home file), a peer profile's `.env` and `SOUL.md`, a file in `~/.ssh` (credential store), `/etc/hostname` (system path). Accepted: a file in `/tmp`. |
+| The caller agent sends an allowed file | The peer received it and returned its sha256, which matched the local file. |
+| The caller agent sends the same file together with the root `.env` | The tool returned "is a protected Hermes or credential file (credential store) and cannot be sent to another agent; nothing was sent". No file was staged in `a2a_exchange/`, the peer received no request, and the caller's audit log has one line `file refused (credential store): <path>`. |
+
 ## Known limits
 
 - Remote peers (another host): no file transfer, and calls default to blocking.
-- No restriction on which directories a file may be sent from: the calling agent can send any regular file it
-  can read. A path allow-list is not implemented.
+- The file guard stops direct sending. An agent that has the terminal tool can still copy a secret to an allowed
+  place and send the copy; the content of a file is not scanned.
+- The file guard follows hermes-agent's own deny-lists, so every file under `~/.config` is refused, and a Hermes
+  home placed under `/var/lib` or `/var/run` can send nothing.
 - An async call from inside an A2A task runs blocking; chained async calls are not supported.
 - Cancelling a task does not stop a background process the agent already started; the process's later reply is dropped.
 - Cancelling a blocking task that is queued behind another one marks it cancelled, but its queued message may

@@ -1,7 +1,7 @@
 From 61d2d023f76b4fc6c38967e16c1ee77b508f817f Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:05:57 +0000
-Subject: [PATCH 15/22] fix(a2a): follower survives a bad record, caps pending
+Subject: [PATCH 15/30] fix(a2a): follower survives a bad record, caps pending
  async tasks, never sends a moved peer's token to its old endpoint
 
 - tick() polls each record in its own try, and a GetTask answer that is not a JSON object (null, a

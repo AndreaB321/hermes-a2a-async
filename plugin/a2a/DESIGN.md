@@ -243,7 +243,14 @@ default profile and every named profile resolve the same folder. On the wire a f
 Part `{url: file://..., filename, mediaType, metadata: {size, sha256}}`.
 
 - **Sender** (`tools.py`): files are checked (regular, last component not a symlink, ≤100 MB, ≤10), refused for a non-loopback
-  peer URL and again for a non-loopback RPC URL from the card, then staged as
+  peer URL and again for a non-loopback RPC URL from the card. `exchange.outbound_refusal` refuses a
+  protected file on its real path: `agent/file_safety.get_read_block_error`, the gateway's media-delivery
+  deny-list (`gateway/platforms/base._path_under_denied_prefix`), any file of a Hermes home (the deepest
+  one containing it) outside `SENDABLE_HOME_AREAS`, and a file with `st_nlink > 1`; a check that raises
+  refuses the file, and the refusal is audited. It blocks direct sending and symlink or hard-link
+  disguises; an agent with the terminal tool can still copy a secret elsewhere and send the copy.
+  Staging copies the checked real path and refuses it unless the opened file has the checked device
+  and inode. Accepted files are staged as
   `<context>/<message id>-<name>`. The context id is generated before staging; an unsafe one is refused before anything is written,
   and staged copies are removed when the send is refused.
 - **Receiver** (`adapter._receive_files`): a part is accepted only when its path lies inside the

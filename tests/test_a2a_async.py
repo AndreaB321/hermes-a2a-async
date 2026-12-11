@@ -8,12 +8,14 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import threading
 import time
 import urllib.request
 
 import pytest
 
 from plugins.platforms.a2a import protocol
+from tests.waiting import wait_until
 
 
 @pytest.fixture(autouse=True)
@@ -28,8 +30,9 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _adapter(monkeypatch, delay: float = 0.0, reply: str | None = "DONE"):
-    """Live adapter whose mocked agent replies ``reply`` after ``delay`` seconds (None = never)."""
+def _adapter(monkeypatch, release: threading.Event | None = None, reply: str | None = "DONE"):
+    """Live adapter whose mocked agent replies ``reply`` (None = never) at once, or, given ``release``,
+    once the test sets that Event (a 10 s deadline, so a test that fails first cannot hang)."""
     from gateway.config import PlatformConfig
     from plugins.platforms.a2a.adapter import A2AAdapter
 
@@ -40,7 +43,8 @@ def _adapter(monkeypatch, delay: float = 0.0, reply: str | None = "DONE"):
 
     async def handle_message(event):
         seen.append(event)
-        await asyncio.sleep(delay)
+        if release is not None:
+            await asyncio.to_thread(release.wait, 10)
         if reply is not None:
             await adapter.send(event.source.chat_id, reply, metadata={"notify": True})
 
@@ -88,7 +92,8 @@ def _live(adapter, fn):
 @pytest.mark.parametrize("legacy", [False, True])
 def test_return_immediately_answers_working_then_completes(monkeypatch, legacy):
     """G1: the acknowledgement arrives in < 1 s as WORKING; the task completes later."""
-    adapter, url, _ = _adapter(monkeypatch, delay=1.5)
+    release = threading.Event()
+    adapter, url, _ = _adapter(monkeypatch, release)
 
     def flow():
         t0 = time.monotonic()
@@ -96,6 +101,7 @@ def test_return_immediately_answers_working_then_completes(monkeypatch, legacy):
         elapsed = time.monotonic() - t0
         assert task["status"]["state"] == protocol.STATE_WORKING and task["contextId"] and task["id"]
         assert elapsed < 1.0, elapsed
+        release.set()  # the agent replies only after the acknowledgement
         deadline = time.monotonic() + 10
         while (got := _get_task(url, task["id"]))["status"]["state"] == protocol.STATE_WORKING:
             assert time.monotonic() < deadline
@@ -114,18 +120,35 @@ def test_blocking_send_unchanged(monkeypatch):
 
 
 def test_async_task_outlives_reply_timeout_and_subscriber_gets_result(monkeypatch):
-    """G2: with A2A_REPLY_TIMEOUT=2 an async task whose agent replies at ~5 s ends COMPLETED, and a
-    SubscribeToTask stream opened while it runs receives that final result."""
-    monkeypatch.setenv("A2A_REPLY_TIMEOUT", "2")
-    adapter, url, _ = _adapter(monkeypatch, delay=5.0, reply="LATE ANSWER")
+    """G2: with A2A_REPLY_TIMEOUT=1 an async task whose agent replies after two reply windows ends
+    COMPLETED, and a SubscribeToTask stream opened while it runs receives that final result. The
+    proof that the windows have passed: two blocking tasks sent after it, one after the other, have
+    failed with "did not reply in time"; only then does the agent reply. Waiters wake (and would
+    check a reply deadline) every keepalive period, here 0.25 s, so one window is not enough."""
+    import plugins.platforms.a2a.adapter as mod
+
+    monkeypatch.setenv("A2A_REPLY_TIMEOUT", "1")
+    monkeypatch.setattr(mod, "_SSE_KEEPALIVE", 0.25)
+    release = threading.Event()
+    adapter, url, _ = _adapter(monkeypatch, release, reply="LATE ANSWER")
 
     def flow():
         task = _send(url, "long job")
-        events = _subscribe(url, task["id"])
-        return task, events, _get_task(url, task["id"])
+        streamed: list = []
+        stream = threading.Thread(target=lambda: streamed.append(_subscribe(url, task["id"])), daemon=True)
+        stream.start()
+        wait_until(lambda: adapter.tasks._listeners.get(task["id"]), what="the SubscribeToTask stream to open")
+        timed_out = [_send(url, f"blocking job {i}", immediate=False) for i in range(2)]
+        release.set()
+        stream.join(20)
+        return timed_out, streamed, _get_task(url, task["id"])
 
-    _task, events, got = _live(adapter, flow)
+    timed_out, streamed, got = _live(adapter, flow)
+    for blocking in timed_out:
+        assert blocking["status"]["state"] == protocol.STATE_FAILED, blocking
+        assert protocol.extract_text(blocking["status"]["message"]) == "[agent did not reply in time]"
     assert got["status"]["state"] == protocol.STATE_COMPLETED, got
+    [events] = streamed
     states = [e["result"]["statusUpdate"]["status"]["state"] for e in events if "statusUpdate" in e.get("result", {})]
     assert states[-1] == protocol.STATE_COMPLETED, events
     artifacts = [e["result"]["artifactUpdate"] for e in events if "artifactUpdate" in e.get("result", {})]
@@ -135,12 +158,14 @@ def test_async_task_outlives_reply_timeout_and_subscriber_gets_result(monkeypatc
 def test_new_message_to_context_with_live_async_task_is_rejected_busy(monkeypatch):
     """G3: while an async task runs on a context, a new message there is REJECTED as busy and never
     reaches the agent; once it finishes the context is usable again."""
-    adapter, url, seen = _adapter(monkeypatch, delay=2.0)
+    release = threading.Event()
+    adapter, url, seen = _adapter(monkeypatch, release)
 
     def flow():
         first = _send(url, "first")
         busy = _send(url, "second", ctx=first["contextId"], immediate=False)
         busy_async = _send(url, "third", ctx=first["contextId"])
+        release.set()  # "first" ends only after both were refused
         deadline = time.monotonic() + 10
         while _get_task(url, first["id"])["status"]["state"] == protocol.STATE_WORKING:
             assert time.monotonic() < deadline
@@ -168,9 +193,8 @@ def test_watchdog_fails_async_task_only_without_a_running_turn(monkeypatch):
         task = _send(url, "never answered")
         key = adapter._async_tasks[task["id"]][1] or "a2a-test-session"
         adapter._async_tasks[task["id"]] = (task["contextId"], key, time.time())
-        monkeypatch.setattr(mod, "_orphan_timeout", lambda: 0.0)
+        monkeypatch.setattr(mod, "_orphan_timeout", lambda: -1.0)  # its grace has already passed
         adapter._active_sessions[key] = asyncio.Event()
-        time.sleep(0.05)
         assert adapter._fail_orphans_once() == []
         assert _get_task(url, task["id"])["status"]["state"] == protocol.STATE_WORKING
         del adapter._active_sessions[key]

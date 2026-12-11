@@ -3,7 +3,7 @@ the task's session owns a running process that will notify the session on exit d
 task. It stays WORKING with that reply as progress, and the next final reply on its context (the turn
 the process notice starts has its own event id) completes it. The watchdog completes it with the reply
 it has once no such process ran for ten minutes. Without such a process, and for blocking tasks, the
-final reply completes the task at once."""
+final reply completes the task at once. A turn that ends with no reply at all fails its task."""
 
 from __future__ import annotations
 
@@ -12,12 +12,15 @@ import json
 import socket
 import time
 import urllib.request
+from types import SimpleNamespace
 
 import pytest
 
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from plugins.platforms.a2a import protocol
 from terminal_backends.process_registry import ProcessSession, process_registry
+from tests.plugins.test_a2a_plugin import _bare_adapter
+from tests.waiting import wait_until
 
 INTERIM = "I don't have FINE-T1 yet; I'll be notified when it exits."
 
@@ -175,7 +178,8 @@ def test_waiting_task_completes_with_its_last_reply_ten_minutes_after_the_proces
         proc = _background_process(monkeypatch, key)
         _turn(adapter, event, key, INTERIM, reply_to=event.message_id, running=False)
         monkeypatch.setattr(mod, "_orphan_timeout", lambda: 0.0)
-        time.sleep(0.05)
+        stamps = (adapter.tasks._tasks[task["id"]]["created_at"], adapter._async_tasks[task["id"]][2])
+        wait_until(lambda: time.time() > max(stamps), what="the task to be older than the zero orphan timeout")
         assert adapter._fail_orphans_once() == []
         t0 = 1_000_000.0
         assert adapter._settle_background_once(now=t0) == []  # still running: no clock
@@ -229,3 +233,45 @@ def test_blocking_task_completes_beside_notifying_process(monkeypatch):
     got = _live(adapter, flow)
     assert got["status"]["state"] == protocol.STATE_COMPLETED, got
     assert protocol.extract_text(got["artifacts"][0]) == "BLOCKING DONE"
+
+
+class TestEmptyTurnEnd:
+    """A turn that ends with no text and no files must not complete the task with ""."""
+
+    def _end_turn(self, draining, send_notice=False):
+        from gateway.platforms.event import ProcessingOutcome
+
+        adapter = _bare_adapter()
+        adapter.gateway_runner = SimpleNamespace(_draining=draining)
+        fut = adapter._add_pending("task-empty", "ctx-empty")
+        event = SimpleNamespace(message_id="task-empty", _streamed_final_response="")
+
+        async def run():
+            if send_notice:  # the gateway's shutdown notice: interim marker, anchored to no task
+                await adapter.send("ctx-empty", "Gateway shutting down", metadata={"_interim_send": True})
+            await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
+
+        try:
+            asyncio.run(run())
+            return fut.result(timeout=0)
+        finally:
+            adapter._pop_pending("task-empty")
+
+    def test_empty_turn_during_shutdown_is_failed_as_interrupted(self):
+        state, text = self._end_turn(draining=True, send_notice=True)
+        assert state == protocol.STATE_FAILED
+        assert text == ("[interrupted: the agent's gateway restarted before the task finished; "
+                        "the work did not complete]")
+
+    def test_empty_turn_not_shutting_down_is_failed_without_reply(self):
+        assert self._end_turn(draining=False) == (
+            protocol.STATE_FAILED, "[the agent ended its turn without a reply]")
+
+    def test_shutdown_notice_does_not_complete_task(self):
+        adapter = _bare_adapter()
+        fut = adapter._add_pending("task-n", "ctx-n")
+        try:
+            asyncio.run(adapter.send("ctx-n", "restarting", reply_to="task-n", metadata={"_interim_send": True}))
+            assert fut.done() is False
+        finally:
+            adapter._pop_pending("task-n")

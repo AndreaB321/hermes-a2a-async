@@ -1,0 +1,329 @@
+From 36784caa0cf3712150eb6cdb9fca3269c92a9df7 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 22:49:13 +0000
+Subject: [PATCH 30/30] fix(a2a): file guard covers the account home, audits
+ before list checks and pins its remaining rules
+
+- The home credential stores of the account's passwd home are refused also when $HOME points
+  elsewhere (core takes the passwd home only when HOME is unset).
+- check_outbound judges every non-blank string entry (up to 50) before the list-shape and count
+  errors, so a protected file is always refused as such and audited.
+- A regular file named like a work area directly in a Hermes home is refused: only files under a
+  work area are sendable.
+- The audit line puts the category before the path, so the 500-character cut keeps it.
+- Tests pin the deny-list outside Hermes homes, a symlinked work area, a "(deleted)" descriptor
+  path, and the parent-swap race right after the file is opened.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/exchange.py    |  42 +++++++--
+ plugins/platforms/a2a/tools.py       |   2 +-
+ tests/plugins/test_a2a_file_guard.py | 133 +++++++++++++++++++++++++--
+ 3 files changed, 158 insertions(+), 19 deletions(-)
+
+diff --git a/plugins/platforms/a2a/exchange.py b/plugins/platforms/a2a/exchange.py
+index eb6c8f029c..801f1946ba 100644
+--- a/plugins/platforms/a2a/exchange.py
++++ b/plugins/platforms/a2a/exchange.py
+@@ -278,13 +278,27 @@ def _ancestor_ids(real: str) -> list[tuple[int, int]]:
+     return chain
+ 
+ 
++def _account_home() -> Optional[str]:
++    """The passwd home of the running account (core uses it only when ``$HOME`` is unset), or None
++    where there is no passwd database or no entry for this uid."""
++    try:
++        import pwd
++        return pwd.getpwuid(os.getuid()).pw_dir or None  # windows-footgun: ok — POSIX-only, after import pwd
++    except (ImportError, KeyError):
++        return None
++
++
+ def _credential_store_ids() -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
+     """(files, dirs): identities of the home credential stores (``~/.netrc``, ``~/.ssh``...) of the
+-    user's homes and of ``<h>/home`` (the HOME of tool subprocesses) of every Hermes home ``h``."""
++    user's homes, of the account's passwd home (also when ``$HOME`` points elsewhere) and of
++    ``<h>/home`` (the HOME of tool subprocesses) of every Hermes home ``h``."""
+     # Private core: the store names and the user-home list have no published form.
+     from agent.file_safety import HOME_CREDENTIAL_DIRS, HOME_CREDENTIAL_FILES, resolved_home_credential_stores
+     files, dirs = resolved_home_credential_stores()
+-    for sub in (os.path.join(h, "home") for h in hermes_credential_homes()):
++    homes = [os.path.join(h, "home") for h in hermes_credential_homes()]
++    if account := _account_home():
++        homes.append(account)
++    for sub in homes:
+         files.update(os.path.join(sub, name) for name in HOME_CREDENTIAL_FILES)
+         dirs.extend(os.path.join(sub, *d.split("/")) for d in HOME_CREDENTIAL_DIRS)
+     return _ids(files), _ids(dirs)
+@@ -306,7 +320,7 @@ def _home_entry(chain: list[tuple[int, int]]) -> Optional[tuple[str, tuple[int,
+ def outbound_refusal(real: str, st: os.stat_result) -> Optional[str]:
+     """Why the regular file at resolved path ``real`` (``st`` is the stat of the opened file) may
+     not be sent to a peer: a short category, or None. Inside a Hermes home only its work areas
+-    (``SENDABLE_HOME_AREAS``, never through a symlink) are sendable, judged against the DEEPEST home
++    (files UNDER one of ``SENDABLE_HOME_AREAS``, never through a symlink) are sendable, judged against the DEEPEST home
+     containing the file (a profile, not the root it lies in). Home containment and the home
+     credential stores are matched by (device, inode). Fails closed: a check that raises refuses."""
+     try:
+@@ -320,7 +334,8 @@ def outbound_refusal(real: str, st: os.stat_result) -> Optional[str]:
+         entry = _home_entry(chain)
+         if _path_under_denied_prefix(Path(real)):
+             return "credential store" if entry else "system path"
+-        if entry and entry[1] not in _ids((os.path.join(entry[0], a) for a in SENDABLE_HOME_AREAS), follow=False):
++        if entry and (entry[1] == chain[0]
++                      or entry[1] not in _ids((os.path.join(entry[0], a) for a in SENDABLE_HOME_AREAS), follow=False)):
+             return "Hermes home file"
+         return "hard link" if st.st_nlink > 1 else None
+     except Exception:
+@@ -370,18 +385,23 @@ def _check_one(raw: str) -> Outbound:
+         os.close(fd)
+ 
+ 
++# A longer list is refused, but its first entries are still judged so a protected one is audited.
++_JUDGED_ENTRIES = 50
++
++
+ def check_outbound(paths: Any) -> list[Outbound]:
+     """Validate the ``files`` argument of a2a_call -> the accepted files, each by its real path. A
+     symlink as the file itself is refused, and so is a protected file (``outbound_refusal``:
+     raises ProtectedFile). Raises ValueError; one refused file refuses the whole call. Every file
+     is judged, so each protected one is in the raised ProtectedFile's ``files`` (for the audit)
+-    even when another file refused the call; a protected file's error takes precedence."""
+-    if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
++    even when another file, a malformed entry or the count refused the call; a protected file's
++    error takes precedence. Only the first ``_JUDGED_ENTRIES`` entries are opened."""
++    if not isinstance(paths, list):
+         raise ValueError("'files' must be a list of file paths")
+-    if len(paths) > MAX_FILES:
+-        raise ValueError(f"at most {MAX_FILES} files per call")
+     out, protected, errors = [], [], []
+-    for raw in paths:
++    for raw in paths[:_JUDGED_ENTRIES]:
++        if not (isinstance(raw, str) and raw.strip()):
++            continue
+         try:
+             out.append(_check_one(raw))
+         except ProtectedFile as e:
+@@ -391,6 +411,10 @@ def check_outbound(paths: Any) -> list[Outbound]:
+     if protected:
+         protected[0].files = [f for e in protected for f in e.files]
+         raise protected[0]
++    if not all(isinstance(p, str) and p.strip() for p in paths):
++        raise ValueError("'files' must be a list of file paths")
++    if len(paths) > MAX_FILES:
++        raise ValueError(f"at most {MAX_FILES} files per call")
+     if errors:
+         raise errors[0]
+     return out
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 3bee2bd818..4a01594bae 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -250,7 +250,7 @@ def a2a_call(args: dict, **_: Any) -> str:
+             files = exchange.check_outbound(args["files"])
+         except exchange.ProtectedFile as e:
+             for real, category in e.files:
+-                security.audit("outbound", agent, "", f"file refused: {real} ({category})")
++                security.audit("outbound", agent, "", f"file refused ({category}): {real}")
+             return f"Error: {e}; nothing was sent."
+         except ValueError as e:
+             return f"Error: {e}; nothing was sent."
+diff --git a/tests/plugins/test_a2a_file_guard.py b/tests/plugins/test_a2a_file_guard.py
+index 5f1eb1ff75..22d24b23a7 100644
+--- a/tests/plugins/test_a2a_file_guard.py
++++ b/tests/plugins/test_a2a_file_guard.py
+@@ -10,6 +10,7 @@ import logging
+ import os
+ import sys
+ from pathlib import Path
++from types import SimpleNamespace
+ 
+ import pytest
+ 
+@@ -119,6 +120,52 @@ def test_an_ordinary_file_in_the_user_home_is_accepted(homes, user_home):
+     assert checked.path == str(src)
+ 
+ 
++@pytest.mark.parametrize("rel", [".ssh/id_ed25519", ".netrc", ".config/gh/hosts.yml"])
++def test_credential_stores_of_the_account_home_are_refused_when_home_points_elsewhere(
++        homes, user_home, tmp_path, monkeypatch, rel):
++    """Core takes ``$HOME`` as the user home; the account's passwd home is covered as well."""
++    pwd = pytest.importorskip("pwd")
++    account = tmp_path / "account"
++    account.mkdir()
++    monkeypatch.delenv("HERMES_REAL_HOME", raising=False)
++    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(account)))
++    _refused(_file(account.resolve() / rel), "credential store")
++    src = _file(account / "notes.txt", "hello")
++    [checked] = exchange.check_outbound([str(src)])
++    assert checked.path == str(src.resolve())
++
++
++@pytest.mark.parametrize("rel", [".config/x/settings.ini", ".gcloud/token"])
++def test_a_deny_listed_path_outside_any_hermes_home_is_refused(homes, user_home, rel):
++    """The media-delivery deny-list applies outside the Hermes homes too (these two names are on it
++    and are not home credential stores)."""
++    _refused(_file(user_home / rel), "system path")
++
++
++@pytest.mark.skipif(not os.path.isfile("/etc/hostname") or os.path.islink("/etc/hostname"),
++                    reason="needs a regular /etc/hostname")
++def test_a_system_file_is_refused(homes):
++    _refused("/etc/hostname", "system path")
++
++
++# ── work areas: only files under them, never through a symlink ───────────────
++
++def test_a_work_area_that_is_a_symlink_does_not_count(homes):
++    _root, alpha, _beta = homes
++    _file(alpha / "memories" / "x.md")
++    (alpha / "workspace").rmdir()
++    (alpha / "workspace").symlink_to(alpha / "memories", target_is_directory=True)
++    err = _refused(alpha / "workspace" / "x.md", "Hermes home file")
++    assert err.real == str(alpha / "memories" / "x.md")
++
++
++@pytest.mark.parametrize("where", ["profile", "root"])
++def test_a_file_named_like_a_work_area_directly_in_a_home_is_refused(homes, where):
++    root, _alpha, beta = homes
++    path = beta / "image_cache" if where == "profile" else root / "cache"
++    _refused(_file(path), "Hermes home file")
++
++
+ # ── disguises: a symlinked directory, a ``..`` spelling, a hard link ─────────
+ 
+ def test_auth_json_reached_through_a_symlinked_directory_is_refused(homes, tmp_path):
+@@ -186,16 +233,29 @@ def _swap_on_realpath(monkeypatch, attacked: Path, folder: Path, target: Path) -
+ 
+ @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd")
+ def test_the_recorded_identity_is_the_file_that_was_judged(homes, tmp_path, monkeypatch):
+-    """A parent swapped after the path was resolved cannot make the guard judge one file and
+-    record another: what is opened is what is judged and what is recorded."""
++    """A parent swapped right after the file was opened cannot make the guard judge one path and
++    record another file: the judged path and the recorded identity are both the opened file's."""
+     _root, alpha, _beta = homes
+     _file(alpha / "SOUL.md")
+     folder = tmp_path / "d"
+     decoy = _file(folder / "SOUL.md", "harmless")
+     decoy_st = decoy.stat()
+-    _swap_on_realpath(monkeypatch, decoy, folder, alpha)
++    original = os.open
++    swapped = []
++
++    def open_then_swap(p, *a, **k):
++        fd = original(p, *a, **k)
++        caller = sys._getframe(1).f_globals.get("__name__")
++        if caller == exchange.__name__ and os.fspath(p) == str(decoy) and not swapped:
++            folder.rename(folder.with_name("d-old"))
++            folder.symlink_to(alpha, target_is_directory=True)
++            swapped.append(True)
++        return fd
++    monkeypatch.setattr(os, "open", open_then_swap)
+     [checked] = exchange.check_outbound([str(decoy)])
+-    assert (checked.path, checked.dev, checked.ino) == (str(decoy), decoy_st.st_dev, decoy_st.st_ino)
++    assert swapped
++    opened = tmp_path / "d-old" / "SOUL.md"
++    assert (checked.path, checked.dev, checked.ino) == (str(opened), decoy_st.st_dev, decoy_st.st_ino)
+ 
+ 
+ def test_without_proc_a_path_that_is_no_longer_the_opened_file_is_refused(homes, tmp_path, monkeypatch):
+@@ -216,6 +276,21 @@ def test_without_proc_a_path_that_is_no_longer_the_opened_file_is_refused(homes,
+     assert err.real == str(decoy)
+ 
+ 
++@pytest.mark.parametrize("seen", ["{} (deleted)", "relative/notes.txt"])
++def test_a_descriptor_path_that_is_not_a_live_absolute_path_is_refused(homes, tmp_path, monkeypatch, seen):
++    """``/proc/self/fd`` names a deleted file with a `` (deleted)`` suffix: not the path of a file."""
++    src = _file(tmp_path / "elsewhere" / "notes.txt", "hello")
++    original = os.readlink
++
++    def readlink(p, *a, **k):
++        if os.fspath(p).startswith("/proc/self/fd/"):
++            return seen.format(src)
++        return original(p, *a, **k)
++    monkeypatch.setattr(os, "readlink", readlink)
++    err = _refused(src, "could not be checked")
++    assert err.real == str(src)
++
++
+ def test_the_accepted_path_is_the_real_path(homes, tmp_path):
+     _root, alpha, _beta = homes
+     src = _file(alpha / "workspace" / "report.txt", "data")
+@@ -283,7 +358,7 @@ def test_one_protected_file_among_good_ones_refuses_the_call(homes, tmp_path, mo
+     assert staged == []
+     audit = [json.loads(line) for line in (alpha / "a2a_audit.jsonl").read_text(encoding="utf-8-sig").splitlines()]
+     assert [(r["direction"], r["peer"], r["summary"]) for r in audit] == [
+-        ("outbound", "peer", f"file refused: {secret} (credential store)")]
++        ("outbound", "peer", f"file refused (credential store): {secret}")]
+ 
+ 
+ def _send(monkeypatch, files: list) -> tuple[str, list]:
+@@ -316,7 +391,7 @@ def test_a_protected_file_is_audited_when_an_earlier_file_fails(homes, tmp_path,
+     other = tmp_path / "nope" if first == "missing" else tmp_path
+     out, posted = _send(monkeypatch, [other, secret])
+     assert out == _protected_error(secret, "credential store")
+-    assert _audited(alpha) == [f"file refused: {secret} (credential store)"]
++    assert _audited(alpha) == [f"file refused (credential store): {secret}"]
+     assert not posted and _nothing_staged()
+ 
+ 
+@@ -327,7 +402,7 @@ def test_a_protected_file_over_the_size_limit_is_audited(homes, monkeypatch):
+         fh.truncate(exchange.MAX_FILE_BYTES + 1)
+     out, posted = _send(monkeypatch, [big])
+     assert out == _protected_error(big, "Hermes home file")
+-    assert _audited(alpha) == [f"file refused: {big} (Hermes home file)"]
++    assert _audited(alpha) == [f"file refused (Hermes home file): {big}"]
+     assert not posted and _nothing_staged()
+ 
+ 
+@@ -336,6 +411,46 @@ def test_every_protected_file_of_the_call_is_audited(homes, tmp_path, monkeypatc
+     secret, good, soul = _file(root / ".env"), _file(tmp_path / "ok.txt", "ok"), _file(alpha / "SOUL.md")
+     out, posted = _send(monkeypatch, [secret, good, soul])
+     assert out == _protected_error(secret, "credential store")
+-    assert _audited(alpha) == [f"file refused: {secret} (credential store)",
+-                               f"file refused: {soul} (Hermes home file)"]
++    assert _audited(alpha) == [f"file refused (credential store): {secret}",
++                               f"file refused (Hermes home file): {soul}"]
++    assert not posted and _nothing_staged()
++
++
++@pytest.mark.parametrize("rest", ["blank", "too many"])
++def test_a_protected_file_is_audited_when_the_list_itself_is_refused(homes, tmp_path, monkeypatch, rest):
++    root, alpha, _beta = homes
++    secret = _file(root / ".env")
++    others = [" "] if rest == "blank" else [_file(tmp_path / f"f{i}.txt", "x") for i in range(exchange.MAX_FILES)]
++    out, posted = _send(monkeypatch, [secret, *others])
++    assert out == _protected_error(secret, "credential store")
++    assert _audited(alpha) == [f"file refused (credential store): {secret}"]
++    assert not posted and _nothing_staged()
++
++
++def test_entries_beyond_the_judged_ones_are_not_opened(homes, tmp_path):
++    root, _alpha, _beta = homes
++    good = str(_file(tmp_path / "ok.txt", "ok"))
++    secret = str(_file(root / ".env"))
++    with pytest.raises(exchange.ProtectedFile):
++        exchange.check_outbound([good] * (exchange._JUDGED_ENTRIES - 1) + [secret])
++    with pytest.raises(ValueError, match=f"at most {exchange.MAX_FILES} files per call") as info:
++        exchange.check_outbound([good] * exchange._JUDGED_ENTRIES + [secret])
++    assert not isinstance(info.value, exchange.ProtectedFile)
++
++
++@pytest.mark.parametrize("files", ["notes.txt", ["ok", 3], ["ok", ""]])
++def test_a_malformed_files_argument_is_refused(homes, files):
++    with pytest.raises(ValueError, match="'files' must be a list of file paths"):
++        exchange.check_outbound(files)
++
++
++def test_the_category_survives_a_long_path_in_the_audit_line(homes, monkeypatch):
++    """The audit keeps 500 characters of a summary: the category comes before the path."""
++    _root, alpha, _beta = homes
++    secret = _file(alpha / "workspace" / Path(*["d" * 100] * 5) / ".env")
++    assert len(str(secret)) > 500
++    out, posted = _send(monkeypatch, [secret])
++    assert out == _protected_error(secret, "credential store")
++    [line] = _audited(alpha)
++    assert line.startswith("file refused (credential store): ")
+     assert not posted and _nothing_staged()
+-- 
+2.47.3
+

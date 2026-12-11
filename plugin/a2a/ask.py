@@ -97,6 +97,7 @@ def ask_session(runner: Any, source: Any, session_key: str, question: str,
                                                  timeout=timeout, on_fork=stop.set_fork,
                                                  should_stop=stop.stopped.is_set) or "")
         except BaseException as e:  # the waiter reports it; nothing escapes the thread
+            logger.debug("A2A: side question thread failed", exc_info=True)
             done.set_exception(e)
 
     threading.Thread(target=lambda: scope.run(body), name="a2a-ask", daemon=True).start()

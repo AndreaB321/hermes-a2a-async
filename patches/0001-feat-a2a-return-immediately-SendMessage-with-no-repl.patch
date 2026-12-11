@@ -1,7 +1,7 @@
 From 8c3ee2abec6c2774866b3c997c40ec81870c8ccb Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 23:58:24 +0000
-Subject: [PATCH 01/22] feat(a2a): return-immediately SendMessage with no reply
+Subject: [PATCH 01/30] feat(a2a): return-immediately SendMessage with no reply
  window (async stage 1, server)
 
 SendMessage with configuration.returnImmediately: true (or the older

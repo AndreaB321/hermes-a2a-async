@@ -26,6 +26,7 @@ from terminal_backends.process_registry import ProcessSession, process_registry
 from tests.plugins.test_a2a_async import _send as _send_ctx
 from tests.plugins.test_a2a_background_wait import (INTERIM, _adapter, _get_task, _live, _no_tokens, _on_loop, _rpc,
                                                     _start, _status_text, _turn, _wait_terminal)
+from tests.waiting import wait_until
 
 KEY = "a2a-review2-session"
 _ids = itertools.count()
@@ -162,26 +163,42 @@ def test_old_grace_timer_does_not_release_the_notice_turns_reply(monkeypatch):
     """G4: the first final reply is held for attachments (grace timer armed), the turn ends and the
     task waits for its process; the process exits and the notice turn's final reply is held under
     the same task. The first timer must not complete the task with it before that turn's
-    attachments arrive: the turn's end releases it, attachments included."""
+    attachments arrive: the turn's end releases it, attachments included. The test fires the first
+    timer itself, as the loop would once its grace period is over, unless it was disarmed."""
     adapter, url, seen = _keyed_adapter(monkeypatch)
+    monkeypatch.setattr(mod, "_ATTACHMENT_GRACE", 60.0)  # no grace timer fires by itself in this test
 
     def flow():
         task, event, key = _start(adapter, url, seen, monkeypatch)
         ctx = event.source.chat_id
         own = _process(monkeypatch)
-        monkeypatch.setattr(mod, "_ATTACHMENT_GRACE", 0.3)
+        armed: list = []  # (handle, callback, args) of each grace timer the adapter arms
+        call_later = adapter._loop.call_later
+
+        def spy(delay, callback, *args, **kwargs):
+            handle = call_later(delay, callback, *args, **kwargs)
+            if callback == adapter._release_deferred:
+                armed.append((handle, callback, args))
+            return handle
+        monkeypatch.setattr(adapter._loop, "call_later", spy)
+
+        async def first_grace_period_ends():
+            handle, callback, args = armed[0]
+            if not handle.cancelled():  # an armed timer fires once its grace period is over
+                callback(*args)
+
         adapter._active_sessions[key] = asyncio.Event()
         _on_loop(adapter, adapter.send(ctx, INTERIM, reply_to=event.message_id, metadata={"notify": True}))
         adapter._active_sessions.pop(key, None)
         _on_loop(adapter, adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS))
         assert _get_task(url, task["id"])["status"]["state"] == protocol.STATE_WORKING
 
-        monkeypatch.setattr(mod, "_ATTACHMENT_GRACE", 60.0)
         own.exited = True
         notice = _notice(event)
         adapter._active_sessions[key] = asyncio.Event()  # the notice turn runs
         _on_loop(adapter, adapter.send(ctx, "FINE-T1", reply_to=None, metadata={"notify": True}))
-        time.sleep(0.6)  # past the first deferral's 0.3 s timer
+        assert len(armed) == 2  # the first deferral's timer and the notice turn's
+        _on_loop(adapter, first_grace_period_ends())
         mid = _get_task(url, task["id"])
         out = exchange.context_dir(ctx) / "late.bin"
         out.write_bytes(b"attachment of the notice turn")
@@ -238,7 +255,8 @@ def test_cancel_of_a_queued_blocking_task_leaves_the_running_turn_alone(monkeypa
             first, second, a_id, b_id = _two_blocking_tasks(pool, url, seen, ctx)
             cancelled = _rpc(url, "CancelTask", {"id": b_id})["result"]
             b_done = second.result(10)
-            time.sleep(0.3)  # a stop would be scheduled on the loop by now
+            # CancelTask schedules a stop on the loop before it answers: one loop round trip runs it
+            _on_loop(adapter, asyncio.sleep(0))
             _on_loop(adapter, adapter.send(ctx, "A ANSWER", reply_to=a_id, metadata={"notify": True}))
             return cancelled, b_done, first.result(10)
 
@@ -278,26 +296,29 @@ def test_cancel_of_the_running_blocking_task_fails_the_tasks_queued_behind_it(mo
     assert waited < 5, waited
 
 
-def _slow_user_persist(monkeypatch, delay: float = 0.5, entered: threading.Event | None = None):
+def _held_user_persist(monkeypatch) -> tuple[list, threading.Event]:
     """Widen the window between the busy check and the task's registration: writing the inbound
-    message to the conversation log takes ``delay`` seconds."""
+    message to the conversation log waits until the test sets the returned ``release`` Event (at
+    most 10 s); ``entered`` gets one item per write that reached the window."""
     real = protocol.persist_message
+    entered: list = []
+    release = threading.Event()
 
-    def slow(context_id, role, text, *args, **kwargs):
+    def held(context_id, role, text, *args, **kwargs):
         if role == "user":
-            if entered is not None:
-                entered.set()
-            time.sleep(delay)
+            entered.append(context_id)
+            release.wait(timeout=10)
         return real(context_id, role, text, *args, **kwargs)
 
-    monkeypatch.setattr(protocol, "persist_message", slow)
+    monkeypatch.setattr(protocol, "persist_message", held)
+    return entered, release
 
 
 def test_concurrent_async_sends_on_one_context_admit_exactly_one(monkeypatch):
     """G4: two returnImmediately sends racing on one context: one is accepted (WORKING), the other
     REJECTED as busy, and only one turn is dispatched."""
     adapter, url, seen = _adapter(monkeypatch)
-    _slow_user_persist(monkeypatch)
+    entered, release = _held_user_persist(monkeypatch)
     ctx = f"ctx-async-race-{time.time_ns()}"
     start = threading.Barrier(2)
 
@@ -306,9 +327,16 @@ def test_concurrent_async_sends_on_one_context_admit_exactly_one(monkeypatch):
         return _send_ctx(url, text, ctx=ctx)
 
     def flow():
-        with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            results = [f.result(15) for f in [pool.submit(send, "one"), pool.submit(send, "two")]]
-        time.sleep(0.2)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                sends = [pool.submit(send, "one"), pool.submit(send, "two")]
+                # the first admission stays in its window until the other send is decided (or got in too)
+                wait_until(lambda: any(f.done() for f in sends) or len(entered) == 2, what="the second send decided")
+                release.set()
+                results = [f.result(15) for f in sends]
+        finally:
+            release.set()
+        _on_loop(adapter, asyncio.sleep(0))  # each accepted send scheduled its turn's dispatch before answering
         return results, len(seen)
 
     results, dispatched = _live(adapter, flow)
@@ -325,15 +353,17 @@ def test_blocking_and_async_send_racing_on_one_context_are_decided_atomically(mo
     is still being admitted: the async one is refused while a blocking task is there, and a
     blocking one is refused while an async task owns the context."""
     adapter, url, seen = _adapter(monkeypatch)
-    entered = threading.Event()
-    _slow_user_persist(monkeypatch, delay=1.0, entered=entered)
+    entered, release = _held_user_persist(monkeypatch)
     ctx = f"ctx-mixed-race-{time.time_ns()}"
 
     def flow():
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
             admitted = pool.submit(_send_ctx, url, "first", ctx=ctx, immediate=first == "async")
-            assert entered.wait(5)
-            second = _send_ctx(url, "second", ctx=ctx, immediate=first == "blocking")
+            try:
+                wait_until(lambda: entered, timeout=5, what="the first send in its admission window")
+                second = _send_ctx(url, "second", ctx=ctx, immediate=first == "blocking")
+            finally:
+                release.set()
             _until(lambda: seen)
             if first == "blocking":  # answer the blocking task so its request returns
                 _on_loop(adapter, adapter.send(ctx, "ANSWER", reply_to=seen[0].message_id, metadata={"notify": True}))

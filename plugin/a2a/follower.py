@@ -279,7 +279,8 @@ class ResultFollower:
         """A new async call (tool thread): write its record, then follow it at once. The peer just
         answered this SendMessage, so a delivered task of the same key is an old one: its tombstones
         and delivered mark go, or the new result would never be delivered."""
-        rec, key = {**rec, "attempts": 0}, _key(rec)
+        fresh: dict[str, Any] = {**rec, "attempts": 0}
+        key = _key(rec)
         with self._lock:
             self._delivered.discard(key)
             for name in (f"{key}.json", _legacy_name(rec["task_id"])):
@@ -287,8 +288,8 @@ class ResultFollower:
                 if (old := _read(tomb)) is not None and _key(old) == key:
                     with contextlib.suppress(FileNotFoundError):
                         tomb.unlink()
-            self._write(rec)
-        self._track(rec)
+            self._write(fresh)
+        self._track(fresh)
 
     def _track(self, rec: dict) -> None:
         key = _key(rec)
@@ -313,7 +314,7 @@ class ResultFollower:
                         path.unlink()
                     continue
                 try:
-                    rec = json.loads(path.read_text(encoding="utf-8"))
+                    rec = json.loads(path.read_text(encoding="utf-8-sig"))
                     if not isinstance(rec, dict) or not rec.get("task_id") or not rec.get("rpc_url"):
                         raise ValueError("not a pending record")
                 except FileNotFoundError:
@@ -360,8 +361,8 @@ class ResultFollower:
         body = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "GetTask", "params": params}
         try:
             resp = tools._http_post_json(rec["rpc_url"], body, headers, 30)
-        except Exception as e:
-            logger.debug("A2A: GetTask %s at %s failed: %s", rec["task_id"], rec["rpc_url"], e)
+        except Exception as e:  # a poll must never kill the follower thread
+            logger.debug("A2A: GetTask %s at %s failed: %s", rec["task_id"], rec["rpc_url"], e, exc_info=True)
             return self._unreachable(rec)
         if not isinstance(resp, dict):  # JSON null, a list...: not a JSON-RPC answer
             logger.debug("A2A: GetTask %s at %s answered %s", rec["task_id"], rec["rpc_url"], type(resp).__name__)
@@ -427,8 +428,8 @@ class ResultFollower:
                         continue
                     if (outcome := self._stream_event(json.loads(line[5:].strip() or "{}"), artifacts)) is not None:
                         return self._with_files(rec, outcome, artifacts)
-        except Exception as e:
-            logger.debug("A2A: SubscribeToTask %s at %s ended: %s", rec["task_id"], rec["rpc_url"], e)
+        except Exception as e:  # a stream ends however it breaks; the poll takes over
+            logger.debug("A2A: SubscribeToTask %s at %s ended: %s", rec["task_id"], rec["rpc_url"], e, exc_info=True)
         return None
 
     def _with_files(self, rec: dict, outcome: tuple[str, str], artifacts: list) -> tuple[str, str]:
@@ -650,7 +651,7 @@ def _endpoint_moved(rec: dict, peer: Optional[dict]) -> bool:
 
 def _read(path: Path) -> Optional[dict]:
     with contextlib.suppress(OSError, ValueError):
-        rec = json.loads(path.read_text(encoding="utf-8"))
+        rec = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(rec, dict) and rec.get("task_id"):
             return rec
     return None

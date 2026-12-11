@@ -154,8 +154,14 @@ shared by every profile (`~/.hermes`), and sent as a `file://` part with its siz
 peer must be on this host: a non-loopback peer URL (or an Agent Card pointing the RPC off-host) is
 refused with "file transfer to remote peers is not supported" and nothing is sent. A path whose
 last component is a symlink is refused, and so is an unsafe context id, before anything is
-written. There is no restriction on which directories a file may be sent from. Staged copies are
-removed when the send is refused.
+written. Protected files are refused too, judged on the file's real path, and one refused file
+refuses the whole call: Hermes credential stores and `.env` files anywhere, the paths the gateway
+never delivers as media (`/etc`, `~/.ssh`, `config.yaml`, `state.db`...), any file in a Hermes home
+outside its work areas (`workspace/`, `home/`, `cache/`, `a2a_files/`, `a2a_exchange/` and the
+legacy `*_cache/` folders; so no `SOUL.md`, `memories/`, `skills/` or logs), and any file with more
+than one hard link. Each refusal is written to `a2a_audit.jsonl`. An agent with the terminal tool
+can still copy a secret to an allowed place and send the copy: the guard stops direct sending and
+symlink or hard-link disguises only. Staged copies are removed when the send is refused.
 
 The receiving agent gets each file copied into its own document cache (`cache/documents/`) and
 the path in the task text. It returns files by writing them into the context folder named in the

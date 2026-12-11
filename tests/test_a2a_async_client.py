@@ -15,18 +15,12 @@ from pathlib import Path
 import pytest
 
 from plugins.platforms.a2a import follower, protocol, tools
+from tests.waiting import wait_until
 
 SESSION_KEY = "agent:main:telegram:dm:123"
 
 
-@pytest.fixture(autouse=True)
-def _clean(monkeypatch):
-    for var in ("A2A_BEARER_TOKEN", "A2A_PEER_TOKENS", "A2A_HOST", "A2A_TRUSTED_PEERS"):
-        monkeypatch.delenv(var, raising=False)
-    yield
-    for fol in list(follower._followers.values()):
-        follower.stop_follower(fol)
-    follower._contexts.clear()
+pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
 
 
 def _until(pred, timeout: float = 10.0) -> bool:
@@ -126,13 +120,6 @@ class FakePeer:
         self.server.server_close()
 
 
-@pytest.fixture
-def peer():
-    p = FakePeer()
-    yield p
-    p.close()
-
-
 def _config(monkeypatch, url: str, *, is_async: bool = True, allow: bool = True):
     cfg = {"a2a_agents": {"peer": {"url": url, "async": is_async}},
            "plugins": {"entries": {"platforms/a2a": {"allow_gateway_injection": allow}}}}
@@ -205,6 +192,15 @@ def test_stream_and_poll_both_see_completion_inject_once(monkeypatch, peer):
     peer.state = protocol.STATE_COMPLETED
     ctx = FakeCtx()
     get_seen = threading.Event()
+    delivered: list[bool] = []  # what each _deliver call returned: the stream's and the poll's
+    deliver = follower.ResultFollower._deliver
+
+    def spy(self, rec, state, text):
+        ok = deliver(self, rec, state, text)
+        delivered.append(ok)
+        return ok
+
+    monkeypatch.setattr(follower.ResultFollower, "_deliver", spy)
 
     def on_get():
         get_seen.set()
@@ -213,9 +209,8 @@ def test_stream_and_poll_both_see_completion_inject_once(monkeypatch, peer):
     peer.on_get, peer.on_subscribe = on_get, lambda: get_seen.wait(5)
     fol = _start(ctx)
     fol.add(_record(peer))
-    assert _until(lambda: ctx.calls)
-    time.sleep(1.0)  # the poll's answer arrives meanwhile
-    assert get_seen.is_set()
+    wait_until(lambda: len(delivered) == 2, what="the stream's and the poll's terminal answers")
+    assert get_seen.is_set() and sorted(delivered) == [False, True], delivered
     assert len(ctx.calls) == 1, ctx.calls
     call = ctx.calls[0]
     assert call["session_key"] == SESSION_KEY and call["origin"] is None
@@ -235,7 +230,7 @@ def test_refused_injection_keeps_record_and_retries_next_tick(monkeypatch, peer)
     assert _until(lambda: path.exists() and json.loads(path.read_text()).get("attempts") == 1)
     assert len(ctx.calls) == 1
     assert _until(lambda: len(ctx.calls) == 2 and not path.exists())
-    time.sleep(1.5)
+    fol.tick()  # a tick: a third delivery would land here
     assert len(ctx.calls) == 2 and ctx.calls[0]["content"] == ctx.calls[1]["content"]
     assert len(protocol.load_conversation("ctx-1")) == 1  # persisted once despite the retry
 
@@ -245,15 +240,17 @@ def test_refused_injection_keeps_record_and_retries_next_tick(monkeypatch, peer)
 def test_pending_record_delivered_once_after_follower_restart(monkeypatch, peer):
     _config(monkeypatch, peer.url)
     ctx = FakeCtx()
+    polled = threading.Event()
+    peer.on_get = polled.set
     fol = _start(ctx)
     fol.add(_record(peer))
-    time.sleep(0.5)  # streams end while WORKING; resubscribe / polls find nothing yet
+    assert polled.wait(10)  # a GetTask was asked: the follower saw the task WORKING, delivered nothing
     follower.stop_follower(fol)
     assert _pending(_record(peer)).exists() and not ctx.calls
     peer.state = protocol.STATE_COMPLETED
-    _start(ctx)
+    restarted = _start(ctx)
     assert _until(lambda: ctx.calls)
-    time.sleep(1.0)
+    restarted.tick()  # a tick: a second delivery would land here
     assert len(ctx.calls) == 1 and "FULL REPLY TEXT" in ctx.calls[0]["content"]
     assert not _pending(_record(peer)).exists()
 
@@ -262,9 +259,10 @@ def test_task_not_found_delivers_one_lost_result(monkeypatch, peer):
     _config(monkeypatch, peer.url)
     peer.not_found = True
     ctx = FakeCtx()
-    _start(ctx).add(_record(peer))
+    fol = _start(ctx)
+    fol.add(_record(peer))
     assert _until(lambda: ctx.calls)
-    time.sleep(1.0)
+    fol.tick()  # a tick: a second delivery would land here
     assert len(ctx.calls) == 1
     assert ctx.calls[0]["content"].startswith("[A2A result] peer=peer task=task-1 context=ctx-1 state=lost\n\n")
     assert not _pending(_record(peer)).exists()
@@ -280,15 +278,16 @@ def test_secondary_profile_uses_its_own_pending_dir_and_context(monkeypatch, pee
     beta = tmp_path / "beta"
     beta.mkdir()
     ctx_default, ctx_beta = FakeCtx(), FakeCtx()
-    _start(ctx_default)
-    _start(ctx_beta, home=beta)
+    fol_default = _start(ctx_default)
+    fol_beta = _start(ctx_beta, home=beta)
     out = _in_home(beta, lambda: _call({"wait": False}))
     assert "Task task-1 accepted" in out, out
     assert _pending(_called(peer), beta).exists()
     assert not (_home() / "a2a_pending").exists()
     release.set()
     assert _until(lambda: ctx_beta.calls)
-    time.sleep(0.5)
+    fol_default.tick()  # a tick of each follower in its own home: a second delivery would land here
+    _in_home(beta, fol_beta.tick)
     assert len(ctx_beta.calls) == 1 and not ctx_default.calls
     assert not _pending(_called(peer), beta).exists()
     assert _in_home(beta, lambda: protocol.load_conversation("ctx-1"))[-1]["text"] == "FULL REPLY TEXT"
@@ -341,7 +340,8 @@ def test_end_to_end_async_call_between_two_adapters(monkeypatch):
     from plugins.platforms.a2a.adapter import A2AAdapter
     from tests.plugins.test_a2a_async import _adapter, _free_port
 
-    peer_adapter, peer_url, _seen = _adapter(monkeypatch, delay=3.0, reply="LATE ANSWER, IN FULL")
+    release = threading.Event()
+    peer_adapter, peer_url, _seen = _adapter(monkeypatch, release, reply="LATE ANSWER, IN FULL")
     caller_port = _free_port()
     monkeypatch.setenv("A2A_PORT", str(caller_port))
     caller = A2AAdapter(PlatformConfig(enabled=True, extra={"port": caller_port}))
@@ -354,6 +354,7 @@ def test_end_to_end_async_call_between_two_adapters(monkeypatch):
         out = _call({})
         assert time.monotonic() - t0 < 1.0, out
         assert "accepted" in out and not ctx.calls
+        release.set()  # the peer's agent answers only once the call was accepted
         assert _until(lambda: ctx.calls, timeout=20)
         return out
 

@@ -9,14 +9,14 @@ import contextvars
 import json
 import logging
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from plugins.platforms.a2a import follower, protocol, security, tools
-from tests.plugins.test_a2a_async_client import (FakeCtx, FakePeer, _clean, _config, _home, _pending, _start,
-                                                 _until, peer)
+from tests.plugins.test_a2a_async_client import FakeCtx, FakePeer, _config, _home, _pending, _start, _until
+
+pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
 
 KEY_A, KEY_B = "agent:main:telegram:dm:1", "agent:main:telegram:dm:2"
 
@@ -95,7 +95,7 @@ def test_same_task_id_from_two_peers_reaches_each_caller(monkeypatch, peer, othe
     assert tools.a2a_task_get({"task_id": "task-1", "agent": "other"}).startswith("[other · task task-1 ")
     peer.state = other.state = protocol.STATE_COMPLETED
     assert _until(lambda: len(ctx.calls) == 2)
-    time.sleep(0.6)
+    fol.tick()  # a tick: a third delivery would land here
     got = _by_session(ctx)
     assert len(ctx.calls) == 2 and set(got) == {KEY_A, KEY_B}
     assert "peer=peer task=task-1" in got[KEY_A] and "FULL REPLY TEXT" in got[KEY_A]
@@ -113,7 +113,7 @@ def test_task_id_reused_after_delivery_is_delivered_again(monkeypatch, peer):
     peer.reply = "SECOND ANSWER"
     fol.add(_rec("peer", peer.url, KEY_B))
     assert _until(lambda: len(ctx.calls) == 2)
-    time.sleep(0.6)
+    fol.tick()  # a tick: a third delivery would land here
     assert len(ctx.calls) == 2 and ctx.calls[1]["session_key"] == KEY_B
     assert "SECOND ANSWER" in ctx.calls[1]["content"]
 
@@ -137,8 +137,7 @@ def test_old_format_record_is_delivered_once_beside_a_new_call_with_the_same_id(
     assert "FULL REPLY TEXT" in got[KEY_A] and "OTHER PEER REPLY" in got[KEY_B]
     assert not legacy.exists() and json.loads((pending / "task-1.delivered.json").read_text())["peer"] == "peer"
     follower.stop_follower(fol)
-    _start(ctx)
-    time.sleep(1.0)
+    _start(ctx).tick()  # the restart's scan and poll: a redelivery would land here
     assert len(ctx.calls) == 2
     assert "FULL REPLY TEXT" in tools.a2a_task_get({"task_id": "task-1", "agent": "peer"})
 
@@ -253,7 +252,7 @@ def test_record_of_a_moved_peer_gets_no_token_and_is_reported_lost_once(monkeypa
         fol.add(_rec("peer", f"http://127.0.0.1:{srv.port}", KEY_B, task_id="kept",
                      peer_url=f"http://127.0.0.1:{srv.port}/"))
         assert _until(lambda: ctx.calls and sum(t == "kept" for t, _ in srv.seen) >= 3)
-        time.sleep(0.6)  # more ticks: still one message
+        fol.tick()  # one more tick: still one message
         assert len(ctx.calls) == 1 and ctx.calls[0]["session_key"] == KEY_A
         content = ctx.calls[0]["content"]
         assert content.startswith("[A2A result] peer=peer task=moved context=ctx-1 state=lost")

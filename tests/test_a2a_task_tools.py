@@ -6,11 +6,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
+
+import pytest
 
 from plugins.platforms.a2a import follower, protocol, tools
 from tests.plugins.test_a2a_async import _adapter, _get_task, _no_tokens
-from tests.plugins.test_a2a_async_client import FakeCtx, _call, _clean, _config, _home, _in_home, _start, _until
+from tests.plugins.test_a2a_async_client import FakeCtx, _call, _config, _home, _in_home, _start, _until
+
+pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
 
 
 def test_get_cancel_list_against_a_live_peer(monkeypatch, tmp_path):
@@ -37,7 +42,7 @@ def test_get_cancel_list_against_a_live_peer(monkeypatch, tmp_path):
         cancelled = tools.a2a_task_cancel({"task_id": tid})
         sent_after_cancel = protocol.metrics.outbound_total
         assert _until(lambda: follower._key(rec) in fol._delivered, timeout=15)
-        time.sleep(0.6)  # a tick or two of the follower: an injection would land here
+        fol.tick()  # a tick of the follower: an injection would land here
         by_agent = tools.a2a_task_get({"task_id": tid, "agent": "peer"})
         unknown = tools.a2a_task_get({"task_id": tid})
         return (tid, context_id, turns_before, sent_before, no_progress, progress, listed, listed_other,
@@ -71,13 +76,15 @@ def test_get_cancel_list_against_a_live_peer(monkeypatch, tmp_path):
 
 def test_cancel_of_a_finished_task_is_refused_and_the_result_still_arrives(monkeypatch):
     """A cancel the peer refuses (task already terminal) clears the mark: the result is injected."""
-    peer, peer_url, _seen = _adapter(monkeypatch, delay=0.3, reply="DONE ALREADY")
+    release = threading.Event()
+    peer, peer_url, _seen = _adapter(monkeypatch, release, reply="DONE ALREADY")
     _config(monkeypatch, peer_url, is_async=True)
     ctx = FakeCtx(results=[False])  # the first injection is refused, so the record stays pending
 
     def flow():
         fol = _start(ctx, poll_interval=60)  # no automatic retry: the test runs the next tick itself
         assert "accepted" in _call({})
+        release.set()  # the peer's agent answers only once the call was accepted
         [rec] = follower.list_records()
         assert _until(lambda: len(ctx.calls) == 1, timeout=15)
         out = tools.a2a_task_cancel({"task_id": rec["task_id"]})

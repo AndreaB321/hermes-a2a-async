@@ -10,6 +10,7 @@ import time
 
 from plugins.platforms.a2a import follower, protocol
 from tests.plugins.test_a2a_async import _adapter, _get_task, _live, _no_tokens, _rpc, _send
+from tests.waiting import wait_until
 
 
 def _final(adapter, context_id: str, text: str, reply_to: str) -> None:
@@ -25,8 +26,8 @@ def test_command_reply_on_context_with_live_task_leaves_it_working(monkeypatch):
 
     def flow():
         task = _send(url, "long job")
+        # Had the command reply completed the task, "REAL ANSWER" could not: the artifact checks it.
         _final(adapter, task["contextId"], "Stopped.", reply_to="cmd-event-1")
-        time.sleep(0.3)
         after_command = _get_task(url, task["id"])
         _final(adapter, task["contextId"], "REAL ANSWER", reply_to=task["id"])
         deadline = time.monotonic() + 5
@@ -61,7 +62,8 @@ def test_cancel_stops_the_turn_and_a_late_final_reply_delivers_nothing(monkeypat
             assert time.monotonic() < deadline
             time.sleep(0.05)
         _final(adapter, task["contextId"], "LATE ANSWER", reply_to=task["id"])
-        time.sleep(0.3)
+        # send() has returned; the task's waiter thread is the one thing left to record an outcome.
+        wait_until(lambda: task["id"] not in adapter._async_tasks, what="the task's waiter thread to finish")
         return session_key, cancelled, _get_task(url, task["id"])
 
     session_key, cancelled, got = _live(adapter, flow)

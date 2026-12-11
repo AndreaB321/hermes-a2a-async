@@ -5,6 +5,7 @@ Stdlib only. ``extract_text`` stays tolerant of v0.3 peers."""
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import os
@@ -294,6 +295,16 @@ class Metrics:
     """Counters for A2A operations (module singleton ``metrics`` shared by the inbound adapter
     and outbound tools; not persisted)."""
 
+    inbound_total: int  # the counters are set in __init__ from _COUNTERS
+    outbound_total: int
+    streams_started: int
+    push_sent: int
+    push_failed: int
+    tasks_completed: int
+    tasks_failed: int
+    anti_loop_triggers: int
+    rate_limit_triggers: int
+
     _COUNTERS = ("inbound_total", "outbound_total", "streams_started", "push_sent", "push_failed",
                  "tasks_completed", "tasks_failed", "anti_loop_triggers", "rate_limit_triggers")
 
@@ -434,7 +445,7 @@ class TaskStore:
         with self._lock:
             return dict(rec) if (rec := self._scoped(task_id, agent_slug, tenant, owner)) else None
 
-    def complete(self, task_id: str, state: str, reply: str = "", files: Optional[list[dict]] = None) -> Optional[dict]:
+    def complete(self, task_id: str, state: str, reply: str = "", files: Optional[builtins.list[dict]] = None) -> Optional[dict]:
         """Transition a task to a terminal state. Idempotent. ``files``: its result file Parts."""
         with self._lock:
             rec = self._tasks.get(task_id)

@@ -5,6 +5,7 @@ capabilities}}``. Stdlib urllib; wire format is A2A v1.0 ``SendMessage`` (v0.3 r
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import logging
@@ -147,7 +148,7 @@ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
     try:
         card = _fetch_card(base_url, _auth_header(peer.get("auth", {}) or {}),
                            min(int(peer.get("timeout", _DEFAULT_TIMEOUT)), 30))
-    except Exception:
+    except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
         card = None
     # A required signature must also block calls when fetching the Agent Card fails:
     # the configured base URL is not an authenticated fallback.
@@ -247,6 +248,10 @@ def a2a_call(args: dict, **_: Any) -> str:
             return f"Error: {exchange.REMOTE_REFUSED} (peer '{agent}' is at {peer['url']}); nothing was sent."
         try:
             files = exchange.check_outbound(args["files"])
+        except exchange.ProtectedFile as e:
+            for real, category in e.files:
+                security.audit("outbound", agent, "", f"file refused ({category}): {real}")
+            return f"Error: {e}; nothing was sent."
         except ValueError as e:
             return f"Error: {e}; nothing was sent."
     wait = _as_bool(args.get("wait"))
@@ -272,7 +277,8 @@ def a2a_call(args: dict, **_: Any) -> str:
     try:
         payload, ctx, rpc_url, rpc_id, tenant = _post_send_message(
             agent, peer, message, context_id, configuration={"returnImmediately": True}, files=files)
-    except Exception as e:
+    except Exception as e:  # tool boundary: the model gets the error text
+        logger.debug("A2A: call to %s failed", agent, exc_info=True)
         return _call_error(agent, e)
     task_id = str(payload.get("id") or "") if isinstance(payload, dict) else ""
     state = _follower._norm_state(((payload.get("status") or {}) if isinstance(payload, dict) else {}).get("state"))
@@ -321,7 +327,8 @@ def _call_blocking(agent: str, peer: dict, message: str, context_id: str, note: 
                    files: Optional[list[exchange.Outbound]] = None) -> str:
     try:
         reply, reply_ctx, state = _send_task(agent, peer, message, context_id, files=files)
-    except Exception as e:
+    except Exception as e:  # tool boundary: the model gets the error text
+        logger.debug("A2A: call to %s failed", agent, exc_info=True)
         return _call_error(agent, e)
     return _format_reply(agent, reply, reply_ctx, state, note=note)
 
@@ -475,11 +482,14 @@ def a2a_task_get(args: dict, **_: Any) -> str:
         return error
     try:
         resp = _task_rpc("GetTask", target)
-    except Exception as e:
+    except Exception as e:  # tool boundary: the model gets the error text
+        logger.debug("A2A: GetTask on %s failed", target["peer"], exc_info=True)
         return _call_error(target["peer"], e)
     if "error" in resp:
         return f"Error: peer '{target['peer']}' answered GetTask with:\n{_peer_error(target, (resp['error'] or {}).get('message', resp['error']))}"
-    task = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+    task = resp.get("result")
+    if not isinstance(task, dict):
+        task = {}
     state = _follower._norm_state((task.get("status") or {}).get("state"))
     if target["pending"]:
         _follower.update_record(target, state=state)
@@ -498,7 +508,9 @@ def a2a_task_get(args: dict, **_: Any) -> str:
 def _delivered_result(rec: dict) -> str:
     """a2a_task_get of a task whose '[A2A result]' was already handed to the session: the kept text."""
     import time as _time
-    result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+    result = rec.get("result")
+    if not isinstance(result, dict):
+        result = {}
     state, text = str(result.get("state") or ""), str(result.get("text") or "")
     when = _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(float(rec.get("delivered_at") or 0)))
     body = (security.frame_peer_reply(rec.get("peer", "?"), rec["task_id"], text) if text and state != "lost"
@@ -517,11 +529,15 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
     # Marked before the request, so the follower cannot inject the CANCELED result in between.
     if target["pending"]:
         _follower.update_record(target, caller_cancelled=True)
+    resp: dict[str, Any]
     try:
         resp = _task_rpc("CancelTask", target)
-    except Exception as e:
+    except Exception as e:  # tool boundary: the model gets the error text
+        logger.debug("A2A: CancelTask on %s failed", target["peer"], exc_info=True)
         resp = {"error": {"message": _call_error(target["peer"], e)}}
-    task = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+    task = resp.get("result")
+    if not isinstance(task, dict):
+        task = {}
     state = _follower._norm_state((task.get("status") or {}).get("state"))
     if state != protocol.STATE_CANCELED:
         if target["pending"]:
@@ -549,7 +565,8 @@ def a2a_ask(args: dict, **_: Any) -> str:
         return error
     try:
         resp = _task_rpc(_ASK_METHOD, target, {"question": question}, max_timeout=_ASK_WAIT)
-    except Exception as e:
+    except Exception as e:  # tool boundary: the model gets the error text
+        logger.debug("A2A: %s on %s failed", _ASK_METHOD, target["peer"], exc_info=True)
         return _call_error(target["peer"], e)
     if "error" in resp:
         err = resp["error"] if isinstance(resp["error"], dict) else {"message": resp["error"]}
@@ -659,7 +676,8 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
                   "context_id": _str("Optional: context id from a prior reply, to continue the conversation."),
                   "files": {"type": "array", "items": {"type": "string"},
                             "description": "Optional: paths of local files to hand the peer (same-host peers only; "
-                            "max 10 files of 100 MB). Files the peer returns are listed in its reply."},
+                            "max 10 files of 100 MB; Hermes key files and credential files are refused). Files the peer "
+                            "returns are listed in its reply."},
                   "wait": {"type": "boolean", "description": "Optional: true waits for the reply (blocking); false "
                            "returns a task id at once and delivers the result later as a new message. Default: "
                            "the peer's 'async' setting (blocking when unset)."}},
