@@ -12,6 +12,8 @@ exchange folder of the message's own context, every component below the exchange
 with ``O_NOFOLLOW`` (no symlink anywhere), the file must be regular, and size and sha256 must match.
 Accepted files are copied into the receiver's own home; the sender's path is never handed on. No
 hard link is ever made: a shared inode would let either side change the other's file.
+A sender never sends a protected file (``outbound_refusal``): Hermes credential stores, the core
+media-delivery deny-list, any file of a Hermes home outside its work areas, or a hard link.
 Remote peers (non-loopback URL) are refused: the file:// URI only means something on this host."""
 
 from __future__ import annotations
@@ -19,6 +21,8 @@ from __future__ import annotations
 import errno
 import hashlib
 import ipaddress
+import itertools
+import logging
 import mimetypes
 import os
 import re
@@ -30,9 +34,12 @@ import uuid
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
+from agent.file_safety import get_read_block_error, hermes_credential_homes
 from hermes_constants import get_default_hermes_root, get_hermes_home, mkdir_under_hermes_home
 
 from . import protocol
+
+logger = logging.getLogger(__name__)
 
 EXCHANGE_DIR = "a2a_exchange"
 FILES_DIR = "a2a_files"  # <caller home>/a2a_files/<context_id>/: result files a caller received
@@ -44,6 +51,11 @@ REMOTE_REFUSED = "file transfer to remote peers is not supported"
 FILE_LINE = "[A2A_FILE]"
 _FILE_LINE_RE = re.compile(r"^[ \t]*\[A2A_FILE\][ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
 _CHUNK = 1 << 20
+# The work areas of a Hermes home (root or profile): the only places in a home a file may be sent
+# from. Everything else there (SOUL.md, memories/, skills/, logs/, a2a_pending/, *.db, config
+# backups, the source tree...) is refused.
+SENDABLE_HOME_AREAS = ("workspace", "home", "cache", FILES_DIR, EXCHANGE_DIR, "image_cache", "audio_cache",
+                       "video_cache", "document_cache", "browser_screenshots")
 
 
 class FileRefused(Exception):
@@ -224,39 +236,195 @@ def _unique(dest_dir: Path, name: str) -> Path:
 # ── sender: stage files into the exchange folder ─────────────────────────────
 
 class Outbound(NamedTuple):
-    """A file ``check_outbound`` accepted: its absolute path and the size it had then."""
+    """A file ``check_outbound`` accepted: its real path, and the size and identity it had then."""
     path: str
     size: int
+    dev: int
+    ino: int
+
+
+class ProtectedFile(ValueError):
+    """``check_outbound`` refused a protected file. The message names the file as the caller wrote
+    it; ``real`` (its resolved path) and ``category`` are for the audit log, and ``files`` lists
+    ``(real, category)`` of EVERY protected file of the call (this one first), each to be audited."""
+
+    def __init__(self, raw: str, real: str, category: str):
+        super().__init__(f"{raw} is a protected Hermes or credential file ({category}) and cannot be sent "
+                         f"to another agent")
+        self.real, self.category = real, category
+        self.files = [(real, category)]
+
+
+def _ids(paths: Any, follow: bool = True) -> set[tuple[int, int]]:
+    """(st_dev, st_ino) of each of ``paths`` that exists (``follow``: through a symlink)."""
+    ids = set()
+    for p in paths:
+        try:
+            st = os.stat(p) if follow else os.lstat(p)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        ids.add((st.st_dev, st.st_ino))
+    return ids
+
+
+def _ancestor_ids(real: str) -> list[tuple[int, int]]:
+    """(st_dev, st_ino) of each directory of the resolved path ``real``, its parent first, up to ``/``
+    (never through a symlink: a resolved path has none)."""
+    chain, cur = [], real
+    while (parent := os.path.dirname(cur)) != cur:
+        st = os.lstat(parent)
+        chain.append((st.st_dev, st.st_ino))
+        cur = parent
+    return chain
+
+
+def _account_home() -> Optional[str]:
+    """The passwd home of the running account (core uses it only when ``$HOME`` is unset), or None
+    where there is no passwd database or no entry for this uid."""
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_dir or None  # windows-footgun: ok — POSIX-only, after import pwd
+    except (ImportError, KeyError):
+        return None
+
+
+def _credential_store_ids() -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
+    """(files, dirs): identities of the home credential stores (``~/.netrc``, ``~/.ssh``...) of the
+    user's homes, of the account's passwd home (also when ``$HOME`` points elsewhere) and of
+    ``<h>/home`` (the HOME of tool subprocesses) of every Hermes home ``h``."""
+    # Private core: the store names and the user-home list have no published form.
+    from agent.file_safety import HOME_CREDENTIAL_DIRS, HOME_CREDENTIAL_FILES, resolved_home_credential_stores
+    files, dirs = resolved_home_credential_stores()
+    homes = [os.path.join(h, "home") for h in hermes_credential_homes()]
+    if account := _account_home():
+        homes.append(account)
+    for sub in homes:
+        files.update(os.path.join(sub, name) for name in HOME_CREDENTIAL_FILES)
+        dirs.extend(os.path.join(sub, *d.split("/")) for d in HOME_CREDENTIAL_DIRS)
+    return _ids(files), _ids(dirs)
+
+
+def _home_entry(chain: list[tuple[int, int]]) -> Optional[tuple[str, tuple[int, int]]]:
+    """For ``chain`` (the file's identity, then its directories upward): the DEEPEST Hermes home
+    containing the file and the identity of the entry directly below that home, or None. Decided by
+    identity, not spelling: a bind-mount or differently-cased spelling of a home is still that home."""
+    homes = {}
+    for h in map(str, hermes_credential_homes()):
+        homes.update((i, h) for i in _ids([h]))
+    for below, here in itertools.pairwise(chain):
+        if here in homes:
+            return homes[here], below
+    return None
+
+
+def outbound_refusal(real: str, st: os.stat_result) -> Optional[str]:
+    """Why the regular file at resolved path ``real`` (``st`` is the stat of the opened file) may
+    not be sent to a peer: a short category, or None. Inside a Hermes home only its work areas
+    (files UNDER one of ``SENDABLE_HOME_AREAS``, never through a symlink) are sendable, judged against the DEEPEST home
+    containing the file (a profile, not the root it lies in). Home containment and the home
+    credential stores are matched by (device, inode). Fails closed: a check that raises refuses."""
+    try:
+        # Private core: the media-delivery deny-list has no public form without the media
+        # allow-list and strict mode. tests/plugins/test_a2a_file_guard.py pins that it exists.
+        from gateway.platforms.base import _path_under_denied_prefix
+        chain = [(st.st_dev, st.st_ino), *_ancestor_ids(real)]
+        cred_files, cred_dirs = _credential_store_ids()
+        if get_read_block_error(real) or chain[0] in cred_files or not cred_dirs.isdisjoint(chain[1:]):
+            return "credential store"
+        entry = _home_entry(chain)
+        if _path_under_denied_prefix(Path(real)):
+            return "credential store" if entry else "system path"
+        if entry and (entry[1] == chain[0]
+                      or entry[1] not in _ids((os.path.join(entry[0], a) for a in SENDABLE_HOME_AREAS), follow=False)):
+            return "Hermes home file"
+        return "hard link" if st.st_nlink > 1 else None
+    except Exception:
+        logger.exception("A2A: protected-file check failed for %s; refusing it", real)
+        return "could not be checked"
+
+
+def _opened_path(fd: int, path: str, st: os.stat_result) -> Optional[str]:
+    """The real path of the file open on ``fd`` (``st`` is its fstat), or None when it cannot be
+    known. Linux: from ``/proc/self/fd``. Elsewhere: ``realpath(path)``, only if that path is still
+    the opened file (same device and inode)."""
+    try:
+        real = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        try:
+            real = os.path.realpath(path)
+            now = os.stat(real)
+        except OSError:
+            return None
+        return real if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino) else None
+    return real if os.path.isabs(real) and not real.endswith(" (deleted)") else None
+
+
+def _check_one(raw: str) -> Outbound:
+    """Judge one listed file -> its Outbound. Opens it first and judges what was opened, so the
+    decision and the recorded identity are the same file. Raises ProtectedFile or ValueError."""
+    path = os.path.abspath(os.path.expanduser(raw.strip()))
+    try:
+        if stat.S_ISLNK(os.lstat(path).st_mode):
+            raise ValueError(f"symlink not allowed: {raw}")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        raise ValueError(f"symlink not allowed: {raw}" if os.path.islink(path) else f"file not found: {raw}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {raw}")
+        real = _opened_path(fd, path, st)
+        if real is None:
+            raise ProtectedFile(raw, path, "could not be checked")
+        if category := outbound_refusal(real, st):
+            raise ProtectedFile(raw, real, category)
+        if st.st_size > MAX_FILE_BYTES:
+            raise ValueError(f"file larger than {MAX_FILE_BYTES // (1024 * 1024)} MB: {raw}")
+        return Outbound(real, st.st_size, st.st_dev, st.st_ino)
+    finally:
+        os.close(fd)
+
+
+# A longer list is refused, but its first entries are still judged so a protected one is audited.
+_JUDGED_ENTRIES = 50
 
 
 def check_outbound(paths: Any) -> list[Outbound]:
-    """Validate the ``files`` argument of a2a_call -> the accepted files. A symlink as the file
-    itself is refused. Raises ValueError."""
-    if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
+    """Validate the ``files`` argument of a2a_call -> the accepted files, each by its real path. A
+    symlink as the file itself is refused, and so is a protected file (``outbound_refusal``:
+    raises ProtectedFile). Raises ValueError; one refused file refuses the whole call. Every file
+    is judged, so each protected one is in the raised ProtectedFile's ``files`` (for the audit)
+    even when another file, a malformed entry or the count refused the call; a protected file's
+    error takes precedence. Only the first ``_JUDGED_ENTRIES`` entries are opened."""
+    if not isinstance(paths, list):
+        raise ValueError("'files' must be a list of file paths")
+    out, protected, errors = [], [], []
+    for raw in paths[:_JUDGED_ENTRIES]:
+        if not (isinstance(raw, str) and raw.strip()):
+            continue
+        try:
+            out.append(_check_one(raw))
+        except ProtectedFile as e:
+            protected.append(e)
+        except ValueError as e:
+            errors.append(e)
+    if protected:
+        protected[0].files = [f for e in protected for f in e.files]
+        raise protected[0]
+    if not all(isinstance(p, str) and p.strip() for p in paths):
         raise ValueError("'files' must be a list of file paths")
     if len(paths) > MAX_FILES:
         raise ValueError(f"at most {MAX_FILES} files per call")
-    out = []
-    for raw in paths:
-        path = os.path.abspath(os.path.expanduser(raw.strip()))
-        try:
-            st = os.lstat(path)
-        except OSError:
-            raise ValueError(f"file not found: {raw}") from None
-        if stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"symlink not allowed: {raw}")
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"not a regular file: {raw}")
-        if st.st_size > MAX_FILE_BYTES:
-            raise ValueError(f"file larger than {MAX_FILE_BYTES // (1024 * 1024)} MB: {raw}")
-        out.append(Outbound(path, st.st_size))
+    if errors:
+        raise errors[0]
     return out
 
 
 def stage_outbound(files: list[Outbound], context_id: str, scope: str) -> list[dict]:
     """Copy each file into ``<exchange>/<context_id>/<scope>-<name>`` -> its file parts. The
     context folder must be a real directory (never a symlink); each source is opened without
-    following a symlink and must still be the regular file of the size ``check_outbound`` saw."""
+    following a symlink and must still be the regular file (same device and inode, same size)
+    ``check_outbound`` judged: a path component swapped since then cannot make it copy another."""
     folder = context_dir(context_id)
     if not os.path.lexists(folder):
         mkdir_under_hermes_home(folder)
@@ -265,7 +433,7 @@ def stage_outbound(files: list[Outbound], context_id: str, scope: str) -> list[d
     except FileRefused as e:
         raise ValueError(f"{e}: {folder}") from None
     parts = []
-    for path, size in files:
+    for path, size, dev, ino in files:
         name = os.path.basename(path)
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -275,7 +443,8 @@ def stage_outbound(files: list[Outbound], context_id: str, scope: str) -> list[d
             raise
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size != size or st.st_size > MAX_FILE_BYTES:
+            if (not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (dev, ino) or st.st_size != size
+                    or st.st_size > MAX_FILE_BYTES):
                 raise ValueError(f"not the regular file of {size} bytes that was checked: {path}")
             dest = _unique(folder, f"{scope[:12]}-{_safe_name(name)}")
             sha = _copy(fd, dest)
@@ -322,7 +491,9 @@ def import_part(part: dict, context_id: str, dest_dir: Path, prefix: str = "") -
     url = urllib.parse.urlsplit(str(part.get("url") or ""))
     if url.scheme != "file" or url.netloc not in ("", "localhost"):
         raise FileRefused("not a local file:// URI")
-    meta = part.get("metadata") if isinstance(part.get("metadata"), dict) else {}
+    meta = part.get("metadata")
+    if not isinstance(meta, dict):
+        meta = {}
     size, sha = meta.get("size"), str(meta.get("sha256") or "")
     if not isinstance(size, int) or isinstance(size, bool) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
         raise FileRefused("size or sha256 missing")

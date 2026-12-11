@@ -165,18 +165,24 @@ def test_progress_is_redacted_capped_and_scoped_to_a2a_turns(monkeypatch):
 
     def flow():
         task = _send(url, "go")
+        updates = adapter.tasks.listen(task["id"])  # every progress text the task gets from now on
         _interim(task["contextId"], "telegram text", platform="telegram")
-        time.sleep(0.5)
         untouched = _get_task(url, task["id"])
+        # One hook worker runs the queued interims in order: once the A2A one is progress, the
+        # telegram one before it has run too, and it would sit ahead of it in ``updates``.
         _interim(task["contextId"], f"using {secret} " + "y" * 5000)
-        assert _until(lambda: "message" in _get_task(url, task["id"])["status"])
+        progress = [updates.get(timeout=10)]
+        while not updates.empty():
+            progress.append(updates.get_nowait())
+        adapter.tasks.unlisten(task["id"], updates)
         got = _get_task(url, task["id"])
         finish.set()
-        return untouched, got
+        return untouched, progress, got
 
-    untouched, got = _live(adapter, flow)
+    untouched, progress, got = _live(adapter, flow)
     assert "message" not in untouched["status"]
     text = protocol.extract_text(got["status"]["message"])
+    assert progress == [text]  # the telegram interim never became the task's progress
     assert secret not in text and text.startswith("using sk-ant") and len(text) == 2000
 
 
@@ -188,14 +194,14 @@ def test_follower_ignores_progress_updates_and_delivers_the_final_result_once(mo
     from plugins.platforms.a2a.adapter import A2AAdapter
 
     subscribed = threading.Event()
+    streamed = {text: threading.Event() for text in ("PROGRESS ONE", "PROGRESS TWO")}  # the follower read it
 
     async def script(adapter, event):
         chat = event.source.chat_id
         await asyncio.to_thread(lambda: _until(lambda: event.message_id in adapter.tasks._listeners) and subscribed.set())
-        _interim(chat, "PROGRESS ONE")
-        await asyncio.sleep(0.5)
-        _interim(chat, "PROGRESS TWO")
-        await asyncio.sleep(0.5)
+        for text, read in streamed.items():
+            _interim(chat, text)
+            await asyncio.to_thread(read.wait, 10)
         await adapter.send(chat, "FINAL ANSWER", reply_to=event.message_id, metadata={"notify": True})
 
     peer_adapter, peer_url = _scripted_adapter(monkeypatch, script)
@@ -211,6 +217,9 @@ def test_follower_ignores_progress_updates_and_delivers_the_final_result_once(mo
     def spy(self, event, artifacts):
         out = real(self, event, artifacts)
         seen.append((event, out))
+        for text, read in streamed.items():
+            if text in json.dumps(event):
+                read.set()
         return out
     monkeypatch.setattr(follower.ResultFollower, "_stream_event", spy)
 
@@ -218,7 +227,9 @@ def test_follower_ignores_progress_updates_and_delivers_the_final_result_once(mo
         assert "accepted" in _call({})
         assert subscribed.wait(15)
         assert _until(lambda: ctx.calls, timeout=20)
-        time.sleep(1.0)  # a second delivery would land here
+        [fol] = follower._followers.values()
+        assert _until(lambda: not fol._followed)  # the subscription thread that delivered has ended
+        fol.tick()  # a tick: a second delivery would land here
 
     async def run():
         assert await peer_adapter.connect() and await caller.connect()

@@ -1,7 +1,7 @@
 From ef398317b777c33433764c9742b3b6102d961978 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:11:25 +0000
-Subject: [PATCH 16/22] fix(a2a): file exchange refuses symlinked sources,
+Subject: [PATCH 16/30] fix(a2a): file exchange refuses symlinked sources,
  unsafe context ids and a symlinked context folder
 
 - check_outbound refuses a path whose final component is a symlink and records the size it

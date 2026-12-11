@@ -1,0 +1,472 @@
+From 6b5e1d8491567cee10c5a82302d53ef52e1508fb Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:58:12 +0000
+Subject: [PATCH 25/30] feat(a2a): refuse to send Hermes key files and
+ credential stores to a peer
+
+a2a_call(files=[...]) accepted any regular file, so an agent could send
+.env, auth.json, config.yaml, another profile's SOUL.md or ~/.ssh keys to
+a peer. exchange.outbound_refusal now judges each file on its real path:
+get_read_block_error, the gateway media-delivery deny-list, default-deny
+inside every Hermes home outside its work areas (deepest home wins), and
+st_nlink > 1. A check that raises refuses the file. One refused file
+refuses the call before anything is staged; the refusal is audited.
+
+Outbound now carries the checked real path and its device/inode, and
+staging refuses a file whose opened inode differs, so a parent directory
+swapped after the check cannot make the copy read another file.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md         |   9 +-
+ plugins/platforms/a2a/README.md         |  10 +-
+ plugins/platforms/a2a/exchange.py       |  75 ++++++++--
+ plugins/platforms/a2a/tools.py          |   6 +-
+ scripts/boundary_lint_baseline.json     |   2 +
+ tests/plugins/test_a2a_file_guard.py    | 186 ++++++++++++++++++++++++
+ tests/plugins/test_a2a_review2_files.py |   2 +-
+ 7 files changed, 275 insertions(+), 15 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_file_guard.py
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index 2923d3f9b3..e3325dafc3 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -243,7 +243,14 @@ default profile and every named profile resolve the same folder. On the wire a f
+ Part `{url: file://..., filename, mediaType, metadata: {size, sha256}}`.
+ 
+ - **Sender** (`tools.py`): files are checked (regular, last component not a symlink, ≤100 MB, ≤10), refused for a non-loopback
+-  peer URL and again for a non-loopback RPC URL from the card, then staged as
++  peer URL and again for a non-loopback RPC URL from the card. `exchange.outbound_refusal` refuses a
++  protected file on its real path: `agent/file_safety.get_read_block_error`, the gateway's media-delivery
++  deny-list (`gateway/platforms/base._path_under_denied_prefix`), any file of a Hermes home (the deepest
++  one containing it) outside `SENDABLE_HOME_AREAS`, and a file with `st_nlink > 1`; a check that raises
++  refuses the file, and the refusal is audited. It blocks direct sending and symlink or hard-link
++  disguises; an agent with the terminal tool can still copy a secret elsewhere and send the copy.
++  Staging copies the checked real path and refuses it unless the opened file has the checked device
++  and inode. Accepted files are staged as
+   `<context>/<message id>-<name>`. The context id is generated before staging; an unsafe one is refused before anything is written,
+   and staged copies are removed when the send is refused.
+ - **Receiver** (`adapter._receive_files`): a part is accepted only when its path lies inside the
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 55af42a321..5effa54be5 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -154,8 +154,14 @@ shared by every profile (`~/.hermes`), and sent as a `file://` part with its siz
+ peer must be on this host: a non-loopback peer URL (or an Agent Card pointing the RPC off-host) is
+ refused with "file transfer to remote peers is not supported" and nothing is sent. A path whose
+ last component is a symlink is refused, and so is an unsafe context id, before anything is
+-written. There is no restriction on which directories a file may be sent from. Staged copies are
+-removed when the send is refused.
++written. Protected files are refused too, judged on the file's real path, and one refused file
++refuses the whole call: Hermes credential stores and `.env` files anywhere, the paths the gateway
++never delivers as media (`/etc`, `~/.ssh`, `config.yaml`, `state.db`...), any file in a Hermes home
++outside its work areas (`workspace/`, `home/`, `cache/`, `a2a_files/`, `a2a_exchange/` and the
++legacy `*_cache/` folders; so no `SOUL.md`, `memories/`, `skills/` or logs), and any file with more
++than one hard link. Each refusal is written to `a2a_audit.jsonl`. An agent with the terminal tool
++can still copy a secret to an allowed place and send the copy: the guard stops direct sending and
++symlink or hard-link disguises only. Staged copies are removed when the send is refused.
+ 
+ The receiving agent gets each file copied into its own document cache (`cache/documents/`) and
+ the path in the task text. It returns files by writing them into the context folder named in the
+diff --git a/plugins/platforms/a2a/exchange.py b/plugins/platforms/a2a/exchange.py
+index f54b220398..ed5113b6e9 100644
+--- a/plugins/platforms/a2a/exchange.py
++++ b/plugins/platforms/a2a/exchange.py
+@@ -12,6 +12,8 @@ exchange folder of the message's own context, every component below the exchange
+ with ``O_NOFOLLOW`` (no symlink anywhere), the file must be regular, and size and sha256 must match.
+ Accepted files are copied into the receiver's own home; the sender's path is never handed on. No
+ hard link is ever made: a shared inode would let either side change the other's file.
++A sender never sends a protected file (``outbound_refusal``): Hermes credential stores, the core
++media-delivery deny-list, any file of a Hermes home outside its work areas, or a hard link.
+ Remote peers (non-loopback URL) are refused: the file:// URI only means something on this host."""
+ 
+ from __future__ import annotations
+@@ -19,6 +21,7 @@ from __future__ import annotations
+ import errno
+ import hashlib
+ import ipaddress
++import logging
+ import mimetypes
+ import os
+ import re
+@@ -30,10 +33,13 @@ import uuid
+ from pathlib import Path
+ from typing import Any, NamedTuple, Optional
+ 
++from agent.file_safety import get_read_block_error, hermes_credential_homes
+ from hermes_constants import get_default_hermes_root, get_hermes_home, mkdir_under_hermes_home
+ 
+ from . import protocol
+ 
++logger = logging.getLogger(__name__)
++
+ EXCHANGE_DIR = "a2a_exchange"
+ FILES_DIR = "a2a_files"  # <caller home>/a2a_files/<context_id>/: result files a caller received
+ OUT_DIR = "out"  # <exchange>/<context_id>/out/: result files a receiving agent returned
+@@ -44,6 +50,11 @@ REMOTE_REFUSED = "file transfer to remote peers is not supported"
+ FILE_LINE = "[A2A_FILE]"
+ _FILE_LINE_RE = re.compile(r"^[ \t]*\[A2A_FILE\][ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
+ _CHUNK = 1 << 20
++# The work areas of a Hermes home (root or profile): the only places in a home a file may be sent
++# from. Everything else there (SOUL.md, memories/, skills/, logs/, a2a_pending/, *.db, config
++# backups, the source tree...) is refused.
++SENDABLE_HOME_AREAS = ("workspace", "home", "cache", FILES_DIR, EXCHANGE_DIR, "image_cache", "audio_cache",
++                       "video_cache", "document_cache", "browser_screenshots")
+ 
+ 
+ class FileRefused(Exception):
+@@ -224,14 +235,53 @@ def _unique(dest_dir: Path, name: str) -> Path:
+ # ── sender: stage files into the exchange folder ─────────────────────────────
+ 
+ class Outbound(NamedTuple):
+-    """A file ``check_outbound`` accepted: its absolute path and the size it had then."""
++    """A file ``check_outbound`` accepted: its real path, and the size and identity it had then."""
+     path: str
+     size: int
++    dev: int
++    ino: int
++
++
++class ProtectedFile(ValueError):
++    """``check_outbound`` refused a protected file. The message names the file as the caller wrote
++    it; ``real`` (its resolved path) and ``category`` are for the audit log."""
++
++    def __init__(self, raw: str, real: str, category: str):
++        super().__init__(f"{raw} is a protected Hermes or credential file ({category}) and cannot be sent "
++                         f"to another agent")
++        self.real, self.category = real, category
++
++
++def _under(path: str, base: str) -> bool:
++    return os.path.commonpath([path, base]) == base
++
++
++def outbound_refusal(real: str, st: os.stat_result) -> Optional[str]:
++    """Why the regular file at resolved path ``real`` (its ``lstat`` is ``st``) may not be sent to
++    a peer: a short category, or None. Inside a Hermes home only its work areas
++    (``SENDABLE_HOME_AREAS``) are sendable, judged against the DEEPEST home containing the file
++    (a profile, not the root it lies in). Fails closed: a check that raises refuses the file."""
++    try:
++        # Private core: the media-delivery deny-list has no public form without the media
++        # allow-list and strict mode. tests/plugins/test_a2a_file_guard.py pins that it exists.
++        from gateway.platforms.base import _path_under_denied_prefix
++        home = max((h for h in map(str, hermes_credential_homes()) if _under(real, h)), key=len, default="")
++        if get_read_block_error(real):
++            return "credential store"
++        if _path_under_denied_prefix(Path(real)):
++            return "credential store" if home else "system path"
++        if home and not any(_under(real, os.path.join(home, area)) for area in SENDABLE_HOME_AREAS):
++            return "Hermes home file"
++        return "hard link" if st.st_nlink > 1 else None
++    except Exception:
++        logger.exception("A2A: protected-file check failed for %s; refusing it", real)
++        return "could not be checked"
+ 
+ 
+ def check_outbound(paths: Any) -> list[Outbound]:
+-    """Validate the ``files`` argument of a2a_call -> the accepted files. A symlink as the file
+-    itself is refused. Raises ValueError."""
++    """Validate the ``files`` argument of a2a_call -> the accepted files, each by its real path. A
++    symlink as the file itself is refused, and so is a protected file (``outbound_refusal``:
++    raises ProtectedFile). Raises ValueError; one refused file refuses the whole call."""
+     if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
+         raise ValueError("'files' must be a list of file paths")
+     if len(paths) > MAX_FILES:
+@@ -240,23 +290,27 @@ def check_outbound(paths: Any) -> list[Outbound]:
+     for raw in paths:
+         path = os.path.abspath(os.path.expanduser(raw.strip()))
+         try:
+-            st = os.lstat(path)
++            if stat.S_ISLNK(os.lstat(path).st_mode):
++                raise ValueError(f"symlink not allowed: {raw}")
++            real = os.path.realpath(path)
++            st = os.lstat(real)
+         except OSError:
+             raise ValueError(f"file not found: {raw}") from None
+-        if stat.S_ISLNK(st.st_mode):
+-            raise ValueError(f"symlink not allowed: {raw}")
+         if not stat.S_ISREG(st.st_mode):
+             raise ValueError(f"not a regular file: {raw}")
+         if st.st_size > MAX_FILE_BYTES:
+             raise ValueError(f"file larger than {MAX_FILE_BYTES // (1024 * 1024)} MB: {raw}")
+-        out.append(Outbound(path, st.st_size))
++        if category := outbound_refusal(real, st):
++            raise ProtectedFile(raw, real, category)
++        out.append(Outbound(real, st.st_size, st.st_dev, st.st_ino))
+     return out
+ 
+ 
+ def stage_outbound(files: list[Outbound], context_id: str, scope: str) -> list[dict]:
+     """Copy each file into ``<exchange>/<context_id>/<scope>-<name>`` -> its file parts. The
+     context folder must be a real directory (never a symlink); each source is opened without
+-    following a symlink and must still be the regular file of the size ``check_outbound`` saw."""
++    following a symlink and must still be the regular file (same device and inode, same size)
++    ``check_outbound`` judged: a path component swapped since then cannot make it copy another."""
+     folder = context_dir(context_id)
+     if not os.path.lexists(folder):
+         mkdir_under_hermes_home(folder)
+@@ -265,7 +319,7 @@ def stage_outbound(files: list[Outbound], context_id: str, scope: str) -> list[d
+     except FileRefused as e:
+         raise ValueError(f"{e}: {folder}") from None
+     parts = []
+-    for path, size in files:
++    for path, size, dev, ino in files:
+         name = os.path.basename(path)
+         try:
+             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+@@ -275,7 +329,8 @@ def stage_outbound(files: list[Outbound], context_id: str, scope: str) -> list[d
+             raise
+         try:
+             st = os.fstat(fd)
+-            if not stat.S_ISREG(st.st_mode) or st.st_size != size or st.st_size > MAX_FILE_BYTES:
++            if (not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (dev, ino) or st.st_size != size
++                    or st.st_size > MAX_FILE_BYTES):
+                 raise ValueError(f"not the regular file of {size} bytes that was checked: {path}")
+             dest = _unique(folder, f"{scope[:12]}-{_safe_name(name)}")
+             sha = _copy(fd, dest)
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 4dc40499a8..b6ac1dccb6 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -248,6 +248,9 @@ def a2a_call(args: dict, **_: Any) -> str:
+             return f"Error: {exchange.REMOTE_REFUSED} (peer '{agent}' is at {peer['url']}); nothing was sent."
+         try:
+             files = exchange.check_outbound(args["files"])
++        except exchange.ProtectedFile as e:
++            security.audit("outbound", agent, "", f"file refused: {e.real} ({e.category})")
++            return f"Error: {e}; nothing was sent."
+         except ValueError as e:
+             return f"Error: {e}; nothing was sent."
+     wait = _as_bool(args.get("wait"))
+@@ -672,7 +675,8 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
+                   "context_id": _str("Optional: context id from a prior reply, to continue the conversation."),
+                   "files": {"type": "array", "items": {"type": "string"},
+                             "description": "Optional: paths of local files to hand the peer (same-host peers only; "
+-                            "max 10 files of 100 MB). Files the peer returns are listed in its reply."},
++                            "max 10 files of 100 MB; Hermes key files and credential files are refused). Files the peer "
++                            "returns are listed in its reply."},
+                   "wait": {"type": "boolean", "description": "Optional: true waits for the reply (blocking); false "
+                            "returns a task id at once and delivers the result later as a new message. Default: "
+                            "the peer's 'async' setting (blocking when unset)."}},
+diff --git a/scripts/boundary_lint_baseline.json b/scripts/boundary_lint_baseline.json
+index 328c3217a4..7f6fc65803 100644
+--- a/scripts/boundary_lint_baseline.json
++++ b/scripts/boundary_lint_baseline.json
+@@ -241,6 +241,8 @@
+     "plugins/platforms/a2a/adapter.py gateway.session_a2a.forward_to_owner": 1,
+     "plugins/platforms/a2a/adapter.py hermes_cli.profiles.get_active_profile_name": 1,
+     "plugins/platforms/a2a/adapter.py hermes_cli.profiles.get_profile_dir": 1,
++    "plugins/platforms/a2a/exchange.py agent.file_safety.hermes_credential_homes": 1,
++    "plugins/platforms/a2a/exchange.py gateway.platforms.base._path_under_denied_prefix": 1,
+     "plugins/platforms/a2a/security.py agent.proxy_bypass.is_loopback_host": 1,
+     "plugins/platforms/a2a/security.py agent.redact.redact_for_egress": 1,
+     "plugins/platforms/a2a/tools.py gateway.session_context.async_delivery_supported": 1,
+diff --git a/tests/plugins/test_a2a_file_guard.py b/tests/plugins/test_a2a_file_guard.py
+new file mode 100644
+index 0000000000..e6a1d40246
+--- /dev/null
++++ b/tests/plugins/test_a2a_file_guard.py
+@@ -0,0 +1,186 @@
++"""A2A file guard: ``a2a_call(files=[...])`` never sends a Hermes key file or a credential store to a
++peer. Judged on the real path: credential stores and ``.env`` files, the media-delivery deny-list,
++any file of a Hermes home outside its work areas, and hard links are refused; one refused file
++refuses the whole call before anything is staged, and the refusal is audited."""
++
++from __future__ import annotations
++
++import json
++import logging
++import os
++from pathlib import Path
++
++import pytest
++
++from gateway.platforms import base
++from hermes_constants import get_default_hermes_root, get_hermes_home
++from plugins.platforms.a2a import exchange, tools
++from tests.plugins.test_a2a_async_client import _call, _config
++
++SECRET = "SECRET_TOKEN=hunter2-do-not-leak"
++
++
++@pytest.fixture
++def homes(monkeypatch, tmp_path):
++    """A temporary Hermes root with profiles ``alpha`` (active) and ``beta``: (root, alpha, beta)."""
++    root = tmp_path / "hroot"
++    alpha, beta = root / "profiles" / "alpha", root / "profiles" / "beta"
++    for home in (alpha, beta):
++        (home / "workspace").mkdir(parents=True)
++    (root / "config.yaml").write_text("model: x\n", encoding="utf-8")
++    monkeypatch.setenv("HERMES_HOME", str(alpha))
++    # The media-delivery deny-list enumerates profiles under the root it froze at import.
++    monkeypatch.setattr(base, "_HERMES_ROOT", root)
++    assert Path(get_hermes_home()).resolve() == alpha.resolve()
++    assert get_default_hermes_root().resolve() == root.resolve()
++    return root.resolve(), alpha.resolve(), beta.resolve()
++
++
++def _file(path: Path, text: str = SECRET) -> Path:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(text, encoding="utf-8")
++    return path
++
++
++def _refused(path, category: str) -> exchange.ProtectedFile:
++    with pytest.raises(exchange.ProtectedFile) as info:
++        exchange.check_outbound([str(path)])
++    assert info.value.category == category, info.value.category
++    assert str(info.value) == (f"{path} is a protected Hermes or credential file ({category}) "
++                               f"and cannot be sent to another agent")
++    return info.value
++
++
++# ── credential stores and Hermes key files ───────────────────────────────────
++
++def test_env_in_the_root_home_is_refused(homes):
++    root, _alpha, _beta = homes
++    _refused(_file(root / ".env"), "credential store")
++
++
++@pytest.mark.parametrize("name", ["auth.json", "config.yaml"])
++def test_credential_files_of_a_sibling_profile_are_refused(homes, name):
++    _root, _alpha, beta = homes
++    _refused(_file(beta / name), "credential store")
++
++
++@pytest.mark.parametrize("rel", ["SOUL.md", "memories/x.md", "config.yaml.bak-1", "a2a_pending/x.json"])
++def test_key_files_of_the_active_profile_are_refused(homes, rel):
++    _root, alpha, _beta = homes
++    _refused(_file(alpha / rel), "Hermes home file")
++
++
++def test_a_file_in_the_profile_workspace_is_accepted(homes):
++    _root, alpha, _beta = homes
++    src = _file(alpha / "workspace" / "report.txt", "quarterly numbers")
++    [checked] = exchange.check_outbound([str(src)])
++    assert (checked.path, checked.size) == (str(src), len("quarterly numbers"))
++
++
++def test_an_ordinary_file_outside_any_hermes_home_is_accepted(homes, tmp_path):
++    src = _file(tmp_path / "elsewhere" / "notes.txt", "hello")
++    [checked] = exchange.check_outbound([str(src)])
++    assert checked.path == os.path.realpath(src)
++
++
++def test_env_inside_the_workspace_is_refused(homes):
++    _root, alpha, _beta = homes
++    _refused(_file(alpha / "workspace" / ".env"), "credential store")
++
++
++def test_ssh_key_in_the_profile_subprocess_home_is_refused(homes):
++    _root, alpha, _beta = homes
++    _refused(_file(alpha / "home" / ".ssh" / "id_x"), "credential store")
++
++
++# ── disguises: a symlinked directory, a ``..`` spelling, a hard link ─────────
++
++def test_auth_json_reached_through_a_symlinked_directory_is_refused(homes, tmp_path):
++    _root, _alpha, beta = homes
++    _file(beta / "auth.json")
++    innocent = tmp_path / "innocent"
++    innocent.symlink_to(beta, target_is_directory=True)
++    err = _refused(innocent / "auth.json", "credential store")
++    assert err.real == str(beta / "auth.json")
++
++
++def test_auth_json_spelled_with_dotdot_from_the_workspace_is_refused(homes):
++    _root, alpha, _beta = homes
++    _file(alpha / "auth.json")
++    _refused(f"{alpha}/workspace/../auth.json", "credential store")
++
++
++def test_a_hard_link_to_auth_json_in_the_workspace_is_refused(homes):
++    _root, alpha, _beta = homes
++    secret = _file(alpha / "auth.json")
++    link = alpha / "workspace" / "notes.txt"
++    os.link(secret, link)
++    _refused(link, "hard link")
++
++
++def test_the_accepted_path_is_the_real_path(homes, tmp_path):
++    _root, alpha, _beta = homes
++    src = _file(alpha / "workspace" / "report.txt", "data")
++    alias = tmp_path / "ws"
++    alias.symlink_to(alpha / "workspace", target_is_directory=True)
++    [checked] = exchange.check_outbound([str(alias / "report.txt")])
++    assert checked.path == str(src)
++
++
++def test_staging_refuses_another_file_behind_a_swapped_parent_directory(homes, tmp_path):
++    """The copy reads the file that was checked: a parent directory swapped for a symlink after
++    the check, to a folder holding a same-named file of the same size, is refused at staging."""
++    checked_dir = tmp_path / "share"
++    _file(checked_dir / "f.txt", "hello")
++    [checked] = exchange.check_outbound([str(checked_dir / "f.txt")])
++    other = tmp_path / "other"
++    _file(other / "f.txt", "HELLO")
++    checked_dir.rename(tmp_path / "share-moved")
++    checked_dir.symlink_to(other, target_is_directory=True)
++    with pytest.raises(ValueError, match="that was checked"):
++        exchange.stage_outbound([checked], "ctx-swap-dir", "rpc1")
++    folder = exchange.context_dir("ctx-swap-dir")
++    assert not folder.exists() or list(folder.iterdir()) == []
++
++
++# ── fail closed ──────────────────────────────────────────────────────────────
++
++def test_a_guard_that_raises_refuses_the_file_and_logs_the_traceback(homes, tmp_path, monkeypatch, caplog):
++    def broken():
++        raise RuntimeError("home lookup broke")
++    monkeypatch.setattr(exchange, "hermes_credential_homes", broken)
++    src = _file(tmp_path / "plain.txt", "hello")
++    with caplog.at_level(logging.ERROR, logger=exchange.logger.name):
++        _refused(src, "could not be checked")
++    [record] = [r for r in caplog.records if r.name == exchange.logger.name]
++    assert record.exc_info and record.exc_info[0] is RuntimeError
++
++
++def test_core_internals_the_guard_uses_still_exist():
++    """The guard imports a private core function (no public form exists); fail loudly on a rename."""
++    from agent import file_safety
++    assert callable(getattr(base, "_path_under_denied_prefix", None))
++    assert callable(getattr(file_safety, "hermes_credential_homes", None))
++
++
++# ── the tool: one bad file refuses the whole call, nothing staged, audited ───
++
++def test_one_protected_file_among_good_ones_refuses_the_call(homes, tmp_path, monkeypatch):
++    root, alpha, _beta = homes
++    good1 = _file(alpha / "workspace" / "a.txt", "one")
++    good2 = _file(tmp_path / "b.txt", "two")
++    secret = _file(root / ".env")
++    _config(monkeypatch, "http://127.0.0.1:9/", is_async=False)
++    monkeypatch.setattr(tools, "_peer_endpoint", lambda *a: ("http://127.0.0.1:9/", ""))
++    posted = []
++    monkeypatch.setattr(tools, "_http_post_json", lambda *a, **k: posted.append(a) or {"result": {}})
++    out = _call({"files": [str(good1), str(secret), str(good2)]})
++    assert out == (f"Error: {secret} is a protected Hermes or credential file (credential store) and cannot "
++                   f"be sent to another agent; nothing was sent.")
++    assert SECRET not in out and "hunter2" not in out
++    assert not posted
++    staged = [p for p in exchange.exchange_root().rglob("*") if p.is_file()] if exchange.exchange_root().exists() else []
++    assert staged == []
++    audit = [json.loads(line) for line in (alpha / "a2a_audit.jsonl").read_text(encoding="utf-8-sig").splitlines()]
++    assert [(r["direction"], r["peer"], r["summary"]) for r in audit] == [
++        ("outbound", "peer", f"file refused: {secret} (credential store)")]
+diff --git a/tests/plugins/test_a2a_review2_files.py b/tests/plugins/test_a2a_review2_files.py
+index 97ccb4755f..35d3f79a3c 100644
+--- a/tests/plugins/test_a2a_review2_files.py
++++ b/tests/plugins/test_a2a_review2_files.py
+@@ -41,7 +41,7 @@ def test_check_outbound_refuses_a_symlink_and_accepts_a_plain_file(tmp_path):
+     link.symlink_to(secret)
+     with pytest.raises(ValueError, match=re.escape(f"symlink not allowed: {link}")):
+         exchange.check_outbound([str(link)])
+-    assert exchange.check_outbound([str(plain)]) == [exchange.Outbound(str(plain), 5)]
++    assert [(o.path, o.size) for o in exchange.check_outbound([str(plain)])] == [(os.path.realpath(plain), 5)]
+ 
+ 
+ def test_staging_refuses_a_file_swapped_after_the_check(tmp_path):
+-- 
+2.47.3
+

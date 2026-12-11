@@ -1,0 +1,442 @@
+From d3e45511f8927e9b9613f3df281518ab1d049ccc Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 22:29:34 +0000
+Subject: [PATCH 28/30] fix(a2a): file guard judges the opened file, covers
+ home credential files and audits every protected file
+
+- check_outbound opens each file (O_NOFOLLOW) and judges what was opened: type, size, identity
+  from fstat, real path from /proc/self/fd (elsewhere realpath, refused unless it is still the
+  opened file). A parent directory swapped between two path walks can no longer make the guard
+  judge one file and record another.
+- Home credential files and dirs (.netrc, .git-credentials, .pgpass, .ssh, ...) are refused for
+  the user's homes and for <h>/home of every Hermes home, matched by (device, inode).
+- Containment in a Hermes home and in its work areas is decided by directory identity, not by
+  path prefix: a bind-mount or differently-cased spelling of a home is still that home.
+- Every listed file is judged; every protected one is audited even when another file or the
+  size limit refuses the call, and a protected file's error takes precedence.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/exchange.py    | 144 ++++++++++++++++++++-----
+ plugins/platforms/a2a/tools.py       |   3 +-
+ scripts/boundary_lint_baseline.json  |   3 +
+ tests/plugins/test_a2a_file_guard.py | 155 +++++++++++++++++++++++++++
+ 4 files changed, 277 insertions(+), 28 deletions(-)
+
+diff --git a/plugins/platforms/a2a/exchange.py b/plugins/platforms/a2a/exchange.py
+index ed5113b6e9..eb6c8f029c 100644
+--- a/plugins/platforms/a2a/exchange.py
++++ b/plugins/platforms/a2a/exchange.py
+@@ -21,6 +21,7 @@ from __future__ import annotations
+ import errno
+ import hashlib
+ import ipaddress
++import itertools
+ import logging
+ import mimetypes
+ import os
+@@ -244,33 +245,82 @@ class Outbound(NamedTuple):
+ 
+ class ProtectedFile(ValueError):
+     """``check_outbound`` refused a protected file. The message names the file as the caller wrote
+-    it; ``real`` (its resolved path) and ``category`` are for the audit log."""
++    it; ``real`` (its resolved path) and ``category`` are for the audit log, and ``files`` lists
++    ``(real, category)`` of EVERY protected file of the call (this one first), each to be audited."""
+ 
+     def __init__(self, raw: str, real: str, category: str):
+         super().__init__(f"{raw} is a protected Hermes or credential file ({category}) and cannot be sent "
+                          f"to another agent")
+         self.real, self.category = real, category
++        self.files = [(real, category)]
+ 
+ 
+-def _under(path: str, base: str) -> bool:
+-    return os.path.commonpath([path, base]) == base
++def _ids(paths: Any, follow: bool = True) -> set[tuple[int, int]]:
++    """(st_dev, st_ino) of each of ``paths`` that exists (``follow``: through a symlink)."""
++    ids = set()
++    for p in paths:
++        try:
++            st = os.stat(p) if follow else os.lstat(p)
++        except (FileNotFoundError, NotADirectoryError):
++            continue
++        ids.add((st.st_dev, st.st_ino))
++    return ids
++
++
++def _ancestor_ids(real: str) -> list[tuple[int, int]]:
++    """(st_dev, st_ino) of each directory of the resolved path ``real``, its parent first, up to ``/``
++    (never through a symlink: a resolved path has none)."""
++    chain, cur = [], real
++    while (parent := os.path.dirname(cur)) != cur:
++        st = os.lstat(parent)
++        chain.append((st.st_dev, st.st_ino))
++        cur = parent
++    return chain
++
++
++def _credential_store_ids() -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
++    """(files, dirs): identities of the home credential stores (``~/.netrc``, ``~/.ssh``...) of the
++    user's homes and of ``<h>/home`` (the HOME of tool subprocesses) of every Hermes home ``h``."""
++    # Private core: the store names and the user-home list have no published form.
++    from agent.file_safety import HOME_CREDENTIAL_DIRS, HOME_CREDENTIAL_FILES, resolved_home_credential_stores
++    files, dirs = resolved_home_credential_stores()
++    for sub in (os.path.join(h, "home") for h in hermes_credential_homes()):
++        files.update(os.path.join(sub, name) for name in HOME_CREDENTIAL_FILES)
++        dirs.extend(os.path.join(sub, *d.split("/")) for d in HOME_CREDENTIAL_DIRS)
++    return _ids(files), _ids(dirs)
++
++
++def _home_entry(chain: list[tuple[int, int]]) -> Optional[tuple[str, tuple[int, int]]]:
++    """For ``chain`` (the file's identity, then its directories upward): the DEEPEST Hermes home
++    containing the file and the identity of the entry directly below that home, or None. Decided by
++    identity, not spelling: a bind-mount or differently-cased spelling of a home is still that home."""
++    homes = {}
++    for h in map(str, hermes_credential_homes()):
++        homes.update((i, h) for i in _ids([h]))
++    for below, here in itertools.pairwise(chain):
++        if here in homes:
++            return homes[here], below
++    return None
+ 
+ 
+ def outbound_refusal(real: str, st: os.stat_result) -> Optional[str]:
+-    """Why the regular file at resolved path ``real`` (its ``lstat`` is ``st``) may not be sent to
+-    a peer: a short category, or None. Inside a Hermes home only its work areas
+-    (``SENDABLE_HOME_AREAS``) are sendable, judged against the DEEPEST home containing the file
+-    (a profile, not the root it lies in). Fails closed: a check that raises refuses the file."""
++    """Why the regular file at resolved path ``real`` (``st`` is the stat of the opened file) may
++    not be sent to a peer: a short category, or None. Inside a Hermes home only its work areas
++    (``SENDABLE_HOME_AREAS``, never through a symlink) are sendable, judged against the DEEPEST home
++    containing the file (a profile, not the root it lies in). Home containment and the home
++    credential stores are matched by (device, inode). Fails closed: a check that raises refuses."""
+     try:
+         # Private core: the media-delivery deny-list has no public form without the media
+         # allow-list and strict mode. tests/plugins/test_a2a_file_guard.py pins that it exists.
+         from gateway.platforms.base import _path_under_denied_prefix
+-        home = max((h for h in map(str, hermes_credential_homes()) if _under(real, h)), key=len, default="")
+-        if get_read_block_error(real):
++        chain = [(st.st_dev, st.st_ino), *_ancestor_ids(real)]
++        cred_files, cred_dirs = _credential_store_ids()
++        if get_read_block_error(real) or chain[0] in cred_files or not cred_dirs.isdisjoint(chain[1:]):
+             return "credential store"
++        entry = _home_entry(chain)
+         if _path_under_denied_prefix(Path(real)):
+-            return "credential store" if home else "system path"
+-        if home and not any(_under(real, os.path.join(home, area)) for area in SENDABLE_HOME_AREAS):
++            return "credential store" if entry else "system path"
++        if entry and entry[1] not in _ids((os.path.join(entry[0], a) for a in SENDABLE_HOME_AREAS), follow=False):
+             return "Hermes home file"
+         return "hard link" if st.st_nlink > 1 else None
+     except Exception:
+@@ -278,31 +328,71 @@ def outbound_refusal(real: str, st: os.stat_result) -> Optional[str]:
+         return "could not be checked"
+ 
+ 
++def _opened_path(fd: int, path: str, st: os.stat_result) -> Optional[str]:
++    """The real path of the file open on ``fd`` (``st`` is its fstat), or None when it cannot be
++    known. Linux: from ``/proc/self/fd``. Elsewhere: ``realpath(path)``, only if that path is still
++    the opened file (same device and inode)."""
++    try:
++        real = os.readlink(f"/proc/self/fd/{fd}")
++    except OSError:
++        try:
++            real = os.path.realpath(path)
++            now = os.stat(real)
++        except OSError:
++            return None
++        return real if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino) else None
++    return real if os.path.isabs(real) and not real.endswith(" (deleted)") else None
++
++
++def _check_one(raw: str) -> Outbound:
++    """Judge one listed file -> its Outbound. Opens it first and judges what was opened, so the
++    decision and the recorded identity are the same file. Raises ProtectedFile or ValueError."""
++    path = os.path.abspath(os.path.expanduser(raw.strip()))
++    try:
++        if stat.S_ISLNK(os.lstat(path).st_mode):
++            raise ValueError(f"symlink not allowed: {raw}")
++        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
++    except OSError:
++        raise ValueError(f"symlink not allowed: {raw}" if os.path.islink(path) else f"file not found: {raw}") from None
++    try:
++        st = os.fstat(fd)
++        if not stat.S_ISREG(st.st_mode):
++            raise ValueError(f"not a regular file: {raw}")
++        real = _opened_path(fd, path, st)
++        if real is None:
++            raise ProtectedFile(raw, path, "could not be checked")
++        if category := outbound_refusal(real, st):
++            raise ProtectedFile(raw, real, category)
++        if st.st_size > MAX_FILE_BYTES:
++            raise ValueError(f"file larger than {MAX_FILE_BYTES // (1024 * 1024)} MB: {raw}")
++        return Outbound(real, st.st_size, st.st_dev, st.st_ino)
++    finally:
++        os.close(fd)
++
++
+ def check_outbound(paths: Any) -> list[Outbound]:
+     """Validate the ``files`` argument of a2a_call -> the accepted files, each by its real path. A
+     symlink as the file itself is refused, and so is a protected file (``outbound_refusal``:
+-    raises ProtectedFile). Raises ValueError; one refused file refuses the whole call."""
++    raises ProtectedFile). Raises ValueError; one refused file refuses the whole call. Every file
++    is judged, so each protected one is in the raised ProtectedFile's ``files`` (for the audit)
++    even when another file refused the call; a protected file's error takes precedence."""
+     if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
+         raise ValueError("'files' must be a list of file paths")
+     if len(paths) > MAX_FILES:
+         raise ValueError(f"at most {MAX_FILES} files per call")
+-    out = []
++    out, protected, errors = [], [], []
+     for raw in paths:
+-        path = os.path.abspath(os.path.expanduser(raw.strip()))
+         try:
+-            if stat.S_ISLNK(os.lstat(path).st_mode):
+-                raise ValueError(f"symlink not allowed: {raw}")
+-            real = os.path.realpath(path)
+-            st = os.lstat(real)
+-        except OSError:
+-            raise ValueError(f"file not found: {raw}") from None
+-        if not stat.S_ISREG(st.st_mode):
+-            raise ValueError(f"not a regular file: {raw}")
+-        if st.st_size > MAX_FILE_BYTES:
+-            raise ValueError(f"file larger than {MAX_FILE_BYTES // (1024 * 1024)} MB: {raw}")
+-        if category := outbound_refusal(real, st):
+-            raise ProtectedFile(raw, real, category)
+-        out.append(Outbound(real, st.st_size, st.st_dev, st.st_ino))
++            out.append(_check_one(raw))
++        except ProtectedFile as e:
++            protected.append(e)
++        except ValueError as e:
++            errors.append(e)
++    if protected:
++        protected[0].files = [f for e in protected for f in e.files]
++        raise protected[0]
++    if errors:
++        raise errors[0]
+     return out
+ 
+ 
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index b6ac1dccb6..3bee2bd818 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -249,7 +249,8 @@ def a2a_call(args: dict, **_: Any) -> str:
+         try:
+             files = exchange.check_outbound(args["files"])
+         except exchange.ProtectedFile as e:
+-            security.audit("outbound", agent, "", f"file refused: {e.real} ({e.category})")
++            for real, category in e.files:
++                security.audit("outbound", agent, "", f"file refused: {real} ({category})")
+             return f"Error: {e}; nothing was sent."
+         except ValueError as e:
+             return f"Error: {e}; nothing was sent."
+diff --git a/scripts/boundary_lint_baseline.json b/scripts/boundary_lint_baseline.json
+index 7f6fc65803..e9ed1bfc58 100644
+--- a/scripts/boundary_lint_baseline.json
++++ b/scripts/boundary_lint_baseline.json
+@@ -241,7 +241,10 @@
+     "plugins/platforms/a2a/adapter.py gateway.session_a2a.forward_to_owner": 1,
+     "plugins/platforms/a2a/adapter.py hermes_cli.profiles.get_active_profile_name": 1,
+     "plugins/platforms/a2a/adapter.py hermes_cli.profiles.get_profile_dir": 1,
++    "plugins/platforms/a2a/exchange.py agent.file_safety.HOME_CREDENTIAL_DIRS": 1,
++    "plugins/platforms/a2a/exchange.py agent.file_safety.HOME_CREDENTIAL_FILES": 1,
+     "plugins/platforms/a2a/exchange.py agent.file_safety.hermes_credential_homes": 1,
++    "plugins/platforms/a2a/exchange.py agent.file_safety.resolved_home_credential_stores": 1,
+     "plugins/platforms/a2a/exchange.py gateway.platforms.base._path_under_denied_prefix": 1,
+     "plugins/platforms/a2a/security.py agent.proxy_bypass.is_loopback_host": 1,
+     "plugins/platforms/a2a/security.py agent.redact.redact_for_egress": 1,
+diff --git a/tests/plugins/test_a2a_file_guard.py b/tests/plugins/test_a2a_file_guard.py
+index e6a1d40246..5f1eb1ff75 100644
+--- a/tests/plugins/test_a2a_file_guard.py
++++ b/tests/plugins/test_a2a_file_guard.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ import json
+ import logging
+ import os
++import sys
+ from pathlib import Path
+ 
+ import pytest
+@@ -93,6 +94,31 @@ def test_ssh_key_in_the_profile_subprocess_home_is_refused(homes):
+     _refused(_file(alpha / "home" / ".ssh" / "id_x"), "credential store")
+ 
+ 
++@pytest.fixture
++def user_home(monkeypatch, tmp_path) -> Path:
++    home = tmp_path / "userhome"
++    home.mkdir()
++    monkeypatch.setenv("HOME", str(home))
++    return home.resolve()
++
++
++@pytest.mark.parametrize("name", [".netrc", ".git-credentials"])
++def test_credential_files_in_the_user_home_are_refused(homes, user_home, name):
++    _refused(_file(user_home / name), "credential store")
++
++
++def test_pgpass_in_the_subprocess_home_of_a_sibling_profile_is_refused(homes):
++    _root, _alpha, beta = homes
++    _refused(_file(beta / "home" / ".pgpass"), "credential store")
++
++
++def test_an_ordinary_file_in_the_user_home_is_accepted(homes, user_home):
++    _file(user_home / ".netrc")
++    src = _file(user_home / "notes.txt", "hello")
++    [checked] = exchange.check_outbound([str(src)])
++    assert checked.path == str(src)
++
++
+ # ── disguises: a symlinked directory, a ``..`` spelling, a hard link ─────────
+ 
+ def test_auth_json_reached_through_a_symlinked_directory_is_refused(homes, tmp_path):
+@@ -118,6 +144,78 @@ def test_a_hard_link_to_auth_json_in_the_workspace_is_refused(homes):
+     _refused(link, "hard link")
+ 
+ 
++@pytest.mark.parametrize("name", ["SOUL.md", "config.yaml.bak-1"])
++def test_a_home_file_reached_through_a_symlinked_directory_is_refused(homes, tmp_path, name):
++    """Judged on the real path: core's own guard does not know these names, the plugin must."""
++    _root, _alpha, beta = homes
++    _file(beta / name)
++    innocent = tmp_path / "innocent"
++    innocent.symlink_to(beta, target_is_directory=True)
++    err = _refused(innocent / name, "Hermes home file")
++    assert err.real == str(beta / name)
++
++
++def test_a_home_listed_under_an_alias_spelling_still_contains_its_files(homes, tmp_path, monkeypatch):
++    """Containment is decided by directory identity, not by path prefix: a home spelled another way
++    (here a symlink alias; a bind mount or a differently-cased name alike) still holds its files."""
++    _root, alpha, _beta = homes
++    alias = tmp_path / "alias"
++    alias.symlink_to(alpha, target_is_directory=True)
++    monkeypatch.setattr(exchange, "hermes_credential_homes", lambda: [alias])
++    _refused(_file(alpha / "SOUL.md"), "Hermes home file")
++    src = _file(alpha / "workspace" / "ok.txt", "fine")
++    [checked] = exchange.check_outbound([str(src)])
++    assert checked.path == str(src)
++
++
++def _swap_on_realpath(monkeypatch, attacked: Path, folder: Path, target: Path) -> None:
++    """Right after the guard's own ``os.path.realpath(attacked)`` resolves, swap ``folder`` (a parent
++    of ``attacked``) for a symlink to ``target``: the race of a parent directory between two walks.
++    Only a call made from the exchange module counts (the test suite's I/O guard resolves too)."""
++    original = os.path.realpath
++
++    def realpath(p, *a, **k):
++        out = original(p, *a, **k)
++        caller = sys._getframe(1).f_globals.get("__name__")
++        if caller == exchange.__name__ and os.fspath(p) == str(attacked) and not folder.is_symlink():
++            folder.rename(folder.with_name(folder.name + "-old"))
++            folder.symlink_to(target, target_is_directory=True)
++        return out
++    monkeypatch.setattr(os.path, "realpath", realpath)
++
++
++@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd")
++def test_the_recorded_identity_is_the_file_that_was_judged(homes, tmp_path, monkeypatch):
++    """A parent swapped after the path was resolved cannot make the guard judge one file and
++    record another: what is opened is what is judged and what is recorded."""
++    _root, alpha, _beta = homes
++    _file(alpha / "SOUL.md")
++    folder = tmp_path / "d"
++    decoy = _file(folder / "SOUL.md", "harmless")
++    decoy_st = decoy.stat()
++    _swap_on_realpath(monkeypatch, decoy, folder, alpha)
++    [checked] = exchange.check_outbound([str(decoy)])
++    assert (checked.path, checked.dev, checked.ino) == (str(decoy), decoy_st.st_dev, decoy_st.st_ino)
++
++
++def test_without_proc_a_path_that_is_no_longer_the_opened_file_is_refused(homes, tmp_path, monkeypatch):
++    """Where the descriptor's path cannot be read, the resolved path must still be the opened file."""
++    _root, alpha, _beta = homes
++    _file(alpha / "SOUL.md")
++    folder = tmp_path / "d"
++    decoy = _file(folder / "SOUL.md", "harmless")
++    original = os.readlink
++
++    def readlink(p, *a, **k):
++        if os.fspath(p).startswith("/proc/self/fd/"):
++            raise FileNotFoundError(p)
++        return original(p, *a, **k)
++    monkeypatch.setattr(os, "readlink", readlink)
++    _swap_on_realpath(monkeypatch, decoy, folder, alpha)
++    err = _refused(decoy, "could not be checked")
++    assert err.real == str(decoy)
++
++
+ def test_the_accepted_path_is_the_real_path(homes, tmp_path):
+     _root, alpha, _beta = homes
+     src = _file(alpha / "workspace" / "report.txt", "data")
+@@ -161,6 +259,8 @@ def test_core_internals_the_guard_uses_still_exist():
+     from agent import file_safety
+     assert callable(getattr(base, "_path_under_denied_prefix", None))
+     assert callable(getattr(file_safety, "hermes_credential_homes", None))
++    assert callable(getattr(file_safety, "resolved_home_credential_stores", None))
++    assert ".netrc" in file_safety.HOME_CREDENTIAL_FILES and ".ssh" in file_safety.HOME_CREDENTIAL_DIRS
+ 
+ 
+ # ── the tool: one bad file refuses the whole call, nothing staged, audited ───
+@@ -184,3 +284,58 @@ def test_one_protected_file_among_good_ones_refuses_the_call(homes, tmp_path, mo
+     audit = [json.loads(line) for line in (alpha / "a2a_audit.jsonl").read_text(encoding="utf-8-sig").splitlines()]
+     assert [(r["direction"], r["peer"], r["summary"]) for r in audit] == [
+         ("outbound", "peer", f"file refused: {secret} (credential store)")]
++
++
++def _send(monkeypatch, files: list) -> tuple[str, list]:
++    _config(monkeypatch, "http://127.0.0.1:9/", is_async=False)
++    monkeypatch.setattr(tools, "_peer_endpoint", lambda *a: ("http://127.0.0.1:9/", ""))
++    posted = []
++    monkeypatch.setattr(tools, "_http_post_json", lambda *a, **k: posted.append(a) or {"result": {}})
++    return _call({"files": [str(f) for f in files]}), posted
++
++
++def _audited(home: Path) -> list[str]:
++    lines = (home / "a2a_audit.jsonl").read_text(encoding="utf-8-sig").splitlines()
++    return [json.loads(line)["summary"] for line in lines]
++
++
++def _nothing_staged() -> bool:
++    root = exchange.exchange_root()
++    return not root.exists() or not [p for p in root.rglob("*") if p.is_file()]
++
++
++def _protected_error(raw, category: str) -> str:
++    return (f"Error: {raw} is a protected Hermes or credential file ({category}) and cannot be sent to "
++            f"another agent; nothing was sent.")
++
++
++@pytest.mark.parametrize("first", ["missing", "directory"])
++def test_a_protected_file_is_audited_when_an_earlier_file_fails(homes, tmp_path, monkeypatch, first):
++    root, alpha, _beta = homes
++    secret = _file(root / ".env")
++    other = tmp_path / "nope" if first == "missing" else tmp_path
++    out, posted = _send(monkeypatch, [other, secret])
++    assert out == _protected_error(secret, "credential store")
++    assert _audited(alpha) == [f"file refused: {secret} (credential store)"]
++    assert not posted and _nothing_staged()
++
++
++def test_a_protected_file_over_the_size_limit_is_audited(homes, monkeypatch):
++    _root, alpha, _beta = homes
++    big = alpha / "SOUL.md"
++    with open(big, "wb") as fh:
++        fh.truncate(exchange.MAX_FILE_BYTES + 1)
++    out, posted = _send(monkeypatch, [big])
++    assert out == _protected_error(big, "Hermes home file")
++    assert _audited(alpha) == [f"file refused: {big} (Hermes home file)"]
++    assert not posted and _nothing_staged()
++
++
++def test_every_protected_file_of_the_call_is_audited(homes, tmp_path, monkeypatch):
++    root, alpha, _beta = homes
++    secret, good, soul = _file(root / ".env"), _file(tmp_path / "ok.txt", "ok"), _file(alpha / "SOUL.md")
++    out, posted = _send(monkeypatch, [secret, good, soul])
++    assert out == _protected_error(secret, "credential store")
++    assert _audited(alpha) == [f"file refused: {secret} (credential store)",
++                               f"file refused: {soul} (Hermes home file)"]
++    assert not posted and _nothing_staged()
+-- 
+2.47.3
+

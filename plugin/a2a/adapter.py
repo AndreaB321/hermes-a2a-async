@@ -981,7 +981,8 @@ class A2AAdapter(BasePlatformAdapter):
                 self._async_contexts[context_id] = task_id
         try:
             asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
-        except Exception as e:
+        except Exception as e:  # any failure to hand the task over is answered as a failed task
+            logger.exception("A2A: dispatching task %s failed", task_id)
             msg = security.redact_outbound(f"Dispatch failed: {e}")
             try:
                 return self._end_task(rec, protocol.STATE_FAILED, msg, stored_reply=msg)
@@ -1095,10 +1096,10 @@ class A2AAdapter(BasePlatformAdapter):
                         text = updates.get(timeout=_SSE_KEEPALIVE if keepalive else max(0.0, deadline - time.time()))
                     except queue.Empty:
                         raise FuturesTimeout from None
-                    if text is not None:
+                    if text is not None and emit is not None:
                         try:
                             emit(text)
-                        except Exception:
+                        except (OSError, ValueError):  # the client's socket is closed or broken
                             return (protocol.STATE_FAILED, "[client disconnected]")
                     if time.time() >= deadline:
                         return on_timeout

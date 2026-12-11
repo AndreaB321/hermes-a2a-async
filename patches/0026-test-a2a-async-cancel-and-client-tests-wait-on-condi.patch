@@ -1,0 +1,351 @@
+From e6183dea4121573d952c1570a0ec6395c74de2a9 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 22:17:48 +0000
+Subject: [PATCH 26/30] test(a2a): async, cancel and client tests wait on
+ conditions instead of the clock
+
+The fake agent of test_a2a_async._adapter replies when the test sets a
+release Event instead of after a fixed delay; the reply-timeout test proves
+the window has passed with two blocking tasks that time out first. The
+watchdog test starts with its grace already elapsed, the cancel tests rely on
+the final artifact and on the task's waiter thread ending, and the follower
+tests count _deliver calls or run one more tick where a second delivery would
+land.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/plugins/test_a2a_ask.py          |  2 +-
+ tests/plugins/test_a2a_async.py        | 54 +++++++++++++++++++-------
+ tests/plugins/test_a2a_async_cancel.py |  6 ++-
+ tests/plugins/test_a2a_async_client.py | 41 ++++++++++++-------
+ tests/plugins/test_a2a_task_tools.py   |  5 ++-
+ 5 files changed, 76 insertions(+), 32 deletions(-)
+
+diff --git a/tests/plugins/test_a2a_ask.py b/tests/plugins/test_a2a_ask.py
+index e185b4a10c..b856f7203b 100644
+--- a/tests/plugins/test_a2a_ask.py
++++ b/tests/plugins/test_a2a_ask.py
+@@ -149,7 +149,7 @@ def test_snapshot_is_the_deduplicated_union_of_transcript_and_live_messages():
+ def test_ask_on_a_finished_task_is_refused_with_its_state(monkeypatch, side_answers):
+     """G2: a finished task -> "task not running" with its state; nothing is asked."""
+     seen, _cfg = side_answers
+-    peer, url = _peer(monkeypatch, FakeRunner(), delay=0.1, reply="DONE")
++    peer, url = _peer(monkeypatch, FakeRunner(), reply="DONE")
+ 
+     def flow():
+         task = _send(url, "quick job")
+diff --git a/tests/plugins/test_a2a_async.py b/tests/plugins/test_a2a_async.py
+index 7e11ee2c22..d82b39abf5 100644
+--- a/tests/plugins/test_a2a_async.py
++++ b/tests/plugins/test_a2a_async.py
+@@ -8,12 +8,14 @@ from __future__ import annotations
+ import asyncio
+ import json
+ import socket
++import threading
+ import time
+ import urllib.request
+ 
+ import pytest
+ 
+ from plugins.platforms.a2a import protocol
++from tests.waiting import wait_until
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -28,8 +30,9 @@ def _free_port() -> int:
+         return s.getsockname()[1]
+ 
+ 
+-def _adapter(monkeypatch, delay: float = 0.0, reply: str | None = "DONE"):
+-    """Live adapter whose mocked agent replies ``reply`` after ``delay`` seconds (None = never)."""
++def _adapter(monkeypatch, release: threading.Event | None = None, reply: str | None = "DONE"):
++    """Live adapter whose mocked agent replies ``reply`` (None = never) at once, or, given ``release``,
++    once the test sets that Event (a 10 s deadline, so a test that fails first cannot hang)."""
+     from gateway.config import PlatformConfig
+     from plugins.platforms.a2a.adapter import A2AAdapter
+ 
+@@ -40,7 +43,8 @@ def _adapter(monkeypatch, delay: float = 0.0, reply: str | None = "DONE"):
+ 
+     async def handle_message(event):
+         seen.append(event)
+-        await asyncio.sleep(delay)
++        if release is not None:
++            await asyncio.to_thread(release.wait, 10)
+         if reply is not None:
+             await adapter.send(event.source.chat_id, reply, metadata={"notify": True})
+ 
+@@ -88,7 +92,8 @@ def _live(adapter, fn):
+ @pytest.mark.parametrize("legacy", [False, True])
+ def test_return_immediately_answers_working_then_completes(monkeypatch, legacy):
+     """G1: the acknowledgement arrives in < 1 s as WORKING; the task completes later."""
+-    adapter, url, _ = _adapter(monkeypatch, delay=1.5)
++    release = threading.Event()
++    adapter, url, _ = _adapter(monkeypatch, release)
+ 
+     def flow():
+         t0 = time.monotonic()
+@@ -96,6 +101,7 @@ def test_return_immediately_answers_working_then_completes(monkeypatch, legacy):
+         elapsed = time.monotonic() - t0
+         assert task["status"]["state"] == protocol.STATE_WORKING and task["contextId"] and task["id"]
+         assert elapsed < 1.0, elapsed
++        release.set()  # the agent replies only after the acknowledgement
+         deadline = time.monotonic() + 10
+         while (got := _get_task(url, task["id"]))["status"]["state"] == protocol.STATE_WORKING:
+             assert time.monotonic() < deadline
+@@ -114,18 +120,35 @@ def test_blocking_send_unchanged(monkeypatch):
+ 
+ 
+ def test_async_task_outlives_reply_timeout_and_subscriber_gets_result(monkeypatch):
+-    """G2: with A2A_REPLY_TIMEOUT=2 an async task whose agent replies at ~5 s ends COMPLETED, and a
+-    SubscribeToTask stream opened while it runs receives that final result."""
+-    monkeypatch.setenv("A2A_REPLY_TIMEOUT", "2")
+-    adapter, url, _ = _adapter(monkeypatch, delay=5.0, reply="LATE ANSWER")
++    """G2: with A2A_REPLY_TIMEOUT=1 an async task whose agent replies after two reply windows ends
++    COMPLETED, and a SubscribeToTask stream opened while it runs receives that final result. The
++    proof that the windows have passed: two blocking tasks sent after it, one after the other, have
++    failed with "did not reply in time"; only then does the agent reply. Waiters wake (and would
++    check a reply deadline) every keepalive period, here 0.25 s, so one window is not enough."""
++    import plugins.platforms.a2a.adapter as mod
++
++    monkeypatch.setenv("A2A_REPLY_TIMEOUT", "1")
++    monkeypatch.setattr(mod, "_SSE_KEEPALIVE", 0.25)
++    release = threading.Event()
++    adapter, url, _ = _adapter(monkeypatch, release, reply="LATE ANSWER")
+ 
+     def flow():
+         task = _send(url, "long job")
+-        events = _subscribe(url, task["id"])
+-        return task, events, _get_task(url, task["id"])
+-
+-    _task, events, got = _live(adapter, flow)
++        streamed: list = []
++        stream = threading.Thread(target=lambda: streamed.append(_subscribe(url, task["id"])), daemon=True)
++        stream.start()
++        wait_until(lambda: adapter.tasks._listeners.get(task["id"]), what="the SubscribeToTask stream to open")
++        timed_out = [_send(url, f"blocking job {i}", immediate=False) for i in range(2)]
++        release.set()
++        stream.join(20)
++        return timed_out, streamed, _get_task(url, task["id"])
++
++    timed_out, streamed, got = _live(adapter, flow)
++    for blocking in timed_out:
++        assert blocking["status"]["state"] == protocol.STATE_FAILED, blocking
++        assert protocol.extract_text(blocking["status"]["message"]) == "[agent did not reply in time]"
+     assert got["status"]["state"] == protocol.STATE_COMPLETED, got
++    [events] = streamed
+     states = [e["result"]["statusUpdate"]["status"]["state"] for e in events if "statusUpdate" in e.get("result", {})]
+     assert states[-1] == protocol.STATE_COMPLETED, events
+     artifacts = [e["result"]["artifactUpdate"] for e in events if "artifactUpdate" in e.get("result", {})]
+@@ -135,12 +158,14 @@ def test_async_task_outlives_reply_timeout_and_subscriber_gets_result(monkeypatc
+ def test_new_message_to_context_with_live_async_task_is_rejected_busy(monkeypatch):
+     """G3: while an async task runs on a context, a new message there is REJECTED as busy and never
+     reaches the agent; once it finishes the context is usable again."""
+-    adapter, url, seen = _adapter(monkeypatch, delay=2.0)
++    release = threading.Event()
++    adapter, url, seen = _adapter(monkeypatch, release)
+ 
+     def flow():
+         first = _send(url, "first")
+         busy = _send(url, "second", ctx=first["contextId"], immediate=False)
+         busy_async = _send(url, "third", ctx=first["contextId"])
++        release.set()  # "first" ends only after both were refused
+         deadline = time.monotonic() + 10
+         while _get_task(url, first["id"])["status"]["state"] == protocol.STATE_WORKING:
+             assert time.monotonic() < deadline
+@@ -168,9 +193,8 @@ def test_watchdog_fails_async_task_only_without_a_running_turn(monkeypatch):
+         task = _send(url, "never answered")
+         key = adapter._async_tasks[task["id"]][1] or "a2a-test-session"
+         adapter._async_tasks[task["id"]] = (task["contextId"], key, time.time())
+-        monkeypatch.setattr(mod, "_orphan_timeout", lambda: 0.0)
++        monkeypatch.setattr(mod, "_orphan_timeout", lambda: -1.0)  # its grace has already passed
+         adapter._active_sessions[key] = asyncio.Event()
+-        time.sleep(0.05)
+         assert adapter._fail_orphans_once() == []
+         assert _get_task(url, task["id"])["status"]["state"] == protocol.STATE_WORKING
+         del adapter._active_sessions[key]
+diff --git a/tests/plugins/test_a2a_async_cancel.py b/tests/plugins/test_a2a_async_cancel.py
+index e1e1950a7d..50a67e7ebc 100644
+--- a/tests/plugins/test_a2a_async_cancel.py
++++ b/tests/plugins/test_a2a_async_cancel.py
+@@ -10,6 +10,7 @@ import time
+ 
+ from plugins.platforms.a2a import follower, protocol
+ from tests.plugins.test_a2a_async import _adapter, _get_task, _live, _no_tokens, _rpc, _send
++from tests.waiting import wait_until
+ 
+ 
+ def _final(adapter, context_id: str, text: str, reply_to: str) -> None:
+@@ -25,8 +26,8 @@ def test_command_reply_on_context_with_live_task_leaves_it_working(monkeypatch):
+ 
+     def flow():
+         task = _send(url, "long job")
++        # Had the command reply completed the task, "REAL ANSWER" could not: the artifact checks it.
+         _final(adapter, task["contextId"], "Stopped.", reply_to="cmd-event-1")
+-        time.sleep(0.3)
+         after_command = _get_task(url, task["id"])
+         _final(adapter, task["contextId"], "REAL ANSWER", reply_to=task["id"])
+         deadline = time.monotonic() + 5
+@@ -61,7 +62,8 @@ def test_cancel_stops_the_turn_and_a_late_final_reply_delivers_nothing(monkeypat
+             assert time.monotonic() < deadline
+             time.sleep(0.05)
+         _final(adapter, task["contextId"], "LATE ANSWER", reply_to=task["id"])
+-        time.sleep(0.3)
++        # send() has returned; the task's waiter thread is the one thing left to record an outcome.
++        wait_until(lambda: task["id"] not in adapter._async_tasks, what="the task's waiter thread to finish")
+         return session_key, cancelled, _get_task(url, task["id"])
+ 
+     session_key, cancelled, got = _live(adapter, flow)
+diff --git a/tests/plugins/test_a2a_async_client.py b/tests/plugins/test_a2a_async_client.py
+index b50c34bb11..aed019cae0 100644
+--- a/tests/plugins/test_a2a_async_client.py
++++ b/tests/plugins/test_a2a_async_client.py
+@@ -15,6 +15,7 @@ from pathlib import Path
+ import pytest
+ 
+ from plugins.platforms.a2a import follower, protocol, tools
++from tests.waiting import wait_until
+ 
+ SESSION_KEY = "agent:main:telegram:dm:123"
+ 
+@@ -191,6 +192,15 @@ def test_stream_and_poll_both_see_completion_inject_once(monkeypatch, peer):
+     peer.state = protocol.STATE_COMPLETED
+     ctx = FakeCtx()
+     get_seen = threading.Event()
++    delivered: list[bool] = []  # what each _deliver call returned: the stream's and the poll's
++    deliver = follower.ResultFollower._deliver
++
++    def spy(self, rec, state, text):
++        ok = deliver(self, rec, state, text)
++        delivered.append(ok)
++        return ok
++
++    monkeypatch.setattr(follower.ResultFollower, "_deliver", spy)
+ 
+     def on_get():
+         get_seen.set()
+@@ -199,9 +209,8 @@ def test_stream_and_poll_both_see_completion_inject_once(monkeypatch, peer):
+     peer.on_get, peer.on_subscribe = on_get, lambda: get_seen.wait(5)
+     fol = _start(ctx)
+     fol.add(_record(peer))
+-    assert _until(lambda: ctx.calls)
+-    time.sleep(1.0)  # the poll's answer arrives meanwhile
+-    assert get_seen.is_set()
++    wait_until(lambda: len(delivered) == 2, what="the stream's and the poll's terminal answers")
++    assert get_seen.is_set() and sorted(delivered) == [False, True], delivered
+     assert len(ctx.calls) == 1, ctx.calls
+     call = ctx.calls[0]
+     assert call["session_key"] == SESSION_KEY and call["origin"] is None
+@@ -221,7 +230,7 @@ def test_refused_injection_keeps_record_and_retries_next_tick(monkeypatch, peer)
+     assert _until(lambda: path.exists() and json.loads(path.read_text()).get("attempts") == 1)
+     assert len(ctx.calls) == 1
+     assert _until(lambda: len(ctx.calls) == 2 and not path.exists())
+-    time.sleep(1.5)
++    fol.tick()  # a tick: a third delivery would land here
+     assert len(ctx.calls) == 2 and ctx.calls[0]["content"] == ctx.calls[1]["content"]
+     assert len(protocol.load_conversation("ctx-1")) == 1  # persisted once despite the retry
+ 
+@@ -231,15 +240,17 @@ def test_refused_injection_keeps_record_and_retries_next_tick(monkeypatch, peer)
+ def test_pending_record_delivered_once_after_follower_restart(monkeypatch, peer):
+     _config(monkeypatch, peer.url)
+     ctx = FakeCtx()
++    polled = threading.Event()
++    peer.on_get = polled.set
+     fol = _start(ctx)
+     fol.add(_record(peer))
+-    time.sleep(0.5)  # streams end while WORKING; resubscribe / polls find nothing yet
++    assert polled.wait(10)  # a GetTask was asked: the follower saw the task WORKING, delivered nothing
+     follower.stop_follower(fol)
+     assert _pending(_record(peer)).exists() and not ctx.calls
+     peer.state = protocol.STATE_COMPLETED
+-    _start(ctx)
++    restarted = _start(ctx)
+     assert _until(lambda: ctx.calls)
+-    time.sleep(1.0)
++    restarted.tick()  # a tick: a second delivery would land here
+     assert len(ctx.calls) == 1 and "FULL REPLY TEXT" in ctx.calls[0]["content"]
+     assert not _pending(_record(peer)).exists()
+ 
+@@ -248,9 +259,10 @@ def test_task_not_found_delivers_one_lost_result(monkeypatch, peer):
+     _config(monkeypatch, peer.url)
+     peer.not_found = True
+     ctx = FakeCtx()
+-    _start(ctx).add(_record(peer))
++    fol = _start(ctx)
++    fol.add(_record(peer))
+     assert _until(lambda: ctx.calls)
+-    time.sleep(1.0)
++    fol.tick()  # a tick: a second delivery would land here
+     assert len(ctx.calls) == 1
+     assert ctx.calls[0]["content"].startswith("[A2A result] peer=peer task=task-1 context=ctx-1 state=lost\n\n")
+     assert not _pending(_record(peer)).exists()
+@@ -266,15 +278,16 @@ def test_secondary_profile_uses_its_own_pending_dir_and_context(monkeypatch, pee
+     beta = tmp_path / "beta"
+     beta.mkdir()
+     ctx_default, ctx_beta = FakeCtx(), FakeCtx()
+-    _start(ctx_default)
+-    _start(ctx_beta, home=beta)
++    fol_default = _start(ctx_default)
++    fol_beta = _start(ctx_beta, home=beta)
+     out = _in_home(beta, lambda: _call({"wait": False}))
+     assert "Task task-1 accepted" in out, out
+     assert _pending(_called(peer), beta).exists()
+     assert not (_home() / "a2a_pending").exists()
+     release.set()
+     assert _until(lambda: ctx_beta.calls)
+-    time.sleep(0.5)
++    fol_default.tick()  # a tick of each follower in its own home: a second delivery would land here
++    _in_home(beta, fol_beta.tick)
+     assert len(ctx_beta.calls) == 1 and not ctx_default.calls
+     assert not _pending(_called(peer), beta).exists()
+     assert _in_home(beta, lambda: protocol.load_conversation("ctx-1"))[-1]["text"] == "FULL REPLY TEXT"
+@@ -327,7 +340,8 @@ def test_end_to_end_async_call_between_two_adapters(monkeypatch):
+     from plugins.platforms.a2a.adapter import A2AAdapter
+     from tests.plugins.test_a2a_async import _adapter, _free_port
+ 
+-    peer_adapter, peer_url, _seen = _adapter(monkeypatch, delay=3.0, reply="LATE ANSWER, IN FULL")
++    release = threading.Event()
++    peer_adapter, peer_url, _seen = _adapter(monkeypatch, release, reply="LATE ANSWER, IN FULL")
+     caller_port = _free_port()
+     monkeypatch.setenv("A2A_PORT", str(caller_port))
+     caller = A2AAdapter(PlatformConfig(enabled=True, extra={"port": caller_port}))
+@@ -340,6 +354,7 @@ def test_end_to_end_async_call_between_two_adapters(monkeypatch):
+         out = _call({})
+         assert time.monotonic() - t0 < 1.0, out
+         assert "accepted" in out and not ctx.calls
++        release.set()  # the peer's agent answers only once the call was accepted
+         assert _until(lambda: ctx.calls, timeout=20)
+         return out
+ 
+diff --git a/tests/plugins/test_a2a_task_tools.py b/tests/plugins/test_a2a_task_tools.py
+index e5dd354e3c..888cb00ff1 100644
+--- a/tests/plugins/test_a2a_task_tools.py
++++ b/tests/plugins/test_a2a_task_tools.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ import json
++import threading
+ import time
+ 
+ import pytest
+@@ -75,13 +76,15 @@ def test_get_cancel_list_against_a_live_peer(monkeypatch, tmp_path):
+ 
+ def test_cancel_of_a_finished_task_is_refused_and_the_result_still_arrives(monkeypatch):
+     """A cancel the peer refuses (task already terminal) clears the mark: the result is injected."""
+-    peer, peer_url, _seen = _adapter(monkeypatch, delay=0.3, reply="DONE ALREADY")
++    release = threading.Event()
++    peer, peer_url, _seen = _adapter(monkeypatch, release, reply="DONE ALREADY")
+     _config(monkeypatch, peer_url, is_async=True)
+     ctx = FakeCtx(results=[False])  # the first injection is refused, so the record stays pending
+ 
+     def flow():
+         fol = _start(ctx, poll_interval=60)  # no automatic retry: the test runs the next tick itself
+         assert "accepted" in _call({})
++        release.set()  # the peer's agent answers only once the call was accepted
+         [rec] = follower.list_records()
+         assert _until(lambda: len(ctx.calls) == 1, timeout=15)
+         out = tools.a2a_task_cancel({"task_id": rec["task_id"]})
+-- 
+2.47.3
+

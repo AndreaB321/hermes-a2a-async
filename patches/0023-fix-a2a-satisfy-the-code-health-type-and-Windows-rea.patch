@@ -1,0 +1,273 @@
+From c6b8bbfe7312ac67341d813f39a33a5e20f3d9f9 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:53:25 +0000
+Subject: [PATCH 23/30] fix(a2a): satisfy the code-health, type and
+ Windows-read checks in the plugin
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py  |  7 ++++---
+ plugins/platforms/a2a/ask.py      |  1 +
+ plugins/platforms/a2a/exchange.py |  4 +++-
+ plugins/platforms/a2a/follower.py | 19 ++++++++++---------
+ plugins/platforms/a2a/protocol.py | 13 ++++++++++++-
+ plugins/platforms/a2a/tools.py    | 31 ++++++++++++++++++++++---------
+ 6 files changed, 52 insertions(+), 23 deletions(-)
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 8196011391..1a35161880 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -981,7 +981,8 @@ class A2AAdapter(BasePlatformAdapter):
+                 self._async_contexts[context_id] = task_id
+         try:
+             asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
+-        except Exception as e:
++        except Exception as e:  # any failure to hand the task over is answered as a failed task
++            logger.exception("A2A: dispatching task %s failed", task_id)
+             msg = security.redact_outbound(f"Dispatch failed: {e}")
+             try:
+                 return self._end_task(rec, protocol.STATE_FAILED, msg, stored_reply=msg)
+@@ -1095,10 +1096,10 @@ class A2AAdapter(BasePlatformAdapter):
+                         text = updates.get(timeout=_SSE_KEEPALIVE if keepalive else max(0.0, deadline - time.time()))
+                     except queue.Empty:
+                         raise FuturesTimeout from None
+-                    if text is not None:
++                    if text is not None and emit is not None:
+                         try:
+                             emit(text)
+-                        except Exception:
++                        except (OSError, ValueError):  # the client's socket is closed or broken
+                             return (protocol.STATE_FAILED, "[client disconnected]")
+                     if time.time() >= deadline:
+                         return on_timeout
+diff --git a/plugins/platforms/a2a/ask.py b/plugins/platforms/a2a/ask.py
+index 31a2b6d8e6..4540319707 100644
+--- a/plugins/platforms/a2a/ask.py
++++ b/plugins/platforms/a2a/ask.py
+@@ -97,6 +97,7 @@ def ask_session(runner: Any, source: Any, session_key: str, question: str,
+                                                  timeout=timeout, on_fork=stop.set_fork,
+                                                  should_stop=stop.stopped.is_set) or "")
+         except BaseException as e:  # the waiter reports it; nothing escapes the thread
++            logger.debug("A2A: side question thread failed", exc_info=True)
+             done.set_exception(e)
+ 
+     threading.Thread(target=lambda: scope.run(body), name="a2a-ask", daemon=True).start()
+diff --git a/plugins/platforms/a2a/exchange.py b/plugins/platforms/a2a/exchange.py
+index 939df81f6d..f54b220398 100644
+--- a/plugins/platforms/a2a/exchange.py
++++ b/plugins/platforms/a2a/exchange.py
+@@ -322,7 +322,9 @@ def import_part(part: dict, context_id: str, dest_dir: Path, prefix: str = "") -
+     url = urllib.parse.urlsplit(str(part.get("url") or ""))
+     if url.scheme != "file" or url.netloc not in ("", "localhost"):
+         raise FileRefused("not a local file:// URI")
+-    meta = part.get("metadata") if isinstance(part.get("metadata"), dict) else {}
++    meta = part.get("metadata")
++    if not isinstance(meta, dict):
++        meta = {}
+     size, sha = meta.get("size"), str(meta.get("sha256") or "")
+     if not isinstance(size, int) or isinstance(size, bool) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+         raise FileRefused("size or sha256 missing")
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index c9e57d5eb7..18a260d18a 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -279,7 +279,8 @@ class ResultFollower:
+         """A new async call (tool thread): write its record, then follow it at once. The peer just
+         answered this SendMessage, so a delivered task of the same key is an old one: its tombstones
+         and delivered mark go, or the new result would never be delivered."""
+-        rec, key = {**rec, "attempts": 0}, _key(rec)
++        fresh: dict[str, Any] = {**rec, "attempts": 0}
++        key = _key(rec)
+         with self._lock:
+             self._delivered.discard(key)
+             for name in (f"{key}.json", _legacy_name(rec["task_id"])):
+@@ -287,8 +288,8 @@ class ResultFollower:
+                 if (old := _read(tomb)) is not None and _key(old) == key:
+                     with contextlib.suppress(FileNotFoundError):
+                         tomb.unlink()
+-            self._write(rec)
+-        self._track(rec)
++            self._write(fresh)
++        self._track(fresh)
+ 
+     def _track(self, rec: dict) -> None:
+         key = _key(rec)
+@@ -313,7 +314,7 @@ class ResultFollower:
+                         path.unlink()
+                     continue
+                 try:
+-                    rec = json.loads(path.read_text(encoding="utf-8"))
++                    rec = json.loads(path.read_text(encoding="utf-8-sig"))
+                     if not isinstance(rec, dict) or not rec.get("task_id") or not rec.get("rpc_url"):
+                         raise ValueError("not a pending record")
+                 except FileNotFoundError:
+@@ -360,8 +361,8 @@ class ResultFollower:
+         body = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "GetTask", "params": params}
+         try:
+             resp = tools._http_post_json(rec["rpc_url"], body, headers, 30)
+-        except Exception as e:
+-            logger.debug("A2A: GetTask %s at %s failed: %s", rec["task_id"], rec["rpc_url"], e)
++        except Exception as e:  # a poll must never kill the follower thread
++            logger.debug("A2A: GetTask %s at %s failed: %s", rec["task_id"], rec["rpc_url"], e, exc_info=True)
+             return self._unreachable(rec)
+         if not isinstance(resp, dict):  # JSON null, a list...: not a JSON-RPC answer
+             logger.debug("A2A: GetTask %s at %s answered %s", rec["task_id"], rec["rpc_url"], type(resp).__name__)
+@@ -427,8 +428,8 @@ class ResultFollower:
+                         continue
+                     if (outcome := self._stream_event(json.loads(line[5:].strip() or "{}"), artifacts)) is not None:
+                         return self._with_files(rec, outcome, artifacts)
+-        except Exception as e:
+-            logger.debug("A2A: SubscribeToTask %s at %s ended: %s", rec["task_id"], rec["rpc_url"], e)
++        except Exception as e:  # a stream ends however it breaks; the poll takes over
++            logger.debug("A2A: SubscribeToTask %s at %s ended: %s", rec["task_id"], rec["rpc_url"], e, exc_info=True)
+         return None
+ 
+     def _with_files(self, rec: dict, outcome: tuple[str, str], artifacts: list) -> tuple[str, str]:
+@@ -650,7 +651,7 @@ def _endpoint_moved(rec: dict, peer: Optional[dict]) -> bool:
+ 
+ def _read(path: Path) -> Optional[dict]:
+     with contextlib.suppress(OSError, ValueError):
+-        rec = json.loads(path.read_text(encoding="utf-8"))
++        rec = json.loads(path.read_text(encoding="utf-8-sig"))
+         if isinstance(rec, dict) and rec.get("task_id"):
+             return rec
+     return None
+diff --git a/plugins/platforms/a2a/protocol.py b/plugins/platforms/a2a/protocol.py
+index 4155bbf27e..ae7eba44e9 100644
+--- a/plugins/platforms/a2a/protocol.py
++++ b/plugins/platforms/a2a/protocol.py
+@@ -5,6 +5,7 @@ Stdlib only. ``extract_text`` stays tolerant of v0.3 peers."""
+ 
+ from __future__ import annotations
+ 
++import builtins
+ import hashlib
+ import json
+ import os
+@@ -294,6 +295,16 @@ class Metrics:
+     """Counters for A2A operations (module singleton ``metrics`` shared by the inbound adapter
+     and outbound tools; not persisted)."""
+ 
++    inbound_total: int  # the counters are set in __init__ from _COUNTERS
++    outbound_total: int
++    streams_started: int
++    push_sent: int
++    push_failed: int
++    tasks_completed: int
++    tasks_failed: int
++    anti_loop_triggers: int
++    rate_limit_triggers: int
++
+     _COUNTERS = ("inbound_total", "outbound_total", "streams_started", "push_sent", "push_failed",
+                  "tasks_completed", "tasks_failed", "anti_loop_triggers", "rate_limit_triggers")
+ 
+@@ -434,7 +445,7 @@ class TaskStore:
+         with self._lock:
+             return dict(rec) if (rec := self._scoped(task_id, agent_slug, tenant, owner)) else None
+ 
+-    def complete(self, task_id: str, state: str, reply: str = "", files: Optional[list[dict]] = None) -> Optional[dict]:
++    def complete(self, task_id: str, state: str, reply: str = "", files: Optional[builtins.list[dict]] = None) -> Optional[dict]:
+         """Transition a task to a terminal state. Idempotent. ``files``: its result file Parts."""
+         with self._lock:
+             rec = self._tasks.get(task_id)
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 46950ac9fc..4dc40499a8 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -5,6 +5,7 @@ capabilities}}``. Stdlib urllib; wire format is A2A v1.0 ``SendMessage`` (v0.3 r
+ from __future__ import annotations
+ 
+ import contextlib
++import http.client
+ import json
+ import os
+ import logging
+@@ -147,7 +148,7 @@ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
+     try:
+         card = _fetch_card(base_url, _auth_header(peer.get("auth", {}) or {}),
+                            min(int(peer.get("timeout", _DEFAULT_TIMEOUT)), 30))
+-    except Exception:
++    except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
+         card = None
+     # A required signature must also block calls when fetching the Agent Card fails:
+     # the configured base URL is not an authenticated fallback.
+@@ -272,7 +273,8 @@ def a2a_call(args: dict, **_: Any) -> str:
+     try:
+         payload, ctx, rpc_url, rpc_id, tenant = _post_send_message(
+             agent, peer, message, context_id, configuration={"returnImmediately": True}, files=files)
+-    except Exception as e:
++    except Exception as e:  # tool boundary: the model gets the error text
++        logger.debug("A2A: call to %s failed", agent, exc_info=True)
+         return _call_error(agent, e)
+     task_id = str(payload.get("id") or "") if isinstance(payload, dict) else ""
+     state = _follower._norm_state(((payload.get("status") or {}) if isinstance(payload, dict) else {}).get("state"))
+@@ -321,7 +323,8 @@ def _call_blocking(agent: str, peer: dict, message: str, context_id: str, note:
+                    files: Optional[list[exchange.Outbound]] = None) -> str:
+     try:
+         reply, reply_ctx, state = _send_task(agent, peer, message, context_id, files=files)
+-    except Exception as e:
++    except Exception as e:  # tool boundary: the model gets the error text
++        logger.debug("A2A: call to %s failed", agent, exc_info=True)
+         return _call_error(agent, e)
+     return _format_reply(agent, reply, reply_ctx, state, note=note)
+ 
+@@ -475,11 +478,14 @@ def a2a_task_get(args: dict, **_: Any) -> str:
+         return error
+     try:
+         resp = _task_rpc("GetTask", target)
+-    except Exception as e:
++    except Exception as e:  # tool boundary: the model gets the error text
++        logger.debug("A2A: GetTask on %s failed", target["peer"], exc_info=True)
+         return _call_error(target["peer"], e)
+     if "error" in resp:
+         return f"Error: peer '{target['peer']}' answered GetTask with:\n{_peer_error(target, (resp['error'] or {}).get('message', resp['error']))}"
+-    task = resp.get("result") if isinstance(resp.get("result"), dict) else {}
++    task = resp.get("result")
++    if not isinstance(task, dict):
++        task = {}
+     state = _follower._norm_state((task.get("status") or {}).get("state"))
+     if target["pending"]:
+         _follower.update_record(target, state=state)
+@@ -498,7 +504,9 @@ def a2a_task_get(args: dict, **_: Any) -> str:
+ def _delivered_result(rec: dict) -> str:
+     """a2a_task_get of a task whose '[A2A result]' was already handed to the session: the kept text."""
+     import time as _time
+-    result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
++    result = rec.get("result")
++    if not isinstance(result, dict):
++        result = {}
+     state, text = str(result.get("state") or ""), str(result.get("text") or "")
+     when = _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(float(rec.get("delivered_at") or 0)))
+     body = (security.frame_peer_reply(rec.get("peer", "?"), rec["task_id"], text) if text and state != "lost"
+@@ -517,11 +525,15 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
+     # Marked before the request, so the follower cannot inject the CANCELED result in between.
+     if target["pending"]:
+         _follower.update_record(target, caller_cancelled=True)
++    resp: dict[str, Any]
+     try:
+         resp = _task_rpc("CancelTask", target)
+-    except Exception as e:
++    except Exception as e:  # tool boundary: the model gets the error text
++        logger.debug("A2A: CancelTask on %s failed", target["peer"], exc_info=True)
+         resp = {"error": {"message": _call_error(target["peer"], e)}}
+-    task = resp.get("result") if isinstance(resp.get("result"), dict) else {}
++    task = resp.get("result")
++    if not isinstance(task, dict):
++        task = {}
+     state = _follower._norm_state((task.get("status") or {}).get("state"))
+     if state != protocol.STATE_CANCELED:
+         if target["pending"]:
+@@ -549,7 +561,8 @@ def a2a_ask(args: dict, **_: Any) -> str:
+         return error
+     try:
+         resp = _task_rpc(_ASK_METHOD, target, {"question": question}, max_timeout=_ASK_WAIT)
+-    except Exception as e:
++    except Exception as e:  # tool boundary: the model gets the error text
++        logger.debug("A2A: %s on %s failed", _ASK_METHOD, target["peer"], exc_info=True)
+         return _call_error(target["peer"], e)
+     if "error" in resp:
+         err = resp["error"] if isinstance(resp["error"], dict) else {"message": resp["error"]}
+-- 
+2.47.3
+

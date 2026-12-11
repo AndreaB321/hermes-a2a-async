@@ -41,7 +41,7 @@ def test_check_outbound_refuses_a_symlink_and_accepts_a_plain_file(tmp_path):
     link.symlink_to(secret)
     with pytest.raises(ValueError, match=re.escape(f"symlink not allowed: {link}")):
         exchange.check_outbound([str(link)])
-    assert exchange.check_outbound([str(plain)]) == [exchange.Outbound(str(plain), 5)]
+    assert [(o.path, o.size) for o in exchange.check_outbound([str(plain)])] == [(os.path.realpath(plain), 5)]
 
 
 def test_staging_refuses_a_file_swapped_after_the_check(tmp_path):

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import threading
 import time
 
 import pytest
@@ -47,18 +48,22 @@ class FakeRunner:
 
 @pytest.fixture
 def side_answers(monkeypatch):
-    """Mocked ``answer_side_question``: records its inputs, answers (after ``delay``) with ``answer``."""
+    """Mocked ``answer_side_question``: records its inputs, answers with ``answer``. With ``hold`` set it
+    answers only once the fixture's teardown releases it (a side question that outlasts any timeout)."""
     seen: list = []
-    cfg = {"answer": "Halfway: 3 of 5 done. Mail ops@example.com", "delay": 0.0}
+    cfg = {"answer": "Halfway: 3 of 5 done. Mail ops@example.com", "hold": False}
+    release = threading.Event()
 
     def fake(question, history, *, parent_agent=None, main_runtime=None, timeout=None, **_):
         seen.append({"question": question, "history": list(history), "parent": parent_agent,
                      "runtime": main_runtime, "timeout": timeout})
-        time.sleep(cfg["delay"])
+        if cfg["hold"]:
+            release.wait(timeout=10)
         return cfg["answer"]
 
     monkeypatch.setattr("agent.side_question.answer_side_question", fake)
-    return seen, cfg
+    yield seen, cfg
+    release.set()
 
 
 def _peer(monkeypatch, runner=None, **kw):
@@ -149,7 +154,7 @@ def test_snapshot_is_the_deduplicated_union_of_transcript_and_live_messages():
 def test_ask_on_a_finished_task_is_refused_with_its_state(monkeypatch, side_answers):
     """G2: a finished task -> "task not running" with its state; nothing is asked."""
     seen, _cfg = side_answers
-    peer, url = _peer(monkeypatch, FakeRunner(), delay=0.1, reply="DONE")
+    peer, url = _peer(monkeypatch, FakeRunner(), reply="DONE")
 
     def flow():
         task = _send(url, "quick job")
@@ -188,7 +193,7 @@ def test_ask_without_the_runner_helpers_is_a_clear_error(monkeypatch, side_answe
 
 def test_ask_gives_up_after_the_timeout(monkeypatch, side_answers):
     _seen, cfg = side_answers
-    cfg["delay"] = 3.0
+    cfg["hold"] = True
     monkeypatch.setattr(ask, "ASK_TIMEOUT", 0.5)
     peer, url = _peer(monkeypatch, FakeRunner(), reply=None)
 

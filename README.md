@@ -36,7 +36,7 @@ same host.
 | **Status and progress** | `a2a_task_get`, `a2a_task_list`. The agent's interim text becomes the task's progress. |
 | **Cancel** | `a2a_task_cancel` stops the running turn the same way `/stop` does. Command replies no longer complete a task. |
 | **Side question** | `a2a_ask` asks a busy agent about its running task without disturbing it. It uses the Hermes extension method `hermes/askTask`, built on core's `/btw` side-question engine, and the question carries the task's own request and progress. |
-| **Files (same host only)** | `a2a_call(files=[...])`. Files are copied into `<root>/a2a_exchange/<context>/` after a check of each path (regular file, last component not a symlink, at most 10 files of 100 MB); the receiver checks path, symlinks, size and sha256. There is no restriction on which directories a file may be sent from. The peer returns files with `[A2A_FILE] <path>` from the task's own context folder. They arrive in `<caller home>/a2a_files/<context>/`. File transfer with remote peers is refused. Exchange files are cleaned up after 7 days. |
+| **Files (same host only)** | `a2a_call(files=[...])`. Files are copied into `<root>/a2a_exchange/<context>/` after a check of each path (regular file, last component not a symlink, at most 10 files of 100 MB); the receiver checks path, symlinks, size and sha256. A guard refuses protected files before anything is copied: credential stores (`.env`, `auth.json`, `config.yaml`, `~/.ssh`, `~/.netrc` and the like, in the user's home and in every Hermes home), system paths, files with more than one hard link, and everything inside a Hermes home except its work areas (`workspace/`, `home/`, `cache/`, `a2a_files/`, `a2a_exchange/` and the media cache folders), so `SOUL.md`, memories, skills, logs and config backups cannot be sent. The decision is made on the opened file, one protected file refuses the whole call, and every refusal is written to `a2a_audit.jsonl`. The guard cannot be switched off. The peer returns files with `[A2A_FILE] <path>` from the task's own context folder. They arrive in `<caller home>/a2a_files/<context>/`. File transfer with remote peers is refused. Exchange files are cleaned up after 7 days. |
 | **Safety** | Peer text injected into a session is framed as untrusted and its delimiters are neutralised, also in variant spellings. Peer-chosen states and ids are shown only as known states and safe labels. An async call made from inside an A2A task, or from a session that cannot be woken later, runs blocking. Returned files can only come from the task's own folder. Remote peers can send no files. |
 
 Full design: `plugin/a2a/README.md` and `plugin/a2a/DESIGN.md`.
@@ -70,7 +70,7 @@ over A2A.
 
 ## Compatibility and plans
 
-- **Tested with** hermes-agent `8a257b680e` (the commit in `BASE_COMMIT`), `7e0c21cc20` and `19ff1bea80`. Other
+- **Tested with** hermes-agent `8a257b680e` (the commit in `BASE_COMMIT`), `7e0c21cc20`, `19ff1bea80` and `28e99c8c` (tests only). Other
   versions are not covered.
 - **It replaces the bundled plugin** in every profile where it is installed, and it calls two private functions
   of the Hermes gateway for the side question (`a2a_ask`). Hermes Agent changes quickly, so check after every
