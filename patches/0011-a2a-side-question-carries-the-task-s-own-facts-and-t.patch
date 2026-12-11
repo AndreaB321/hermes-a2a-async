@@ -1,0 +1,176 @@
+From 6222bc79d1ea808b0c75d658626e14290020e4e0 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:16:39 +0000
+Subject: [PATCH 11/13] a2a: side question carries the task's own facts and the
+ union of transcript and live messages
+
+During a session's first turn neither the live agent nor the stored transcript holds the
+in-flight user message, so hermes/askTask answered 'no main request yet'. The adapter now puts
+the task's request, state, latest progress and age before the question.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py | 18 ++++++++++++++-
+ plugins/platforms/a2a/ask.py     | 32 ++++++++++++++++++---------
+ tests/plugins/test_a2a_ask.py    | 38 +++++++++++++++++++++++++++++++-
+ 3 files changed, 75 insertions(+), 13 deletions(-)
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index b0833c31b1..33d348ffbe 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -1137,11 +1137,27 @@ class A2AAdapter(BasePlatformAdapter):
+                                    user_id=peer, user_name=peer)
+         try:
+             answer = ask.ask_session(getattr(self, "gateway_runner", None), source, entry[1],
+-                                     security.wrap_inbound(peer, question), self._scope_ctx.copy())
++                                     security.wrap_inbound(peer, question), self._scope_ctx.copy(),
++                                     facts=self._task_facts(rec))
+         except ask.AskUnavailable as e:
+             return _err(req_id, protocol.ERR_ASK_UNAVAILABLE, security.redact_outbound(str(e)))
+         return _ok(req_id, {"answer": security.redact_outbound(answer)})
+ 
++    @staticmethod
++    def _task_facts(rec: dict) -> str:
++        """The task's own facts for a side question: its request (first user line of the conversation
++        log with its id), state, latest progress and age. The live agent's snapshot may lack the turn in
++        flight (first turn of a session), so the answer must not depend on it."""
++        request = next((m.get("text", "") for m in protocol.load_conversation(rec["context_id"], limit=10000)
++                        if m.get("role") == "user" and m.get("task_id") == rec["task_id"]), "")
++        lines = ["[Facts about the task this question is about, from the A2A adapter]",
++                 f"Task request: {request[:2000] or '(not recorded)'}",
++                 f"Task state: {rec['state']}"]
++        if rec.get("progress"):
++            lines.append(f"Latest progress: {rec['progress'][:1000]}")
++        lines.append(f"Running for: {max(0, int(time.time() - rec.get('created_at', time.time())))} s")
++        return "\n".join(lines)
++
+     def _stop_turn(self, task_id: str, context_id: str, session_key: str, peer: str = "") -> bool:
+         """Stop the agent turn of a running task (blocking or return-immediately) as ``/stop`` does: the runner's
+         interrupt (hard-interrupts the agent thread's tool loop, invalidates the run, frees the slot),
+diff --git a/plugins/platforms/a2a/ask.py b/plugins/platforms/a2a/ask.py
+index 34c6a243ea..31a2b6d8e6 100644
+--- a/plugins/platforms/a2a/ask.py
++++ b/plugins/platforms/a2a/ask.py
+@@ -24,22 +24,31 @@ class AskUnavailable(RuntimeError):
+     """The side question cannot be answered here (no runner, no provider, timeout, failure)."""
+ 
+ 
+-def session_inputs(runner: Any, source: Any, session_key: str) -> tuple[list, Any, dict]:
++def _union(stored: list, live: list) -> list:
++    """The stored transcript, then the live agent's messages it does not already hold. In the first
++    turn of a session neither side has the whole conversation; later turns overlap."""
++    seen = {(m.get("role"), str(m.get("content"))) for m in stored if isinstance(m, dict)}
++    extra = [m for m in live if not (isinstance(m, dict) and (m.get("role"), str(m.get("content"))) in seen)]
++    return stored + extra
++
++
++def session_inputs(runner: Any, source: Any, session_key: str, allow_empty: bool = False) -> tuple[list, Any, dict]:
+     """(history snapshot, live agent or None, main_runtime) of ``session_key``: the inputs /btw
+-    gives ``answer_side_question``. The live agent's in-turn messages are the snapshot when it has
+-    them (the running task's own steps); otherwise the session's stored transcript."""
++    gives ``answer_side_question``. The snapshot is the union of the session's stored transcript and
++    the live agent's in-turn messages (the running task's own steps), without duplicates.
++    ``allow_empty``: the caller supplies the task's facts, so an empty snapshot is not an error."""
+     missing = [m for m in RUNNER_METHODS if not callable(getattr(runner, m, None))]
+     if runner is None or missing:
+         raise AskUnavailable("side questions are unavailable: this gateway does not expose "
+                              + (", ".join(missing) if runner is not None else "its runner to the A2A adapter"))
+     model, rt = runner._resolve_session_agent_runtime(source=source, record_notice=False)
+     parent = runner._cached_agent_for(session_key)
+-    history = list(getattr(parent, "_session_messages", None) or [])
++    live = list(getattr(parent, "_session_messages", None) or [])
+     store = getattr(runner, "session_store", None)
+     session_id = getattr(parent, "session_id", None) or (store.peek_session_id(session_key) if store else None)
+-    if not history and store is not None and session_id:
+-        history = list(store.load_transcript(session_id) or [])
+-    if not history:
++    stored = list(store.load_transcript(session_id) or []) if store is not None and session_id else []
++    history = _union(stored, live)
++    if not history and not allow_empty:
+         raise AskUnavailable("the task's session has no conversation to answer from yet")
+     if not (rt or {}).get("api_key"):
+         raise AskUnavailable("no model provider is configured for side questions")
+@@ -72,9 +81,10 @@ class _Stop:
+ 
+ 
+ def ask_session(runner: Any, source: Any, session_key: str, question: str,
+-                scope: contextvars.Context, timeout: float | None = None) -> str:
++                scope: contextvars.Context, timeout: float | None = None, facts: str = "") -> str:
+     """Answer ``question`` (already framed) about ``session_key``'s conversation within ``timeout``
+-    seconds, run in ``scope`` (the adapter's profile). Raises ``AskUnavailable``."""
++    seconds, run in ``scope`` (the adapter's profile). ``facts``: the task's own facts, put before the
++    question so the answer does not depend on the snapshot holding the turn in flight. Raises ``AskUnavailable``."""
+     timeout = ASK_TIMEOUT if timeout is None else timeout
+     done: Future = Future()
+     stop = _Stop()
+@@ -82,8 +92,8 @@ def ask_session(runner: Any, source: Any, session_key: str, question: str,
+     def body() -> None:
+         try:
+             from agent.side_question import answer_side_question
+-            history, parent, runtime = session_inputs(runner, source, session_key)
+-            done.set_result(answer_side_question(question, history, parent_agent=parent, main_runtime=runtime,
++            history, parent, runtime = session_inputs(runner, source, session_key, allow_empty=bool(facts))
++            done.set_result(answer_side_question(f"{facts}\n\n{question}" if facts else question, history, parent_agent=parent, main_runtime=runtime,
+                                                  timeout=timeout, on_fork=stop.set_fork,
+                                                  should_stop=stop.stopped.is_set) or "")
+         except BaseException as e:  # the waiter reports it; nothing escapes the thread
+diff --git a/tests/plugins/test_a2a_ask.py b/tests/plugins/test_a2a_ask.py
+index b15d7f3772..b412bbb777 100644
+--- a/tests/plugins/test_a2a_ask.py
++++ b/tests/plugins/test_a2a_ask.py
+@@ -99,7 +99,8 @@ def test_ask_answers_while_the_task_keeps_running(monkeypatch, side_answers):
+     assert "ops@example.com" not in out and "[redacted-email]" in out  # answer redacted outbound
+     assert elapsed < ask.ASK_TIMEOUT
+     [call] = seen
+-    assert call["question"] == security.wrap_inbound("ip:127.0.0.1", "How far are you?")  # framed like inbound text
++    assert call["question"].endswith(security.wrap_inbound("ip:127.0.0.1", "How far are you?"))  # framed like inbound text
++    assert "Task request: long job" in call["question"]
+     assert call["history"] == LIVE_HISTORY and isinstance(call["parent"], FakeAgent)
+     assert call["runtime"]["model"] == "model-x" and call["runtime"]["api_key"] == "k"
+     assert call["runtime"]["session_id"] == "sess-1" and call["timeout"] == ask.ASK_TIMEOUT
+@@ -110,6 +111,41 @@ def test_ask_answers_while_the_task_keeps_running(monkeypatch, side_answers):
+     assert protocol.extract_text(got["artifacts"][0]) == "REAL ANSWER"
+ 
+ 
++def test_ask_carries_the_tasks_own_facts_when_the_snapshots_lack_the_turn(monkeypatch, side_answers):
++    """First turn of a session: neither the live agent nor the transcript holds the in-flight turn. The
++    text given to the side-question function still has the task's request, state and latest progress."""
++    seen, _cfg = side_answers
++    runner = FakeRunner()
++    peer, url = _peer(monkeypatch, runner, reply=None)
++
++    class EmptyAgent(FakeAgent):
++        _session_messages = [{"role": "assistant", "content": "starting"}]
++
++    runner._cached_agent_for = lambda session_key, **_: EmptyAgent()
++    runner.session_store = type("S", (), {"peek_session_id": lambda self, k: "sess-1",
++                                          "load_transcript": lambda self, sid: []})()
++
++    def flow():
++        task = _send(url, "run the backup check")
++        peer.tasks.set_progress(task["id"], "step 2 of 3")
++        out = _ask(task["id"], "what are you doing now?")
++        _final(peer, task["contextId"], "done", reply_to=task["id"])
++        return out
++
++    out = _live(peer, flow)
++    assert "side answer" in out
++    [call] = seen
++    assert "run the backup check" in call["question"] and "step 2 of 3" in call["question"]
++    assert call["question"].endswith(security.wrap_inbound("ip:127.0.0.1", "what are you doing now?"))
++    assert not any(m.get("role") == "user" for m in call["history"])
++
++
++def test_snapshot_is_the_deduplicated_union_of_transcript_and_live_messages():
++    stored = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]
++    live = [{"role": "assistant", "content": "b"}, {"role": "assistant", "content": "c"}]
++    assert ask._union(stored, live) == stored + [{"role": "assistant", "content": "c"}]
++
++
+ def test_ask_on_a_finished_task_is_refused_with_its_state(monkeypatch, side_answers):
+     """G2: a finished task -> "task not running" with its state; nothing is asked."""
+     seen, _cfg = side_answers
+-- 
+2.47.3
+

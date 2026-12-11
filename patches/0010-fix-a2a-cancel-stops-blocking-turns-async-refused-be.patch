@@ -1,0 +1,347 @@
+From aa431e84bda4b09423d4d7e04d13e1cbf9fcddc9 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:06:10 +0000
+Subject: [PATCH 10/13] fix(a2a): cancel stops blocking turns, async refused
+ beside blocking, no files for remote callers, progress per profile
+
+- cancel of a blocking task stops its turn via _task_sessions (_stop_turn takes context_id, session_key)
+- an async request is refused as busy while a blocking task runs on its context
+- file:// parts are refused for non-loopback callers; raw parts stay a text note
+- on_interim_message feeds only the adapter of the turn's profile
+- INFO diagnostics for async session keys and orphaned async tasks
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py       |  69 ++++++++++-----
+ tests/plugins/test_a2a_review_fixes.py | 118 +++++++++++++++++++++++++
+ 2 files changed, 164 insertions(+), 23 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_review_fixes.py
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 1c057e1e9c..b0833c31b1 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -9,6 +9,7 @@ import asyncio
+ import contextlib
+ import contextvars
+ import hashlib
++import ipaddress
+ import json
+ import logging
+ import os
+@@ -67,8 +68,10 @@ def on_interim_message(text: str = "", **_: Any) -> None:
+     if not isinstance(text, str) or bound_session_env("HERMES_SESSION_PLATFORM") != "a2a":
+         return
+     if context_id := bound_session_env("HERMES_SESSION_CHAT_ID"):
++        profile = bound_session_env("HERMES_SESSION_PROFILE") or "default"
+         for adapter in list(_live_adapters):
+-            adapter.note_progress(context_id, text)
++            if adapter._active_profile == profile:  # one adapter per served profile: only the turn's own
++                adapter.note_progress(context_id, text)
+ 
+ # (adapter handler, v1.0 PascalCase method per §5.3/§9.4, *legacy slash aliases still accepted)
+ _METHOD_TABLE = (
+@@ -137,6 +140,14 @@ def _join_url(base: str, prefix: str) -> str:
+     return urllib.parse.urljoin(base, prefix + "/") if prefix else base
+ 
+ 
++def _is_loopback_ip(ip: str) -> bool:
++    """127.0.0.0/8 or ::1; anything else, an empty or unparsable address included, is remote."""
++    try:
++        return ipaddress.ip_address(ip).is_loopback
++    except ValueError:
++        return False
++
++
+ def _active_profile_name() -> str:
+     try:
+         from hermes_cli.profiles import get_active_profile_name
+@@ -334,9 +345,10 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
+         # Messages read and write this profile's conversation logs; this thread carries no profile scope.
+         scope = adapter._scope_ctx.copy()
+         if handler_name == "_rpc_message_send":
+-            self._json(200, scope.run(adapter._rpc_message_send, req_id, params, identity, agent=agent, v1_response=is_v1))
++            self._json(200, scope.run(adapter._rpc_message_send, req_id, params, identity, agent=agent, v1_response=is_v1,
++                                                   client_ip=self._client_ip()))
+         elif handler_name == "_rpc_message_stream":
+-            scope.run(adapter._rpc_message_stream, self, req_id, params, identity, agent=agent)
++            scope.run(adapter._rpc_message_stream, self, req_id, params, identity, agent=agent, client_ip=self._client_ip())
+         elif handler_name == "_rpc_tasks_subscribe":
+             adapter._rpc_tasks_subscribe(self, req_id, params, agent=agent, peer=identity)
+         else:  # plain JSON task / push-config queries, scoped to the caller's own tasks
+@@ -494,6 +506,8 @@ class A2AAdapter(BasePlatformAdapter):
+             if (time.time() - started > timeout and session_key and not self._session_running(session_key)
+                     and self._resolve_task(tid, protocol.STATE_FAILED, "[task orphaned — no turn running for its context]")):
+                 logger.warning("A2A: async task %s orphaned (no running turn for %s)", tid, session_key)
++                logger.info("A2A: async task %s orphaned: session key %r, in _active_sessions: %s, in _pending_messages: %s",
++                            tid, session_key, session_key in self._active_sessions, session_key in self._pending_messages)
+                 failed.append(tid)
+         return failed
+ 
+@@ -704,9 +718,12 @@ class A2AAdapter(BasePlatformAdapter):
+         return lambda text: self._sse_write(handler, protocol.sse_data(
+             protocol.status_update(task_id, context_id, protocol.STATE_WORKING, text), req_id))
+ 
+-    def _context_busy(self, context_id: str) -> Optional[str]:
++    def _context_busy(self, context_id: str, async_mode: bool = False) -> Optional[str]:
++        """An async task owns its context until it ends. An async request is also refused while a
++        blocking task runs there; a blocking request then steers it as a follow-up."""
+         with self._pending_lock:
+-            return _CONTEXT_BUSY if context_id in self._async_contexts else None
++            busy = context_id in self._async_contexts or (async_mode and bool(self._pending_order.get(context_id)))
++            return _CONTEXT_BUSY if busy else None
+ 
+     def _release_async(self, task_id: str) -> None:
+         with self._pending_lock:
+@@ -743,12 +760,14 @@ class A2AAdapter(BasePlatformAdapter):
+         return protocol.build_task(rec["task_id"], rec["context_id"], state, text, created_at=rec["created_iso"]), None
+ 
+     def _prepare_task(self, params: dict, peer: str, agent: Optional[dict] = None,
+-                      async_mode: bool = False) -> tuple[Optional[dict], Optional[dict]]:
++                      async_mode: bool = False, client_ip: str = "") -> tuple[Optional[dict], Optional[dict]]:
+         """Validate, register, and dispatch an inbound message (HTTP worker thread). Returns
+         (terminal_task, None) when it ends immediately, else (None, pending) with the future to wait on.
+-        ``async_mode`` (local agent only): a waiter thread records the reply; the context is busy until then."""
++        ``async_mode`` (local agent only): a waiter thread records the reply; the context is busy until then.
++        ``client_ip``: the caller's address; files are exchanged only with a loopback caller (unknown = remote)."""
+         agent = agent or self._agents[""]
+-        text = protocol.extract_text(params, skip_raw=True)
++        remote = not _is_loopback_ip(client_ip)
++        text = protocol.extract_text(params, skip_raw=not remote)
+         has_files = bool(exchange.file_parts(params) or exchange.raw_parts(params))
+         forwarded = not agent.get("local", True)
+         message_id = protocol.extract_message_id(params) if forwarded else ""
+@@ -766,7 +785,7 @@ class A2AAdapter(BasePlatformAdapter):
+         refusal = ("Empty task — nothing to do." if not text and not has_files
+                    else _UNSAFE_CONTEXT_ID if not protocol.is_file_safe_context_id(context_id)
+                    else self._claim_context(context_id, owner, record=bool(self._security_context.peer_tokens))
+-                   or self._context_busy(context_id))
++                   or self._context_busy(context_id, async_mode))
+         if refusal:
+             rec = self.tasks.create(protocol.new_task_id(), context_id, peer, *self._scope_for_agent(agent), owner=owner)
+             return self._end_task(rec, protocol.STATE_REJECTED, refusal)
+@@ -790,7 +809,7 @@ class A2AAdapter(BasePlatformAdapter):
+             logger.warning("A2A: anti-loop triggered for context %s (turn %d > %d)", context_id, turn, max_turns)
+             return self._end_task(rec, protocol.STATE_REJECTED, f"Anti-loop protection: context {context_id} exceeded "
+                                   f"{max_turns} turns. Start a new context or increase A2A_MAX_PINGPONG_TURNS.")
+-        file_notes = self._scope_ctx.copy().run(self._receive_files, params, context_id, task_id, agent)
++        file_notes = self._scope_ctx.copy().run(self._receive_files, params, context_id, task_id, agent, remote=remote)
+         text = "\n\n".join(filter(None, [text, file_notes]))
+         framed = security.wrap_inbound(peer, text) + "\n\n" + self._scope_ctx.copy().run(_return_files_hint, context_id)
+         security.audit("inbound", peer, task_id, text)
+@@ -817,6 +836,7 @@ class A2AAdapter(BasePlatformAdapter):
+         with self._pending_lock:
+             self._task_sessions[task_id] = session_key
+         if async_mode:
++            logger.info("A2A: async task %s of context %s recorded with session key %r", task_id, context_id, session_key)
+             with self._pending_lock:
+                 self._async_tasks[task_id] = (context_id, session_key, time.time())
+                 self._async_contexts[context_id] = task_id
+@@ -836,11 +856,13 @@ class A2AAdapter(BasePlatformAdapter):
+             _daemon_thread(lambda: scope.run(self._finish_async, pending), f"a2a-async-{task_id[:8]}")
+         return None, pending
+ 
+-    def _receive_files(self, params: dict, context_id: str, task_id: str, agent: dict) -> str:
++    def _receive_files(self, params: dict, context_id: str, task_id: str, agent: dict, *, remote: bool = False) -> str:
+         """Verify the message's file Parts (D9) and link them into the receiving profile's document
+         cache -> the note lines that tell the agent where each file is (or why it was refused)."""
+         from hermes_constants import get_hermes_dir
+         parts, raws = exchange.file_parts(params), exchange.raw_parts(params)
++        if remote:  # raw parts are already a text note (extract_text); file:// parts name this host's disk
++            return "\n".join(exchange.refused_note(str(p.get("filename") or ""), exchange.REMOTE_REFUSED) for p in parts)
+         if not parts and not raws:
+             return ""
+         home = None if agent.get("local", True) else _profile_home(str(agent.get("profile") or agent.get("slug") or ""))
+@@ -958,9 +980,10 @@ class A2AAdapter(BasePlatformAdapter):
+         return self._await_future(pending["future"], pending["started"] + _reply_timeout(), keepalive,
+                                   (protocol.STATE_FAILED, "[agent did not reply in time]"), progress)
+ 
+-    def _rpc_message_send(self, req_id: Any, params: dict, peer: str, agent: Optional[dict] = None, v1_response: bool = False) -> dict:
++    def _rpc_message_send(self, req_id: Any, params: dict, peer: str, agent: Optional[dict] = None, v1_response: bool = False,
++                          client_ip: str = "") -> dict:
+         async_mode = _returns_immediately(params) and bool((agent or self._agents[""]).get("local", True))
+-        task, pending = self._prepare_task(params, peer, agent=agent, async_mode=async_mode)
++        task, pending = self._prepare_task(params, peer, agent=agent, async_mode=async_mode, client_ip=client_ip)
+         if task is None:
+             if pending is None:
+                 return _err(req_id, -32603, "failed to prepare task")
+@@ -1003,13 +1026,14 @@ class A2AAdapter(BasePlatformAdapter):
+             self._sse_write(handler, protocol.sse_data(ev, req_id))
+         self._sse_write(handler, protocol.sse_done())
+ 
+-    def _rpc_message_stream(self, handler, req_id: Any, params: dict, peer: str, agent: Optional[dict] = None) -> None:
++    def _rpc_message_stream(self, handler, req_id: Any, params: dict, peer: str, agent: Optional[dict] = None,
++                            client_ip: str = "") -> None:
+         """message/stream as an SSE response of JSON-RPC-wrapped StreamResponse events (§9.4)."""
+         protocol.metrics.streams_started += 1
+         self._sse_headers(handler)
+         pending = None
+         try:
+-            terminal, pending = self._prepare_task(params, peer, agent=agent)
++            terminal, pending = self._prepare_task(params, peer, agent=agent, client_ip=client_ip)
+             if terminal is not None:
+                 return self._emit_terminal(handler, terminal["id"], terminal["contextId"], terminal["status"]["state"],
+                                            protocol.extract_text(terminal.get("status", {}).get("message", {}) or {}), req_id=req_id)
+@@ -1085,11 +1109,11 @@ class A2AAdapter(BasePlatformAdapter):
+         if rec["state"] in protocol.TERMINAL_STATES:
+             return _err(req_id, protocol.ERR_TASK_NOT_CANCELABLE, f"task {task_id} already {rec['state']}")
+         with self._pending_lock:  # read first: once the Future resolves, the waiter thread releases it
+-            async_entry = self._async_tasks.get(task_id)
++            session_key = self._task_sessions.get(task_id, "")
+         self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
+         self._turns.reset(rec["context_id"])
+         self._resolve_task(task_id, protocol.STATE_CANCELED, "")
+-        self._stop_turn(task_id, async_entry, peer)
++        self._stop_turn(task_id, rec["context_id"], session_key, peer)
+         rec = self.tasks.get(task_id, *self._task_scope(agent, peer)) or rec
+         return _ok(req_id, protocol.TaskStore.to_task(rec))
+ 
+@@ -1118,16 +1142,15 @@ class A2AAdapter(BasePlatformAdapter):
+             return _err(req_id, protocol.ERR_ASK_UNAVAILABLE, security.redact_outbound(str(e)))
+         return _ok(req_id, {"answer": security.redact_outbound(answer)})
+ 
+-    def _stop_turn(self, task_id: str, entry: Optional[tuple[str, str, float]], peer: str = "") -> bool:
+-        """Stop the agent turn of a running return-immediately task as ``/stop`` does: the runner's
++    def _stop_turn(self, task_id: str, context_id: str, session_key: str, peer: str = "") -> bool:
++        """Stop the agent turn of a running task (blocking or return-immediately) as ``/stop`` does: the runner's
+         interrupt (hard-interrupts the agent thread's tool loop, invalidates the run, frees the slot),
+         then ``cancel_session_processing`` of its session. The task is already CANCELED and its Future
+-        resolved, so a final reply the turn still sends completes nothing. ``entry``: the task's
+-        ``_async_tasks`` row, read before its Future resolved."""
+-        session_key = entry[1] if entry else ""
++        resolved, so a final reply the turn still sends completes nothing. ``session_key``: the
++        task's ``_task_sessions`` value, read before its Future resolved ("" = unknown: nothing to stop)."""
+         if not session_key or self._loop is None:
+             return False
+-        source = self.build_source(chat_id=entry[0], chat_name=f"a2a:{peer}", chat_type="dm", user_id=peer, user_name=peer)
++        source = self.build_source(chat_id=context_id, chat_name=f"a2a:{peer}", chat_type="dm", user_id=peer, user_name=peer)
+         try:
+             asyncio.run_coroutine_threadsafe(self._stop_session_turn(session_key, source), self._loop)
+         except Exception:
+diff --git a/tests/plugins/test_a2a_review_fixes.py b/tests/plugins/test_a2a_review_fixes.py
+new file mode 100644
+index 0000000000..68eceefdcc
+--- /dev/null
++++ b/tests/plugins/test_a2a_review_fixes.py
+@@ -0,0 +1,118 @@
++"""A2A review fixes: cancel of a blocking task stops its turn; an async request is refused while a
++blocking task runs on its context; remote callers exchange no files; progress goes only to the
++adapter of the turn's own profile."""
++
++from __future__ import annotations
++
++import threading
++import time
++
++import pytest
++
++from plugins.platforms.a2a import exchange, protocol
++from tests.plugins.test_a2a_async import _adapter, _live, _no_tokens, _rpc, _send
++from tests.plugins.test_a2a_files import _part
++from tests.plugins.test_a2a_progress import _until
++
++
++def _start_blocking(url: str, text: str, ctx: str = "") -> tuple[threading.Thread, list]:
++    """A blocking SendMessage in its own thread (it waits for the agent); its result lands in the list."""
++    out: list = []
++    t = threading.Thread(target=lambda: out.append(_send(url, text, ctx=ctx, immediate=False)), daemon=True)
++    t.start()
++    return t, out
++
++
++def _wait_pending(adapter) -> str:
++    assert _until(lambda: adapter._pending_order, 5)
++    ctx = next(iter(adapter._pending_order))
++    return ctx
++
++
++def test_cancel_of_a_blocking_task_stops_its_turn(monkeypatch):
++    adapter, url, _ = _adapter(monkeypatch, reply=None)
++    stopped: list = []
++
++    async def cancel_session_processing(session_key, **kwargs):
++        stopped.append(session_key)
++
++    adapter.cancel_session_processing = cancel_session_processing  # type: ignore[method-assign]
++
++    def flow():
++        thread, _ = _start_blocking(url, "long job")
++        ctx = _wait_pending(adapter)
++        task_id = adapter._pending_order[ctx][0]
++        key = adapter._task_sessions[task_id]
++        cancelled = _rpc(url, "CancelTask", {"id": task_id})["result"]
++        assert _until(lambda: stopped, 5)
++        thread.join(5)
++        return key, cancelled
++
++    key, cancelled = _live(adapter, flow)
++    assert key and stopped == [key]
++    assert cancelled["status"]["state"] == protocol.STATE_CANCELED
++
++
++def test_async_request_on_a_context_with_a_running_blocking_task_is_rejected_busy(monkeypatch):
++    adapter, url, seen = _adapter(monkeypatch, reply=None)
++
++    def flow():
++        thread, _ = _start_blocking(url, "blocking job")
++        ctx = _wait_pending(adapter)
++        immediate = _send(url, "async follow-up", ctx=ctx)
++        task_id = adapter._pending_order[ctx][0]
++        adapter._resolve_task(task_id, protocol.STATE_COMPLETED, "done")
++        thread.join(5)
++        return immediate
++
++    task = _live(adapter, flow)
++    assert task["status"]["state"] == protocol.STATE_REJECTED
++    assert protocol.extract_text(task["status"]["message"]).startswith("context busy:")
++    assert len(seen) == 1
++
++
++@pytest.mark.parametrize("ip, remote", [("127.0.0.1", False), ("127.3.4.5", False), ("::1", False),
++                                        ("10.1.2.3", True), ("2001:db8::1", True), ("", True)])
++def test_files_only_for_loopback_callers(monkeypatch, tmp_path, ip, remote):
++    ctx = "ctx-remote-" + str(abs(hash(ip)))
++    folder = exchange.context_dir(ctx)
++    folder.mkdir(parents=True)
++    good = folder / "good.txt"
++    good.write_text("ok")
++    adapter, _, seen = _adapter(monkeypatch)
++    msg = protocol.text_message(protocol.ROLE_USER, "take these", context_id=ctx)
++    msg["parts"] += [_part(good, name="good.txt"), {"raw": "aGVsbG8=", "filename": "inline.bin"}]
++
++    _live(adapter, lambda: adapter._rpc_message_send(1, {"message": msg}, "peer", client_ip=ip))
++    text = seen[0].text
++    if remote:
++        assert f"[file refused: good.txt: {exchange.REMOTE_REFUSED}]" in text
++        assert "saved at:" not in text
++        assert "inline.bin" in text and "base64-encoded" in text  # old behaviour: a text note only
++    else:
++        assert "'good.txt' from the peer, saved at: " in text
++        assert "'inline.bin' from the peer, saved at: " in text
++        assert exchange.REMOTE_REFUSED not in text
++
++
++def test_progress_goes_only_to_the_adapter_of_the_turns_profile(monkeypatch):
++    from gateway.config import PlatformConfig
++    from gateway.session_context import clear_session_vars, set_session_vars
++    from plugins.platforms.a2a import adapter as mod
++    from plugins.platforms.a2a.adapter import A2AAdapter
++
++    got: list = []
++    adapters = []
++    for profile in ("alpha", "beta"):
++        a = A2AAdapter(PlatformConfig(enabled=True, extra={"port": 0}))
++        a._active_profile = profile
++        a.note_progress = lambda ctx, text, _p=profile: got.append((_p, ctx, text))  # type: ignore[method-assign]
++        adapters.append(a)
++    monkeypatch.setattr(mod, "_live_adapters", adapters)
++
++    tokens = set_session_vars(platform="a2a", chat_id="ctx-1", profile="beta")
++    try:
++        mod.on_interim_message(text="working on it")
++    finally:
++        clear_session_vars(tokens)
++    assert got == [("beta", "ctx-1", "working on it")]
+-- 
+2.47.3
+

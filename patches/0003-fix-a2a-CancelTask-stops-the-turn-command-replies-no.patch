@@ -1,0 +1,248 @@
+From 56f3b04bd59828e5e180c97e3104371eb5261956 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:14:07 +0000
+Subject: [PATCH 03/13] fix(a2a): CancelTask stops the turn; command replies no
+ longer complete tasks (async stage 2, D7)
+
+- send(): a notify send completes the task its reply_to names. The base
+  adapter anchors a turn's final reply to the event's message_id (the task
+  id) and an inline command reply (/stop acknowledgement, any slash-command
+  answer) to the command's own event, so a command reply on a context with a
+  live task no longer completes that task with the command's text. A notify
+  send without an anchor keeps the oldest-task-of-the-context rule.
+- CancelTask on a running return-immediately task stops its turn through
+  cancel_session_processing of the task's session; a later final reply for
+  the task completes nothing.
+- The caller's follower injects a short "cancelled" note for a CANCELED
+  result with no text.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md        | 18 ++++--
+ plugins/platforms/a2a/README.md        |  9 ++-
+ plugins/platforms/a2a/adapter.py       | 37 +++++++++++-
+ plugins/platforms/a2a/follower.py      |  2 +
+ tests/plugins/test_a2a_async_cancel.py | 78 ++++++++++++++++++++++++++
+ 5 files changed, 135 insertions(+), 9 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_async_cancel.py
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index d32a8ec607..20ed92fb70 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -56,8 +56,13 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
+   `contextId`, so the agent that answers is the same one serving the user —
+   full memory/context, not a clone. The reply returns through `adapter.send()`,
+   which fulfils the pending per-**task** `Future` the HTTP request is blocked
+-  on (per-context FIFO, so concurrent same-context requests can't cross-talk);
+-  `on_processing_complete` resolves failures/cancellations promptly.
++  on. Only a `notify` send is a final reply, and it completes the task its
++  `reply_to` names: the base adapter anchors a turn's final reply to the
++  event's `message_id` (the task id) and an inline command reply (`/stop`
++  acknowledgement, any slash-command answer, also sent with `notify`) to the
++  command's own event, so a command reply completes no task. A `notify` send
++  with no anchor falls back to the context's oldest pending task (per-context
++  FIFO). `on_processing_complete` resolves failures/cancellations promptly.
+ - **Task store:** every task (including terminal ones, bounded to the last
+   500) stays queryable via `tasks/get` / `tasks/list`, and `tasks/subscribe`
+   reattaches to a running task's stream via store watchers. A watchdog fails
+@@ -179,8 +184,13 @@ them (#11025 requirement). The `a2a_history` tool recalls them by context id.
+ - **a2a-sdk / gRPC + HTTP+JSON bindings.** Only the JSONRPC binding is
+   served; the card advertises exactly that.
+ - **`tenant` field, extended Agent Card, `stateTransitionHistory`.**
+-- **True task abort:** `tasks/cancel` marks the task canceled and drops the
+-  reply, but cannot abort the live session's in-flight turn.
++- **True task abort for blocking tasks:** `CancelTask` on a running
++  return-immediately task stops its turn through the core stop path
++  (`cancel_session_processing` of the task's session, as `/stop` does), marks
++  it CANCELED, and a final reply the turn still sends completes nothing (its
++  task id is no longer pending). A blocking task is marked CANCELED and its
++  reply dropped, but its turn is not stopped. The caller's follower injects a
++  short "cancelled" note for a CANCELED result.
+ - **DID / Ed25519 identity, OAuth2 scopes, x402 micropayments** (#14559
+   bindu) — heavy, niche; revisit if there's real demand.
+ 
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 0e36736649..3dbcc6debe 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -60,8 +60,13 @@ The result arrives later as a new message in the session that made the call:
+ 
+ `state` is `completed`, `failed`, `canceled`, `rejected`, `input-required`
+ (answer it with `a2a_call` and the same `context_id`) or `lost` (the peer no
+-longer knows the task, e.g. after a restart). The reply is also written to
+-the conversation log, so `a2a_history` shows it.
++longer knows the task, e.g. after a restart). A `canceled` result with no
++text says the task was cancelled and no result will follow. The reply is also
++written to the conversation log, so `a2a_history` shows it.
++
++On the serving side, `CancelTask` on a running return-immediately task stops
++the agent's turn (the same core stop path as `/stop`) and no reply is
++delivered for it afterwards.
+ 
+ Delivery injects the message into the caller's session, which the plugin may
+ do only with this grant in the calling profile's `config.yaml` (the gateway
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 2f6d5d5ac8..11915d6e9a 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -941,9 +941,27 @@ class A2AAdapter(BasePlatformAdapter):
+         self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
+         self._turns.reset(rec["context_id"])
+         self._resolve_task(task_id, protocol.STATE_CANCELED, "")
++        self._stop_turn(task_id)
+         rec = self.tasks.get(task_id, *self._task_scope(agent, peer)) or rec
+         return _ok(req_id, protocol.TaskStore.to_task(rec))
+ 
++    def _stop_turn(self, task_id: str) -> bool:
++        """Stop the agent turn of a running return-immediately task through the core stop path
++        (``cancel_session_processing`` of its session, as ``/stop`` does). The task is already
++        CANCELED and its Future resolved, so a final reply the turn still sends completes nothing."""
++        with self._pending_lock:
++            entry = self._async_tasks.get(task_id)
++        session_key = entry[1] if entry else ""
++        if not session_key or self._loop is None:
++            return False
++        try:
++            asyncio.run_coroutine_threadsafe(self.cancel_session_processing(session_key), self._loop)
++        except Exception:
++            logger.warning("A2A: could not stop the turn of cancelled task %s", task_id, exc_info=True)
++            return False
++        logger.info("A2A: task %s cancelled; stopping the turn of session %s", task_id, session_key)
++        return True
++
+     def _register_inline_push(self, task_id: str, params: dict, agent: Optional[dict] = None, peer: str = "") -> None:
+         """v1.0: message/send can carry configuration.taskPushNotificationConfig."""
+         cfg = (params.get("configuration") or {}).get("taskPushNotificationConfig") or {}
+@@ -1005,15 +1023,28 @@ class A2AAdapter(BasePlatformAdapter):
+         logger.debug("A2A: push notification sent for task %s", task_id)
+ 
+     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None):
+-        """Fulfil the oldest pending reply Future for this context (``chat_id`` = A2A context id).
++        """Fulfil a pending reply Future of this context (``chat_id`` = A2A context id).
+         Only sends carrying ``metadata['notify']`` (the base adapter's final-reply marker) satisfy
+-        the caller; progress/status/preview sends must not."""
++        the caller; progress/status/preview sends must not. A notify send is the final reply of the
++        task named by ``reply_to``: the base adapter anchors a turn's final reply to its event's
++        ``message_id`` (the task id), and an inline command reply (``/stop`` acknowledgement, any
++        slash-command answer) to the command's own event, so that reply completes no task. A
++        notify send with no anchor keeps the oldest-task-of-the-context rule."""
+         if not (metadata or {}).get("notify"):
+             logger.debug("A2A: ignoring non-final send for context %s", chat_id)
+-        elif not self._resolve_oldest_for_context(chat_id, protocol.STATE_COMPLETED, content or ""):
++        elif reply_to and not self._is_pending_in(str(reply_to), chat_id):
++            logger.debug("A2A: notify send for context %s anchored to %s is no live task's final reply; ignored",
++                         chat_id, reply_to)  # command reply, or the late reply of a cancelled task
++        elif not (self._resolve_task(str(reply_to), protocol.STATE_COMPLETED, content or "") if reply_to
++                  else self._resolve_oldest_for_context(chat_id, protocol.STATE_COMPLETED, content or "")):
+             logger.debug("A2A: send() for context %s had no pending waiter", chat_id)  # late chunk / out-of-band
+         return SendResult(success=True, message_id=str(int(time.time() * 1000)))
+ 
++    def _is_pending_in(self, task_id: str, context_id: str) -> bool:
++        with self._pending_lock:
++            entry = self._pending.get(task_id)
++        return entry is not None and entry[0] == context_id
++
+     async def send_typing(self, chat_id: str, metadata=None) -> None:
+         return None
+ 
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index e36dcb58e9..df91b04727 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -145,6 +145,8 @@ def format_result(rec: dict) -> str:
+     head = f"[A2A result] peer={rec['peer']} task={rec['task_id']} context={rec['context_id']} state={short_state(state)}"
+     if state == _LOST:
+         body = text or "The peer no longer knows this task (it may have restarted), so its result is lost. Send the request again if it is still needed."
++    elif _norm_state(state) == protocol.STATE_CANCELED:
++        body = text or "The task was cancelled before it finished; no result will follow."
+     else:
+         body = text or "(no text reply)"
+     if _norm_state(state) == protocol.STATE_INPUT_REQUIRED:
+diff --git a/tests/plugins/test_a2a_async_cancel.py b/tests/plugins/test_a2a_async_cancel.py
+new file mode 100644
+index 0000000000..e1e1950a7d
+--- /dev/null
++++ b/tests/plugins/test_a2a_async_cancel.py
+@@ -0,0 +1,78 @@
++"""A2A async stage 2, cancel side: CancelTask stops the running turn through the core stop path
++(``cancel_session_processing``) and no later reply completes the task; a notify send that is a
++command reply (anchored to another event, as ``_dispatch_inline_reply`` sends it) completes no
++task; the caller's follower turns a CANCELED result into a short note."""
++
++from __future__ import annotations
++
++import asyncio
++import time
++
++from plugins.platforms.a2a import follower, protocol
++from tests.plugins.test_a2a_async import _adapter, _get_task, _live, _no_tokens, _rpc, _send
++
++
++def _final(adapter, context_id: str, text: str, reply_to: str) -> None:
++    """A notify send from the HTTP-side test thread, run on the adapter's loop."""
++    asyncio.run_coroutine_threadsafe(
++        adapter.send(context_id, text, reply_to=reply_to, metadata={"notify": True}), adapter._loop).result(5)
++
++
++def test_command_reply_on_context_with_live_task_leaves_it_working(monkeypatch):
++    """G3: a /stop acknowledgement (notify, anchored to the command's own event) is not the
++    running task's final reply; the turn's own final reply (anchored to the task id) is."""
++    adapter, url, _ = _adapter(monkeypatch, reply=None)
++
++    def flow():
++        task = _send(url, "long job")
++        _final(adapter, task["contextId"], "Stopped.", reply_to="cmd-event-1")
++        time.sleep(0.3)
++        after_command = _get_task(url, task["id"])
++        _final(adapter, task["contextId"], "REAL ANSWER", reply_to=task["id"])
++        deadline = time.monotonic() + 5
++        while (got := _get_task(url, task["id"]))["status"]["state"] == protocol.STATE_WORKING:
++            assert time.monotonic() < deadline
++            time.sleep(0.1)
++        return after_command, got
++
++    after_command, got = _live(adapter, flow)
++    assert after_command["status"]["state"] == protocol.STATE_WORKING, after_command
++    assert got["status"]["state"] == protocol.STATE_COMPLETED
++    assert protocol.extract_text(got["artifacts"][0]) == "REAL ANSWER"
++
++
++def test_cancel_stops_the_turn_and_a_late_final_reply_delivers_nothing(monkeypatch):
++    """G2: CancelTask on a running async task calls the core stop path for that task's session,
++    the task is CANCELED, and the turn's final reply arriving afterwards changes nothing."""
++    adapter, url, _ = _adapter(monkeypatch, reply=None)
++    stopped: list = []
++
++    async def cancel_session_processing(session_key, **kwargs):
++        stopped.append(session_key)
++
++    adapter.cancel_session_processing = cancel_session_processing  # type: ignore[method-assign]
++
++    def flow():
++        task = _send(url, "long job")
++        session_key = adapter._async_tasks[task["id"]][1]
++        cancelled = _rpc(url, "CancelTask", {"id": task["id"]})["result"]
++        deadline = time.monotonic() + 5
++        while not stopped:
++            assert time.monotonic() < deadline
++            time.sleep(0.05)
++        _final(adapter, task["contextId"], "LATE ANSWER", reply_to=task["id"])
++        time.sleep(0.3)
++        return session_key, cancelled, _get_task(url, task["id"])
++
++    session_key, cancelled, got = _live(adapter, flow)
++    assert session_key and stopped == [session_key]
++    assert cancelled["status"]["state"] == protocol.STATE_CANCELED
++    assert got["status"]["state"] == protocol.STATE_CANCELED
++    assert "artifacts" not in got and "message" not in got["status"], got
++
++
++def test_follower_note_for_a_cancelled_task():
++    rec = {"peer": "bob", "task_id": "t1", "context_id": "c1",
++           "result": {"state": protocol.STATE_CANCELED, "text": ""}}
++    text = follower.format_result(rec)
++    assert "state=canceled" in text and "cancelled before it finished" in text
+-- 
+2.47.3
+

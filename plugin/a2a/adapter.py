@@ -100,6 +100,10 @@ _METHODS: dict[str, tuple[str, bool]] = {
 }
 
 
+_INTERRUPTED_TEXT = "[interrupted: the agent's gateway restarted before the task finished; the work did not complete]"
+_NO_REPLY_TEXT = "[the agent ended its turn without a reply]"
+
+
 def _notifying_processes_running(session_key: str) -> bool:
     """Whether gateway session ``session_key`` owns a running background process that will notify the
     session when it exits (``notify_on_complete``; the process registry's per-session listing)."""
@@ -1415,6 +1419,10 @@ class A2AAdapter(BasePlatformAdapter):
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         return {"name": f"a2a:{chat_id}", "type": "dm"}
 
+    def _gateway_draining(self) -> bool:
+        """The gateway runner is stopping/restarting (same signal as gateway/wake.py ``_runner_draining``)."""
+        return getattr(getattr(self, "gateway_runner", None), "_draining", False) is True
+
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Resolve the task future when processing ends without a reply send (failures,
         cancellations, empty runs, or a reply the gateway already streamed to the user) so the
@@ -1441,4 +1449,10 @@ class A2AAdapter(BasePlatformAdapter):
             # not resolve with "" — that strands every A2A streaming reply as an empty completed
             # task (#116944). _streamed_final_response is the same stash _final_text_for_post_turn_hooks
             # reads for /goal and /loop.
-            self._complete_reply(task_id, _streamed)
+            if _streamed.strip() or self._task_files.get(task_id):
+                self._complete_reply(task_id, _streamed)
+            else:
+                # An empty COMPLETED is never a result. The gateway's drain flag is set in
+                # _stop_begin_teardown, before the shutdown notice and the turn's interruption.
+                self._resolve_task(task_id, protocol.STATE_FAILED,
+                                   _INTERRUPTED_TEXT if self._gateway_draining() else _NO_REPLY_TEXT)

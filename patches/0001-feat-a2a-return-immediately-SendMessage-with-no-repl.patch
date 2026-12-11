@@ -1,0 +1,447 @@
+From 8c3ee2abec6c2774866b3c997c40ec81870c8ccb Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:58:24 +0000
+Subject: [PATCH 01/13] feat(a2a): return-immediately SendMessage with no reply
+ window (async stage 1, server)
+
+SendMessage with configuration.returnImmediately: true (or the older
+blocking: false) dispatches the turn as before and answers at once with
+the task in TASK_STATE_WORKING. A per-task waiter thread, run in the
+adapter's profile scope, records the agent's reply whenever it comes:
+A2A_REPLY_TIMEOUT does not apply. SubscribeToTask on such a task waits
+with keepalives until it is terminal.
+
+One live async task per context: a new message there is REJECTED with
+"context busy: ..." (busy mode steer would otherwise fold it into the
+running turn without its own reply). The watchdog fails an async task
+only after the orphan grace and when the base adapter holds no running
+or queued turn for its session key. Blocking requests are unchanged.
+
+Client side (async a2a_call, pending records, follower, injection) is
+not in this commit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md  |  11 ++
+ plugins/platforms/a2a/README.md  |  11 ++
+ plugins/platforms/a2a/adapter.py |  85 +++++++++++++-
+ tests/plugins/test_a2a_async.py  | 183 +++++++++++++++++++++++++++++++
+ 4 files changed, 284 insertions(+), 6 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_async.py
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index 035e41f0fc..0f87a0d5b8 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -59,6 +59,17 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
+   reattaches to a running task's stream via store watchers. A watchdog fails
+   orphaned tasks after 5 minutes (idempotent transitions — no double
+   counting in metrics).
++- **Return-immediately tasks** (`configuration.returnImmediately: true` or
++  `blocking: false`, local agent only): dispatched like any task, answered at
++  once as WORKING, and recorded by a per-task waiter thread (run in the
++  adapter's profile scope) whenever the reply comes — no reply window.
++  `tasks/subscribe` on one waits until it is terminal. One live async task per
++  context: a new message there is REJECTED `context busy`, because busy mode
++  `steer` would fold it into the running turn and it would never get its own
++  reply. The watchdog fails such a task only after the orphan grace AND when
++  the base adapter holds no running or queued turn for its session key
++  (`_active_sessions` / `_pending_messages`, read-only); an unknown session key
++  is never failed.
+ - **input-required:** the platform hint tells the agent to start a reply with
+   `[INPUT_REQUIRED]` when it needs clarification; the adapter maps that to
+   `TASK_STATE_INPUT_REQUIRED` with the question in `status.message`.
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 7ecc34ab83..524dd6f963 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -53,6 +53,17 @@ and push notification configs (inline or via
+ memory — and the reply is returned over A2A. Completed tasks stay queryable
+ via `tasks/get`.
+ 
++A caller that does not want to hold the request open sends
++`SendMessage` with `configuration.returnImmediately: true` (the older
++`configuration.blocking: false` means the same). The answer is the task in
++`TASK_STATE_WORKING` (task id + context id) at once; the turn runs as usual
++and the task completes whenever the agent replies — `A2A_REPLY_TIMEOUT` does
++not apply to it. Read the result with `GetTask` or wait for it with
++`SubscribeToTask`, which keeps the stream open (with keepalives) until the
++task is terminal. While such a task runs, any new message to its context is
++answered at once with `TASK_STATE_REJECTED` and the text `context busy: ...`;
++start a new context or wait for the task.
++
+ ## Security
+ 
+ - **No token ⇒ localhost only.** The server binds `127.0.0.1` and refuses to
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 80306cb1fc..25ff9cb7dc 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -43,6 +43,7 @@ _DEFAULT_DESCRIPTION = "Hermes Agent — a general-purpose agent reachable over
+ _ok = protocol.jsonrpc_result
+ _err = protocol.jsonrpc_error
+ _UNSAFE_CONTEXT_ID = "contextId may only contain ASCII letters, digits, '-' and '_'. Omit contextId to start a new conversation."
++_CONTEXT_BUSY = "context busy: a task is still running on this context; use a2a_task_get, or start a new context"
+ 
+ # (adapter handler, v1.0 PascalCase method per §5.3/§9.4, *legacy slash aliases still accepted)
+ _METHOD_TABLE = (
+@@ -72,6 +73,13 @@ def _reply_timeout() -> float:
+         return 300.0
+ 
+ 
++def _returns_immediately(params: dict) -> bool:
++    """v1.0 ``configuration.returnImmediately: true`` (or the older ``blocking: false``): answer at
++    once with the WORKING task instead of waiting for the agent's reply."""
++    cfg = params.get("configuration") if isinstance(params, dict) else None
++    return isinstance(cfg, dict) and (cfg.get("returnImmediately") is True or cfg.get("blocking") is False)
++
++
+ def _orphan_timeout() -> float:
+     """Orphan grace must never expire before a configured reply window, but stays bounded."""
+     return min(float(_MAX_ORPHAN_TIMEOUT), max(float(_MIN_ORPHAN_TIMEOUT), _reply_timeout()))
+@@ -328,6 +336,10 @@ class A2AAdapter(BasePlatformAdapter):
+         self._context_owners: OrderedDict[str, str] = OrderedDict()
+         self._context_owners_lock = threading.Lock()
+         self._pending_lock = threading.Lock()
++        # Return-immediately tasks still running: task_id -> (context_id, session_key, started), and
++        # context_id -> task_id (one live async task per context; a new message there is refused).
++        self._async_tasks: dict[str, tuple[str, str, float]] = {}
++        self._async_contexts: dict[str, str] = {}
+ 
+     @property
+     def name(self) -> str:
+@@ -386,6 +398,8 @@ class A2AAdapter(BasePlatformAdapter):
+             self._pending.clear()
+             self._pending_order.clear()
+             self._active_tasks.clear()
++            self._async_tasks.clear()
++            self._async_contexts.clear()
+ 
+     def _watchdog_loop(self) -> None:
+         """Background thread that fails orphaned tasks (keeps them queryable)."""
+@@ -404,8 +418,21 @@ class A2AAdapter(BasePlatformAdapter):
+         for tid in failed:
+             logger.warning("A2A: orphaned task %s marked failed (timeout %gs)", tid, timeout)
+             protocol.metrics.tasks_failed += 1
++        # An async task has no reply window: it is orphaned only once no turn runs for its session
++        # (an unknown session key counts as running). Its waiter thread records the failure.
++        with self._pending_lock:
++            async_tasks = list(self._async_tasks.items())
++        for tid, (_ctx, session_key, started) in async_tasks:
++            if (time.time() - started > timeout and session_key and not self._session_running(session_key)
++                    and self._resolve_task(tid, protocol.STATE_FAILED, "[task orphaned — no turn running for its context]")):
++                logger.warning("A2A: async task %s orphaned (no running turn for %s)", tid, session_key)
++                failed.append(tid)
+         return failed
+ 
++    def _session_running(self, session_key: str) -> bool:
++        """Read-only view of the base adapter's per-session guards: a turn runs or one is queued."""
++        return session_key in self._active_sessions or session_key in self._pending_messages
++
+     def _load_served_agents(self, extra: dict) -> dict[str, dict]:
+         """Served-agent routing from ``platforms.a2a.extra.agents`` (top-level ``a2a_served_agents``
+         fallback for scripts/tests). Root/default always maps to the live gateway session."""
+@@ -594,6 +621,30 @@ class A2AAdapter(BasePlatformAdapter):
+         with self._pending_lock:
+             return any(self._resolve_locked(tid, state, text) for tid in self._pending_order.get(context_id, ()))
+ 
++    def _context_busy(self, context_id: str) -> Optional[str]:
++        with self._pending_lock:
++            return _CONTEXT_BUSY if context_id in self._async_contexts else None
++
++    def _release_async(self, task_id: str) -> None:
++        with self._pending_lock:
++            entry = self._async_tasks.pop(task_id, None)
++            if entry and self._async_contexts.get(entry[0]) == task_id:
++                self._async_contexts.pop(entry[0], None)
++
++    def _is_async_task(self, task_id: str) -> bool:
++        with self._pending_lock:
++            return task_id in self._async_tasks
++
++    def _finish_async(self, pending: dict) -> None:
++        """Waiter thread of a return-immediately task: record the agent's final reply whenever it
++        comes (disconnect() and the orphan sweep resolve the Future otherwise)."""
++        try:
++            deadline = float("inf")
++            self._finalize_task(pending, *self._await_future(pending["future"], deadline, lambda: None,
++                                                             (protocol.STATE_FAILED, "[agent did not reply in time]")))
++        finally:
++            self._release_async(pending["task_id"])
++
+     def _scope_for_agent(self, agent: Optional[dict]) -> tuple[str, str]:
+         row = agent or self._agents[""]
+         return (str(row.get("slug") or ""), str(row.get("tenant") or ""))
+@@ -608,9 +659,11 @@ class A2AAdapter(BasePlatformAdapter):
+         protocol.metrics.tasks_failed += state == protocol.STATE_FAILED
+         return protocol.build_task(rec["task_id"], rec["context_id"], state, text, created_at=rec["created_iso"]), None
+ 
+-    def _prepare_task(self, params: dict, peer: str, agent: Optional[dict] = None) -> tuple[Optional[dict], Optional[dict]]:
++    def _prepare_task(self, params: dict, peer: str, agent: Optional[dict] = None,
++                      async_mode: bool = False) -> tuple[Optional[dict], Optional[dict]]:
+         """Validate, register, and dispatch an inbound message (HTTP worker thread). Returns
+-        (terminal_task, None) when it ends immediately, else (None, pending) with the future to wait on."""
++        (terminal_task, None) when it ends immediately, else (None, pending) with the future to wait on.
++        ``async_mode`` (local agent only): a waiter thread records the reply; the context is busy until then."""
+         agent = agent or self._agents[""]
+         text = protocol.extract_text(params)
+         forwarded = not agent.get("local", True)
+@@ -628,7 +681,8 @@ class A2AAdapter(BasePlatformAdapter):
+         # (recorded while peer tokens were configured) stays theirs.
+         refusal = ("Empty task — nothing to do." if not text
+                    else _UNSAFE_CONTEXT_ID if not protocol.is_file_safe_context_id(context_id)
+-                   else self._claim_context(context_id, owner, record=bool(self._security_context.peer_tokens)))
++                   else self._claim_context(context_id, owner, record=bool(self._security_context.peer_tokens))
++                   or self._context_busy(context_id))
+         if refusal:
+             rec = self.tasks.create(protocol.new_task_id(), context_id, peer, *self._scope_for_agent(agent), owner=owner)
+             return self._end_task(rec, protocol.STATE_REJECTED, refusal)
+@@ -671,6 +725,13 @@ class A2AAdapter(BasePlatformAdapter):
+         fut = self._add_pending(task_id, context_id)
+         event = MessageEvent(text=framed, message_type=MessageType.TEXT, message_id=task_id,
+                              source=self.build_source(chat_id=context_id, chat_name=f"a2a:{peer}", chat_type="dm", user_id=peer, user_name=peer))
++        if async_mode:
++            session_key = ""  # unknown => the orphan sweep never fails the task
++            with contextlib.suppress(Exception):  # before dispatch: handle_message canonicalizes the same event
++                session_key = self._event_session_key(event)
++            with self._pending_lock:
++                self._async_tasks[task_id] = (context_id, session_key, time.time())
++                self._async_contexts[context_id] = task_id
+         try:
+             asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
+         except Exception as e:
+@@ -679,8 +740,13 @@ class A2AAdapter(BasePlatformAdapter):
+                 return self._end_task(rec, protocol.STATE_FAILED, msg, stored_reply=msg)
+             finally:
+                 self._pop_pending(task_id)
++                self._release_async(task_id)
+         self.tasks.set_state(task_id, protocol.STATE_WORKING)
+-        return None, {"task_id": task_id, "context_id": context_id, "peer": peer, "future": fut, "created_iso": rec["created_iso"], "started": time.time()}
++        pending = {"task_id": task_id, "context_id": context_id, "peer": peer, "future": fut, "created_iso": rec["created_iso"], "started": time.time()}
++        if async_mode:
++            scope = self._scope_ctx.copy()  # the reply is persisted to this profile's conversation log
++            _daemon_thread(lambda: scope.run(self._finish_async, pending), f"a2a-async-{task_id[:8]}")
++        return None, pending
+ 
+     def _forward_to_profile(self, agent: dict, peer: str, context_id: str, framed_text: str,
+                             *, input_id: Optional[str] = None) -> tuple[str, str]:
+@@ -759,10 +825,15 @@ class A2AAdapter(BasePlatformAdapter):
+                                   (protocol.STATE_FAILED, "[agent did not reply in time]"))
+ 
+     def _rpc_message_send(self, req_id: Any, params: dict, peer: str, agent: Optional[dict] = None, v1_response: bool = False) -> dict:
+-        task, pending = self._prepare_task(params, peer, agent=agent)
++        async_mode = _returns_immediately(params) and bool((agent or self._agents[""]).get("local", True))
++        task, pending = self._prepare_task(params, peer, agent=agent, async_mode=async_mode)
+         if task is None:
+             if pending is None:
+                 return _err(req_id, -32603, "failed to prepare task")
++            if async_mode:  # D1: acknowledge at once; the waiter thread records the reply
++                task = protocol.build_task(pending["task_id"], pending["context_id"], protocol.STATE_WORKING,
++                                           created_at=pending["created_iso"])
++                return _ok(req_id, protocol.send_message_response(task) if v1_response else task)
+             state, reply = self._finalize_task(pending, *self._await_reply(pending))
+             task = protocol.build_task(pending["task_id"], pending["context_id"], state, reply, created_at=pending["created_iso"])
+         return _ok(req_id, protocol.send_message_response(task) if v1_response else task)
+@@ -827,7 +898,9 @@ class A2AAdapter(BasePlatformAdapter):
+         try:
+             if (fut := self.tasks.watch(task_id, *self._task_scope(agent, peer))) is None:
+                 return self._sse_write(handler, protocol.sse_done())
+-            state, reply = self._await_future(fut, time.time() + _reply_timeout(), self._keepalive(handler),
++            # An async task has no reply window: wait (with keepalives) until it is terminal.
++            deadline = float("inf") if self._is_async_task(task_id) else time.time() + _reply_timeout()
++            state, reply = self._await_future(fut, deadline, self._keepalive(handler),
+                                               (rec["state"], rec.get("reply", "")))
+             self._emit_terminal(handler, task_id, rec["context_id"], state, reply, req_id=req_id)
+         except (BrokenPipeError, ConnectionResetError):
+diff --git a/tests/plugins/test_a2a_async.py b/tests/plugins/test_a2a_async.py
+new file mode 100644
+index 0000000000..52ca19ba6a
+--- /dev/null
++++ b/tests/plugins/test_a2a_async.py
+@@ -0,0 +1,183 @@
++"""A2A async tasks, server side: ``returnImmediately`` acknowledges at once with a WORKING task, the
++task has no reply window (it completes whenever the agent replies), SubscribeToTask waits until it is
++terminal, a new message to a context with a live async task is refused as busy, and the watchdog fails
++an async task only when no turn runs for its session."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import socket
++import time
++import urllib.request
++
++import pytest
++
++from plugins.platforms.a2a import protocol
++
++
++@pytest.fixture(autouse=True)
++def _no_tokens(monkeypatch):
++    for var in ("A2A_BEARER_TOKEN", "A2A_PEER_TOKENS", "A2A_HOST", "A2A_TRUSTED_PEERS"):
++        monkeypatch.delenv(var, raising=False)
++
++
++def _free_port() -> int:
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++def _adapter(monkeypatch, delay: float = 0.0, reply: str | None = "DONE"):
++    """Live adapter whose mocked agent replies ``reply`` after ``delay`` seconds (None = never)."""
++    from gateway.config import PlatformConfig
++    from plugins.platforms.a2a.adapter import A2AAdapter
++
++    port = _free_port()
++    monkeypatch.setenv("A2A_PORT", str(port))
++    adapter = A2AAdapter(PlatformConfig(enabled=True, extra={"port": port}))
++    seen: list = []
++
++    async def handle_message(event):
++        seen.append(event)
++        await asyncio.sleep(delay)
++        if reply is not None:
++            await adapter.send(event.source.chat_id, reply, metadata={"notify": True})
++
++    adapter.handle_message = handle_message  # type: ignore[method-assign]
++    adapter._message_handler = object()
++    return adapter, f"http://127.0.0.1:{port}/", seen
++
++
++def _rpc(url: str, method: str, params: dict, timeout: float = 15) -> dict:
++    body = json.dumps({"jsonrpc": "2.0", "id": "1", "method": method, "params": params}).encode()
++    req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json"})
++    with urllib.request.urlopen(req, timeout=timeout) as r:
++        return json.loads(r.read().decode())
++
++
++def _send(url: str, text: str, ctx: str = "", *, immediate: bool = True, legacy: bool = False) -> dict:
++    params: dict = {"message": protocol.text_message(protocol.ROLE_USER, text, context_id=ctx)}
++    if immediate:
++        params["configuration"] = {"blocking": False} if legacy else {"returnImmediately": True}
++    return protocol.unwrap_send_message_response(_rpc(url, "SendMessage", params)["result"])
++
++
++def _subscribe(url: str, task_id: str, timeout: float = 20) -> list[dict]:
++    body = json.dumps({"jsonrpc": "2.0", "id": "s", "method": "SubscribeToTask", "params": {"id": task_id}}).encode()
++    req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json"})
++    with urllib.request.urlopen(req, timeout=timeout) as r:
++        raw = r.read().decode()
++    return [json.loads(line[5:].strip()) for line in raw.splitlines() if line.startswith("data:")]
++
++
++def _get_task(url: str, task_id: str) -> dict:
++    return _rpc(url, "GetTask", {"id": task_id})["result"]
++
++
++def _live(adapter, fn):
++    async def run():
++        assert await adapter.connect() is True
++        try:
++            return await asyncio.to_thread(fn)
++        finally:
++            await adapter.disconnect()
++    return asyncio.run(run())
++
++
++@pytest.mark.parametrize("legacy", [False, True])
++def test_return_immediately_answers_working_then_completes(monkeypatch, legacy):
++    """G1: the acknowledgement arrives in < 1 s as WORKING; the task completes later."""
++    adapter, url, _ = _adapter(monkeypatch, delay=1.5)
++
++    def flow():
++        t0 = time.monotonic()
++        task = _send(url, "slow job", legacy=legacy)
++        elapsed = time.monotonic() - t0
++        assert task["status"]["state"] == protocol.STATE_WORKING and task["contextId"] and task["id"]
++        assert elapsed < 1.0, elapsed
++        deadline = time.monotonic() + 10
++        while (got := _get_task(url, task["id"]))["status"]["state"] == protocol.STATE_WORKING:
++            assert time.monotonic() < deadline
++            time.sleep(0.2)
++        return got
++
++    got = _live(adapter, flow)
++    assert got["status"]["state"] == protocol.STATE_COMPLETED
++    assert protocol.extract_text(got["artifacts"][0]) == "DONE"
++
++
++def test_blocking_send_unchanged(monkeypatch):
++    adapter, url, _ = _adapter(monkeypatch)
++    task = _live(adapter, lambda: _send(url, "quick", immediate=False))
++    assert task["status"]["state"] == protocol.STATE_COMPLETED
++
++
++def test_async_task_outlives_reply_timeout_and_subscriber_gets_result(monkeypatch):
++    """G2: with A2A_REPLY_TIMEOUT=2 an async task whose agent replies at ~5 s ends COMPLETED, and a
++    SubscribeToTask stream opened while it runs receives that final result."""
++    monkeypatch.setenv("A2A_REPLY_TIMEOUT", "2")
++    adapter, url, _ = _adapter(monkeypatch, delay=5.0, reply="LATE ANSWER")
++
++    def flow():
++        task = _send(url, "long job")
++        events = _subscribe(url, task["id"])
++        return task, events, _get_task(url, task["id"])
++
++    _task, events, got = _live(adapter, flow)
++    assert got["status"]["state"] == protocol.STATE_COMPLETED, got
++    states = [e["result"]["statusUpdate"]["status"]["state"] for e in events if "statusUpdate" in e.get("result", {})]
++    assert states[-1] == protocol.STATE_COMPLETED, events
++    artifacts = [e["result"]["artifactUpdate"] for e in events if "artifactUpdate" in e.get("result", {})]
++    assert protocol.extract_text(artifacts[0]["artifact"]) == "LATE ANSWER"
++
++
++def test_new_message_to_context_with_live_async_task_is_rejected_busy(monkeypatch):
++    """G3: while an async task runs on a context, a new message there is REJECTED as busy and never
++    reaches the agent; once it finishes the context is usable again."""
++    adapter, url, seen = _adapter(monkeypatch, delay=2.0)
++
++    def flow():
++        first = _send(url, "first")
++        busy = _send(url, "second", ctx=first["contextId"], immediate=False)
++        busy_async = _send(url, "third", ctx=first["contextId"])
++        deadline = time.monotonic() + 10
++        while _get_task(url, first["id"])["status"]["state"] == protocol.STATE_WORKING:
++            assert time.monotonic() < deadline
++            time.sleep(0.2)
++        after = _send(url, "fourth", ctx=first["contextId"], immediate=False)
++        return busy, busy_async, after
++
++    busy, busy_async, after = _live(adapter, flow)
++    for task in (busy, busy_async):
++        assert task["status"]["state"] == protocol.STATE_REJECTED
++        assert protocol.extract_text(task["status"]["message"]).startswith("context busy:")
++    assert after["status"]["state"] == protocol.STATE_COMPLETED
++    assert len(seen) == 2  # "first" and "fourth" only
++
++
++def test_watchdog_fails_async_task_only_without_a_running_turn(monkeypatch):
++    """An async task past the orphan grace stays WORKING while its session has a running turn, and
++    is failed once no turn runs for it."""
++    import plugins.platforms.a2a.adapter as mod
++
++    adapter, url, _ = _adapter(monkeypatch, reply=None)
++
++    def flow():
++        task = _send(url, "never answered")
++        key = adapter._async_tasks[task["id"]][1] or "a2a-test-session"
++        adapter._async_tasks[task["id"]] = (task["contextId"], key, time.time())
++        monkeypatch.setattr(mod, "_orphan_timeout", lambda: 0.0)
++        adapter._active_sessions[key] = asyncio.Event()
++        time.sleep(0.05)
++        assert adapter._fail_orphans_once() == []
++        assert _get_task(url, task["id"])["status"]["state"] == protocol.STATE_WORKING
++        del adapter._active_sessions[key]
++        assert adapter._fail_orphans_once() == [task["id"]]
++        deadline = time.monotonic() + 10
++        while (got := _get_task(url, task["id"]))["status"]["state"] == protocol.STATE_WORKING:
++            assert time.monotonic() < deadline
++            time.sleep(0.1)
++        return got
++
++    assert _live(adapter, flow)["status"]["state"] == protocol.STATE_FAILED
+-- 
+2.47.3
+

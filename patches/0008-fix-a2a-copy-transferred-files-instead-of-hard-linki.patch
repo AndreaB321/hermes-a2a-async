@@ -1,0 +1,227 @@
+From 6df1e6c1d00456388b3357941de8fbe473405a98 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:58:29 +0000
+Subject: [PATCH 08/13] fix(a2a): copy transferred files instead of
+ hard-linking them
+
+A hard link shared one inode between the caller's original, the exchange
+entry and the receiver's cache copy (and the same for result files), so
+either side could change the other's file. Every transfer step now copies
+(copy_file_range: a reflink where the filesystem supports it).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/exchange.py | 81 +++++++++++++++++++------------
+ tests/plugins/test_a2a_files.py   | 24 +++++++++
+ 2 files changed, 73 insertions(+), 32 deletions(-)
+
+diff --git a/plugins/platforms/a2a/exchange.py b/plugins/platforms/a2a/exchange.py
+index 268f6ea822..010cf30bd4 100644
+--- a/plugins/platforms/a2a/exchange.py
++++ b/plugins/platforms/a2a/exchange.py
+@@ -1,7 +1,7 @@
+ """Same-host file transfer for A2A (D9): the shared exchange area and every check on it.
+ 
+ All local agents run as one Unix user in one gateway process, each in its own profile home, so a
+-file moves as a hard link (a copy across devices) through ONE shared directory:
++file moves as a copy (a reflink where the filesystem can) through ONE shared directory:
+ ``<root>/a2a_exchange/<context_id>/``, where ``<root>`` is the Hermes ROOT home
+ (``hermes_constants.get_default_hermes_root(home=<this profile's home>)``: it strips a
+ ``profiles/<name>`` suffix, so the default profile and every named profile name the same folder).
+@@ -10,7 +10,8 @@ On the wire a file is an A2A v1.0 Part ``{"url": "file://...", "filename", "medi
+ "metadata": {"size", "sha256"}}``. A receiver trusts nothing in it: the path must lie inside the
+ exchange folder of the message's own context, every component below the exchange root is opened
+ with ``O_NOFOLLOW`` (no symlink anywhere), the file must be regular, and size and sha256 must match.
+-Accepted files are linked into the receiver's own home; the sender's path is never handed on.
++Accepted files are copied into the receiver's own home; the sender's path is never handed on. No
++hard link is ever made: a shared inode would let either side change the other's file.
+ Remote peers (non-loopback URL) are refused: the file:// URI only means something on this host."""
+ 
+ from __future__ import annotations
+@@ -105,7 +106,7 @@ def task_file_parts(task: Any) -> list[dict]:
+     return [p for art in task.get("artifacts") or [] if isinstance(art, dict) for p in file_parts(art)]
+ 
+ 
+-# ── low-level: verified open, hash, link-or-copy ─────────────────────────────
++# ── low-level: verified open, hash, copy ─────────────────────────────────────
+ 
+ def _open_below(base: Path, path: str) -> tuple[int, int, str]:
+     """Open ``path`` inside ``base`` without following any symlink below ``base``:
+@@ -146,28 +147,44 @@ def _sha256_fd(fd: int) -> str:
+     return h.hexdigest()
+ 
+ 
+-def _link_or_copy(fd: int, st: os.stat_result, src: str, src_dir_fd: Optional[int], dest: Path,
+-                  expected_sha: str = "") -> str:
+-    """Hard-link (copy across devices) the open file ``fd`` to ``dest``; returns its sha256. The
+-    link is checked to be the same inode as ``fd`` (a swap between open and link is refused);
+-    a copy is hashed while it is written. ``expected_sha``: refuse (and remove) on mismatch."""
++def _copy(fd: int, dest: Path, expected_sha: str = "") -> str:
++    """Copy the open file ``fd`` to the new file ``dest`` -> the sha256 of the copy. Never a hard
++    link: sender and receiver each get their own inode, so neither can change the other's file.
++    ``copy_file_range`` lets the kernel share extents copy-on-write where the filesystem can
++    (a reflink); otherwise it is a plain copy. At most ``MAX_FILE_BYTES`` are copied (a file that
++    grew past the limit is refused). ``expected_sha``: refuse (and remove) on mismatch."""
++    out = os.open(dest, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+     try:
+-        os.link(src, dest, src_dir_fd=src_dir_fd, follow_symlinks=False)
+-        linked = os.stat(dest, follow_symlinks=False)
+-        if (linked.st_dev, linked.st_ino) != (st.st_dev, st.st_ino):
+-            dest.unlink()
+-            raise FileRefused("file changed during transfer")
+-        sha = _sha256_fd(fd)
+-    except OSError as e:
+-        if e.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EACCES):
+-            raise
+-        h = hashlib.sha256()
+         os.lseek(fd, 0, os.SEEK_SET)
+-        with open(dest, "xb") as out:
+-            while chunk := os.read(fd, _CHUNK):
+-                h.update(chunk)
+-                out.write(chunk)
+-        sha = h.hexdigest()
++        total, ranged = 0, hasattr(os, "copy_file_range")
++        while total <= MAX_FILE_BYTES:
++            want = MAX_FILE_BYTES + 1 - total
++            if ranged:
++                try:
++                    n = os.copy_file_range(fd, out, want)
++                except OSError as e:
++                    if total or e.errno not in (errno.EXDEV, errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP,
++                                                errno.EPERM, errno.EBADF):
++                        raise
++                    ranged = False
++                    continue
++            else:
++                chunk = os.read(fd, min(_CHUNK, want))
++                n = len(chunk)
++                view = memoryview(chunk)
++                while view:
++                    view = view[os.write(out, view):]
++            if not n:
++                break
++            total += n
++        if total > MAX_FILE_BYTES:
++            raise FileRefused("larger than the size limit")
++        sha = _sha256_fd(out)
++    except BaseException:
++        os.close(out)
++        dest.unlink(missing_ok=True)
++        raise
++    os.close(out)
+     if expected_sha and sha != expected_sha.lower():
+         dest.unlink(missing_ok=True)
+         raise FileRefused("sha256 mismatch")
+@@ -203,7 +220,7 @@ def check_outbound(paths: Any) -> list[str]:
+ 
+ 
+ def stage_outbound(paths: list[str], context_id: str, scope: str) -> list[dict]:
+-    """Link each file into ``<exchange>/<context_id>/<scope>-<name>`` -> its file parts."""
++    """Copy each file into ``<exchange>/<context_id>/<scope>-<name>`` -> its file parts."""
+     folder = context_dir(context_id)
+     mkdir_under_hermes_home(folder)
+     parts = []
+@@ -215,17 +232,17 @@ def stage_outbound(paths: list[str], context_id: str, scope: str) -> list[dict]:
+             if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
+                 raise ValueError(f"not a regular file within the size limit: {path}")
+             dest = _unique(folder, f"{scope[:12]}-{_safe_name(name)}")
+-            sha = _link_or_copy(fd, st, path, None, dest)
++            sha = _copy(fd, dest)
+             parts.append(file_part(dest, name, st.st_size, sha))
+         finally:
+             os.close(fd)
+     return parts
+ 
+ 
+-# ── receiver: verify a file:// part and link it into the receiver's home ─────
++# ── receiver: verify a file:// part and copy it into the receiver's home ─────
+ 
+ def import_part(part: dict, context_id: str, dest_dir: Path, prefix: str = "") -> Path:
+-    """Verify one ``file://`` part against ``<exchange>/<context_id>/`` and link it into
++    """Verify one ``file://`` part against ``<exchange>/<context_id>/`` and copy it into
+     ``dest_dir``. Returns the local path; raises FileRefused."""
+     url = urllib.parse.urlsplit(str(part.get("url") or ""))
+     if url.scheme != "file" or url.netloc not in ("", "localhost"):
+@@ -245,7 +262,7 @@ def import_part(part: dict, context_id: str, dest_dir: Path, prefix: str = "") -
+             raise FileRefused("size mismatch")
+         mkdir_under_hermes_home(dest_dir)
+         dest = _unique(dest_dir, prefix + _safe_name(part.get("filename") or leaf))
+-        _link_or_copy(fd, st, leaf, dir_fd, dest, expected_sha=sha)
++        _copy(fd, dest, expected_sha=sha)
+         return dest
+     finally:
+         os.close(fd)
+@@ -320,7 +337,7 @@ def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[lis
+             out = folder / OUT_DIR
+             mkdir_under_hermes_home(out)
+             dest = _unique(out, f"{task_id[:12]}-{_safe_name(name)}")
+-            sha = _link_or_copy(fd, st, real, None, dest)
++            sha = _copy(fd, dest)
+             parts.append(file_part(dest, name, st.st_size, sha))
+         except (OSError, FileRefused) as e:
+             notes.append(refused_note(name, str(e)))
+@@ -330,7 +347,7 @@ def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[lis
+ 
+ 
+ def import_results(task: Any, context_id: str) -> str:
+-    """Caller side: verify the file parts of a peer's Task and link them into
++    """Caller side: verify the file parts of a peer's Task and copy them into
+     ``<this home>/a2a_files/<context_id>/``; the lines to append to the reply text."""
+     parts = task_file_parts(task)
+     if not parts or not context_id:
+@@ -343,8 +360,8 @@ def import_results(task: Any, context_id: str) -> str:
+ # ── clean-up ─────────────────────────────────────────────────────────────────
+ 
+ def _age_reference(st: os.stat_result) -> float:
+-    # A hard link keeps the original's mtime; linking bumps ctime, so the later of the two is
+-    # when the entry arrived here.
++    # The later of mtime and ctime: when the entry arrived here (also for one made by an older
++    # version as a hard link, which kept the original's mtime).
+     return max(st.st_mtime, st.st_ctime)
+ 
+ 
+diff --git a/tests/plugins/test_a2a_files.py b/tests/plugins/test_a2a_files.py
+index 406e1a6fab..0395f21686 100644
+--- a/tests/plugins/test_a2a_files.py
++++ b/tests/plugins/test_a2a_files.py
+@@ -49,6 +49,7 @@ def _file_agent(monkeypatch, out_size: int = 5 * 1024 * 1024, *, attach: bool =
+         out = folder / "result.bin"
+         out.write_bytes(os.urandom(out_size))
+         got["out"].append(_sha(out))
++        got["out_path"] = out
+         chat, tid = event.source.chat_id, event.message_id
+         key = adapter._task_sessions[tid]
+         adapter._active_sessions[key] = asyncio.Event()  # the turn runs while it delivers
+@@ -116,6 +117,29 @@ def test_async_round_trip_files_delivered_by_follower(monkeypatch, tmp_path):
+     assert _sha(back) == got["out"][0]
+ 
+ 
++# ── every transfer is a copy: neither side can change the other's file ──────
++
++def test_transferred_files_are_copies_in_both_directions(monkeypatch, tmp_path):
++    src = tmp_path / "input.dat"
++    data = os.urandom(4096)
++    src.write_bytes(data)
++    peer, url, got = _file_agent(monkeypatch, out_size=2048)
++    _config(monkeypatch, url, is_async=False)
++    out = _live(peer, lambda: _call({"files": [str(src)]}))
++    # caller -> receiver: the receiver's copy is its own inode; writing it leaves the original alone
++    received = Path(got["received"][0][0])
++    assert os.stat(received).st_ino != os.stat(src).st_ino
++    received.write_bytes(b"changed by the receiver")
++    assert src.read_bytes() == data
++    # receiver -> caller: the same for a result file
++    [back] = _received(out)
++    original = got["out_path"]
++    returned = original.read_bytes()
++    assert os.stat(back).st_ino != os.stat(original).st_ino
++    back.write_bytes(b"changed by the caller")
++    assert original.read_bytes() == returned
++
++
+ # ── G5: an attachment sent after the final text is part of the result ────────
+ 
+ def test_attachment_after_final_text_is_a_result_file(monkeypatch):
+-- 
+2.47.3
+

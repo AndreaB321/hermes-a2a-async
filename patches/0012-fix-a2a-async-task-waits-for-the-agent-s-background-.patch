@@ -1,0 +1,548 @@
+From 7b51f9ea240331cc4f73805a55809d40d841a647 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:35:37 +0000
+Subject: [PATCH 12/13] fix(a2a): async task waits for the agent's background
+ process instead of ending on its interim reply
+
+The terminal tool caps foreground commands, so an agent may move a long command to a background
+process, end its turn with an interim answer and give the real one in the turn the gateway starts
+when the process exits. That interim answer completed the async task, and the real one (anchored to
+the notice turn's event, not the task) was dropped.
+
+A final reply of a return-immediately task that arrives while its session owns a running
+notify_on_complete process (process_registry.list_sessions) now leaves the task WORKING with the
+reply as progress ("waiting for background process: ..."). The next final reply on its context,
+whatever its anchor, is the task's reply (checked the same way); interim sends stay progress. The
+orphan sweep skips such a task; the watchdog completes it with the reply it has 10 minutes after its
+session last ran such a process or a turn. Blocking tasks are unchanged. The platform hint asks the
+agent to wait for background commands before answering when practical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md           |  15 ++
+ plugins/platforms/a2a/README.md           |   7 +
+ plugins/platforms/a2a/__init__.py         |   4 +-
+ plugins/platforms/a2a/adapter.py          | 121 ++++++++++--
+ tests/plugins/test_a2a_background_wait.py | 231 ++++++++++++++++++++++
+ 5 files changed, 361 insertions(+), 17 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_background_wait.py
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index dcc95ac583..64e0c1db14 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -110,6 +110,21 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
+   the base adapter holds no running or queued turn for its session key
+   (`_active_sessions` / `_pending_messages`, read-only); an unknown session key
+   is never failed.
++- **Background work of an async task:** the terminal tool caps foreground
++  commands, so the agent may move a long one to a background process and end
++  its turn with an interim answer, then answer for real in the turn the
++  gateway starts when the process exits (that turn's event id is not the task
++  id). So when a return-immediately task's final reply arrives (notify send,
++  held reply released by `on_processing_complete`, or a streamed final text)
++  while its session key owns a running process with `notify_on_complete`
++  (`process_registry.list_sessions(session_key=...)`, read-only), the task is
++  not completed: it stays WORKING, the reply becomes its progress prefixed
++  `waiting for background process: `, and it is marked awaiting. The next
++  final reply on its context, whatever its anchor, is the task's reply and is
++  checked the same way (a process still running keeps it waiting). Interim
++  sends stay progress. The orphan sweep skips an awaiting task; instead the
++  watchdog completes it with the reply it has once its session has run no
++  such process and no turn for 10 minutes. Blocking tasks are unchanged.
+ - **Progress (`on_interim_message`):** `register()` subscribes the core
+   `on_interim_message` hook, which fires only for the agent's own mid-turn
+   assistant text (`agent/stream_delivery.py::_emit_interim_assistant_message`).
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index de10dcd5c5..26f7f67ae6 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -70,6 +70,13 @@ longer knows the task, e.g. after a restart). A `canceled` result with no
+ text says the task was cancelled and no result will follow. The reply is also
+ written to the conversation log, so `a2a_history` shows it.
+ 
++On the serving side, if the agent moves a long command of a return-immediately
++task to a background process that notifies it on exit, the answer it gives
++meanwhile does not end the task: the task stays `working` with that answer as
++its progress (`waiting for background process: ...`), and the agent's answer
++after the process exits is the result. If no answer follows within 10 minutes
++of the process ending, the task completes with the earlier answer.
++
+ On the serving side, `CancelTask` on a running return-immediately task stops
+ the agent's turn as `/stop` does: the gateway runner's interrupt first (the
+ agent thread's tool loop is hard-interrupted, the run invalidated and the
+diff --git a/plugins/platforms/a2a/__init__.py b/plugins/platforms/a2a/__init__.py
+index 2e6a44a21a..6351459c4d 100644
+--- a/plugins/platforms/a2a/__init__.py
++++ b/plugins/platforms/a2a/__init__.py
+@@ -20,7 +20,9 @@ _PLATFORM_HINT = (
+     "[INPUT_REQUIRED] followed by your question — the peer will be "
+     "told the task needs input and can answer in the same context. "
+     "To return a file to the peer, write it into the A2A exchange folder "
+-    "named in the task and add a line [A2A_FILE] <path> to your final reply."
++    "named in the task and add a line [A2A_FILE] <path> to your final reply. "
++    "For an A2A task, if a command must run in the background, wait for it "
++    "to finish before giving your final answer when practical."
+ )
+ 
+ 
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 33d348ffbe..efeeb582ba 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -53,6 +53,11 @@ _MAX_PROGRESS = 2000  # chars of one progress message (D5)
+ # seconds a final reply waits for the turn's attachments (sent after it) when the turn never
+ # reports completion; on_processing_complete normally releases it at once (D9).
+ _ATTACHMENT_GRACE = 30.0
++# An async task whose final reply came while its session ran a background process that will wake
++# it on exit waits for the next final reply; seconds after the last such process ended (and no
++# turn ran) the watchdog completes it with the reply it has.
++_BACKGROUND_SETTLE = 600.0
++_BACKGROUND_PREFIX = "waiting for background process: "
+ 
+ # Connected adapters of this process, for the on_interim_message hook (one per served profile).
+ _live_adapters: weakref.WeakSet[A2AAdapter] = weakref.WeakSet()
+@@ -95,6 +100,20 @@ _METHODS: dict[str, tuple[str, bool]] = {
+ }
+ 
+ 
++def _notifying_processes_running(session_key: str) -> bool:
++    """Whether gateway session ``session_key`` owns a running background process that will notify the
++    session when it exits (``notify_on_complete``; the process registry's per-session listing)."""
++    if not session_key:
++        return False
++    try:
++        from terminal_backends.process_registry import process_registry
++        return any(p.get("status") == "running" and p.get("notify_on_complete")
++                   for p in process_registry.list_sessions(session_key=session_key))
++    except Exception:
++        logger.debug("A2A: process registry unavailable", exc_info=True)
++        return False
++
++
+ def _reply_timeout() -> float:
+     """Seconds to wait for the agent to answer an inbound task."""
+     try:
+@@ -412,6 +431,9 @@ class A2AAdapter(BasePlatformAdapter):
+         self._task_sessions: dict[str, str] = {}
+         self._deferred: dict[str, str] = {}
+         self._task_files: dict[str, list[str]] = {}
++        # Async tasks waiting for background work: task_id -> {"reply": the final reply that made it
++        # wait, "idle_since": when the watchdog first saw no such process or turn (None meanwhile)}.
++        self._awaiting_bg: dict[str, dict] = {}
+ 
+     @property
+     def name(self) -> str:
+@@ -480,12 +502,14 @@ class A2AAdapter(BasePlatformAdapter):
+             self._async_tasks.clear()
+             self._async_contexts.clear()
+             self._deferred.clear()
++            self._awaiting_bg.clear()
+ 
+     def _watchdog_loop(self) -> None:
+         """Background thread that fails orphaned tasks (keeps them queryable)."""
+         while not self._watchdog_stop.wait(_WATCHDOG_INTERVAL):
+             try:
+                 self._fail_orphans_once()
++                self._settle_background_once()
+             except Exception:
+                 logger.debug("A2A: watchdog error", exc_info=True)
+ 
+@@ -500,8 +524,8 @@ class A2AAdapter(BasePlatformAdapter):
+             protocol.metrics.tasks_failed += 1
+         # An async task has no reply window: it is orphaned only once no turn runs for its session
+         # (an unknown session key counts as running). Its waiter thread records the failure.
+-        with self._pending_lock:
+-            async_tasks = list(self._async_tasks.items())
++        with self._pending_lock:  # a task waiting for background work is the settle sweep's
++            async_tasks = [item for item in self._async_tasks.items() if item[0] not in self._awaiting_bg]
+         for tid, (_ctx, session_key, started) in async_tasks:
+             if (time.time() - started > timeout and session_key and not self._session_running(session_key)
+                     and self._resolve_task(tid, protocol.STATE_FAILED, "[task orphaned — no turn running for its context]")):
+@@ -515,6 +539,31 @@ class A2AAdapter(BasePlatformAdapter):
+         """Read-only view of the base adapter's per-session guards: a turn runs or one is queued."""
+         return session_key in self._active_sessions or session_key in self._pending_messages
+ 
++    def _settle_background_once(self, now: Optional[float] = None) -> list[str]:
++        """Complete, with the reply it has, each task waiting for background work whose session has
++        run no notifying background process and no turn for ``_BACKGROUND_SETTLE`` seconds: the
++        process ended and no final reply followed (its notice was lost or brought none)."""
++        now = time.time() if now is None else now
++        with self._pending_lock:
++            waiting = [(tid, self._async_tasks.get(tid, ("", "", 0.0))[1]) for tid in self._awaiting_bg]
++        settled = []
++        for tid, session_key in waiting:
++            busy = self._session_running(session_key) or _notifying_processes_running(session_key)
++            with self._pending_lock:
++                state = self._awaiting_bg.get(tid)
++                if state is None or busy or state["idle_since"] is None:
++                    if state is not None:
++                        state["idle_since"] = None if busy else now
++                    continue
++                if now - state["idle_since"] < _BACKGROUND_SETTLE:
++                    continue
++                done = self._resolve_locked(tid, protocol.STATE_COMPLETED, self._awaiting_bg.pop(tid)["reply"])
++            if done:
++                logger.warning("A2A: async task %s completed with its last reply: no final reply %gs after "
++                               "its background processes ended", tid, _BACKGROUND_SETTLE)
++                settled.append(tid)
++        return settled
++
+     def _load_served_agents(self, extra: dict) -> dict[str, dict]:
+         """Served-agent routing from ``platforms.a2a.extra.agents`` (top-level ``a2a_served_agents``
+         fallback for scripts/tests). Root/default always maps to the live gateway session."""
+@@ -684,6 +733,7 @@ class A2AAdapter(BasePlatformAdapter):
+             self._task_sessions.pop(task_id, None)
+             self._deferred.pop(task_id, None)
+             self._task_files.pop(task_id, None)
++            self._awaiting_bg.pop(task_id, None)
+             entry = self._pending.pop(task_id, None)
+             order = self._pending_order.get(entry[0]) if entry else None
+             if order and task_id in order:
+@@ -714,6 +764,33 @@ class A2AAdapter(BasePlatformAdapter):
+         text = security.redact_outbound(text.strip())[:_MAX_PROGRESS] if task_id else ""
+         return bool(text) and self.tasks.set_progress(task_id, text)
+ 
++    def _complete_reply(self, task_id: str, text: str) -> bool:
++        """Complete ``task_id`` with the final reply of a turn, unless it is an async task whose
++        session still runs a background process that will wake it on exit (the agent moved a long
++        command to the background): it then stays WORKING with the reply as progress, and the next
++        final reply on its context completes it (``send``) or the watchdog settles it."""
++        with self._pending_lock:
++            session_key = self._async_tasks.get(task_id, ("", "", 0.0))[1]
++        if _notifying_processes_running(session_key):
++            with self._pending_lock:
++                entry = self._pending.get(task_id)
++                waits = entry is not None and not entry[1].done()
++                if waits:
++                    self._awaiting_bg[task_id] = {"reply": text, "idle_since": None}
++            if waits:
++                logger.info("A2A: async task %s waits for the background processes of session %s", task_id, session_key)
++                self.tasks.set_progress(task_id, security.redact_outbound(_BACKGROUND_PREFIX + text.strip())[:_MAX_PROGRESS])
++                return True
++        with self._pending_lock:
++            self._awaiting_bg.pop(task_id, None)
++        return self._resolve_task(task_id, protocol.STATE_COMPLETED, text)
++
++    def _awaiting_task_of(self, context_id: str) -> str:
++        """The async task of ``context_id`` waiting for background work, or ""."""
++        with self._pending_lock:
++            task_id = self._async_contexts.get(context_id, "")
++            return task_id if task_id in self._awaiting_bg else ""
++
+     def _progress_emitter(self, handler, task_id: str, context_id: str, req_id: Any):
+         return lambda text: self._sse_write(handler, protocol.sse_data(
+             protocol.status_update(task_id, context_id, protocol.STATE_WORKING, text), req_id))
+@@ -1256,20 +1333,24 @@ class A2AAdapter(BasePlatformAdapter):
+         task named by ``reply_to``: the base adapter anchors a turn's final reply to its event's
+         ``message_id`` (the task id), and an inline command reply (``/stop`` acknowledgement, any
+         slash-command answer) to the command's own event, so that reply completes no task. A
+-        notify send with no anchor keeps the oldest-task-of-the-context rule."""
+-        if not (metadata or {}).get("notify"):
++        notify send with no anchor keeps the oldest-task-of-the-context rule. While an async task
++        waits for background work, any notify send on its context is its reply: the turn a process
++        notice starts has its own event id."""
++        notify = bool((metadata or {}).get("notify"))
++        awaiting = self._awaiting_task_of(chat_id) if notify else ""
++        if not notify:
+             logger.debug("A2A: ignoring non-final send for context %s", chat_id)
+-        elif reply_to and not self._is_pending_in(str(reply_to), chat_id):
++        elif reply_to and not awaiting and not self._is_pending_in(str(reply_to), chat_id):
+             logger.debug("A2A: notify send for context %s anchored to %s is no live task's final reply; ignored",
+                          chat_id, reply_to)  # command reply, or the late reply of a cancelled task
+-        elif not (task_id := str(reply_to) if reply_to else self._running_task_of(chat_id)):
++        elif not (task_id := awaiting or (str(reply_to) if reply_to else self._running_task_of(chat_id))):
+             logger.debug("A2A: send() for context %s had no pending waiter", chat_id)  # late chunk / out-of-band
+         elif self._turn_running(task_id):
+             # The turn's attachments are sent AFTER its final text (D9): hold the reply until
+             # on_processing_complete, so they are part of the result (grace timer as backstop).
+             self._deferred[task_id] = content or ""
+             asyncio.get_running_loop().call_later(_ATTACHMENT_GRACE, self._release_deferred, task_id)
+-        elif not self._resolve_task(task_id, protocol.STATE_COMPLETED, content or ""):
++        elif not self._complete_reply(task_id, content or ""):
+             logger.debug("A2A: send() for context %s had no pending waiter", chat_id)
+         return SendResult(success=True, message_id=str(int(time.time() * 1000)))
+ 
+@@ -1285,7 +1366,7 @@ class A2AAdapter(BasePlatformAdapter):
+ 
+     def _release_deferred(self, task_id: str) -> None:
+         if (text := self._deferred.pop(task_id, None)) is not None:
+-            self._resolve_task(task_id, protocol.STATE_COMPLETED, text)
++            self._complete_reply(task_id, text)
+ 
+     def _collect_attachment(self, chat_id: str, path: str, reply_to: Optional[str]) -> SendResult:
+         """An attachment of the running turn (sent with or after its final text) is a result file
+@@ -1339,17 +1420,25 @@ class A2AAdapter(BasePlatformAdapter):
+         cancellations, empty runs, or a reply the gateway already streamed to the user) so the
+         HTTP thread returns promptly."""
+         task_id = str(getattr(event, "message_id", "") or "")
+-        if task_id and (held := self._deferred.pop(task_id, None)) is not None:
+-            self._resolve_task(task_id, protocol.STATE_COMPLETED, held)  # final text + attachments are in
++        _streamed = getattr(event, "_streamed_final_response", "")
++        _streamed = _streamed if isinstance(_streamed, str) else ""
++        if awaiting := self._awaiting_task_of(str(getattr(getattr(event, "source", None), "chat_id", "") or "")):
++            # The turn whose reply made the task wait has ended; any other turn on the context was
++            # started by the gateway (a process notice) and its final reply is the task's.
++            held = self._deferred.pop(awaiting, None) if awaiting != task_id else None
++            if held is not None or (awaiting != task_id and outcome == ProcessingOutcome.SUCCESS and _streamed):
++                self._complete_reply(awaiting, _streamed if held is None else held)
++        elif task_id and (held := self._deferred.pop(task_id, None)) is not None:
++            self._complete_reply(task_id, held)  # final text + attachments are in
++        elif task_id and outcome in (ProcessingOutcome.FAILURE, ProcessingOutcome.CANCELLED):
++            self._resolve_task(task_id, *{
++                ProcessingOutcome.FAILURE: (protocol.STATE_FAILED, "[agent processing failed]"),
++                ProcessingOutcome.CANCELLED: (protocol.STATE_CANCELED, ""),
++            }[outcome])
+         elif task_id:
+             # A streamed turn never calls send() with notify=True (the gateway suppresses the
+             # normal final send once streaming delivered the body), so the SUCCESS default must
+             # not resolve with "" — that strands every A2A streaming reply as an empty completed
+             # task (#116944). _streamed_final_response is the same stash _final_text_for_post_turn_hooks
+             # reads for /goal and /loop.
+-            _streamed = getattr(event, "_streamed_final_response", "")
+-            default = (protocol.STATE_COMPLETED, _streamed if isinstance(_streamed, str) else "")
+-            self._resolve_task(task_id, *{
+-                ProcessingOutcome.FAILURE: (protocol.STATE_FAILED, "[agent processing failed]"),
+-                ProcessingOutcome.CANCELLED: (protocol.STATE_CANCELED, ""),
+-            }.get(outcome, default))
++            self._complete_reply(task_id, _streamed)
+diff --git a/tests/plugins/test_a2a_background_wait.py b/tests/plugins/test_a2a_background_wait.py
+new file mode 100644
+index 0000000000..b0a6b9f248
+--- /dev/null
++++ b/tests/plugins/test_a2a_background_wait.py
+@@ -0,0 +1,231 @@
++"""A2A async tasks whose agent moved a long command to a background process: a final reply sent while
++the task's session owns a running process that will notify the session on exit does not complete the
++task. It stays WORKING with that reply as progress, and the next final reply on its context (the turn
++the process notice starts has its own event id) completes it. The watchdog completes it with the reply
++it has once no such process ran for ten minutes. Without such a process, and for blocking tasks, the
++final reply completes the task at once."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import socket
++import time
++import urllib.request
++
++import pytest
++
++from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
++from plugins.platforms.a2a import protocol
++from terminal_backends.process_registry import ProcessSession, process_registry
++
++INTERIM = "I don't have FINE-T1 yet; I'll be notified when it exits."
++
++
++@pytest.fixture(autouse=True)
++def _no_tokens(monkeypatch):
++    for var in ("A2A_BEARER_TOKEN", "A2A_PEER_TOKENS", "A2A_HOST", "A2A_TRUSTED_PEERS"):
++        monkeypatch.delenv(var, raising=False)
++
++
++def _free_port() -> int:
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++def _adapter(monkeypatch):
++    """Live adapter whose mocked agent never replies by itself: the test plays the turns."""
++    from gateway.config import PlatformConfig
++    from plugins.platforms.a2a.adapter import A2AAdapter
++
++    port = _free_port()
++    monkeypatch.setenv("A2A_PORT", str(port))
++    adapter = A2AAdapter(PlatformConfig(enabled=True, extra={"port": port}))
++    seen: list = []
++
++    async def handle_message(event):
++        seen.append(event)
++
++    adapter.handle_message = handle_message  # type: ignore[method-assign]
++    adapter._message_handler = object()
++    return adapter, f"http://127.0.0.1:{port}/", seen
++
++
++def _rpc(url: str, method: str, params: dict) -> dict:
++    body = json.dumps({"jsonrpc": "2.0", "id": "1", "method": method, "params": params}).encode()
++    req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json"})
++    with urllib.request.urlopen(req, timeout=15) as r:
++        return json.loads(r.read().decode())
++
++
++def _send(url: str, text: str, *, immediate: bool = True) -> dict:
++    params: dict = {"message": protocol.text_message(protocol.ROLE_USER, text)}
++    if immediate:
++        params["configuration"] = {"returnImmediately": True}
++    return protocol.unwrap_send_message_response(_rpc(url, "SendMessage", params)["result"])
++
++
++def _get_task(url: str, task_id: str) -> dict:
++    return _rpc(url, "GetTask", {"id": task_id})["result"]
++
++
++def _status_text(task: dict) -> str:
++    message = task["status"].get("message")
++    return protocol.extract_text(message) if message else ""
++
++
++def _wait_terminal(url: str, task_id: str) -> dict:
++    deadline = time.monotonic() + 10
++    while (got := _get_task(url, task_id))["status"]["state"] == protocol.STATE_WORKING:
++        assert time.monotonic() < deadline, got
++        time.sleep(0.05)
++    return got
++
++
++def _live(adapter, fn):
++    async def run():
++        assert await adapter.connect() is True
++        try:
++            return await asyncio.to_thread(fn)
++        finally:
++            await adapter.disconnect()
++    return asyncio.run(run())
++
++
++def _on_loop(adapter, coro):
++    return asyncio.run_coroutine_threadsafe(coro, adapter._loop).result(timeout=10)
++
++
++def _background_process(monkeypatch, session_key: str, *, notify: bool = True) -> ProcessSession:
++    """A running background process of ``session_key`` in the real process registry."""
++    proc = ProcessSession(id=f"proc_a2a_test_{int(time.time() * 1e6)}", command="sleep 1000 && echo FINE-T1",
++                          session_key=session_key, notify_on_complete=notify, started_at=time.time())
++    monkeypatch.setitem(process_registry._running, proc.id, proc)
++    return proc
++
++
++def _start(adapter, url, seen, monkeypatch, *, immediate: bool = True):
++    """Send a task, wait for its turn to be dispatched, and give it a known session key."""
++    task = _send(url, "run `sleep 1000 && echo FINE-T1` and tell me its output", immediate=immediate) \
++        if immediate else None
++    deadline = time.monotonic() + 10
++    while not seen:
++        assert time.monotonic() < deadline
++        time.sleep(0.01)
++    event = seen[0]
++    task_id = event.message_id
++    key = adapter._task_sessions.get(task_id) or "a2a-test-session"
++    adapter._task_sessions[task_id] = key
++    if task_id in adapter._async_tasks:
++        adapter._async_tasks[task_id] = (event.source.chat_id, key, time.time())
++    return task, event, key
++
++
++def _turn(adapter, event, key: str, reply: str, *, reply_to: str | None, running: bool) -> None:
++    """One agent turn ending with its final reply, as the gateway runs it: with ``running`` the
++    session's turn guard is held during the send (the reply waits for attachments) and the turn's
++    completion releases it."""
++    if running:
++        adapter._active_sessions[key] = asyncio.Event()
++    try:
++        _on_loop(adapter, adapter.send(event.source.chat_id, reply, reply_to=reply_to, metadata={"notify": True}))
++    finally:
++        adapter._active_sessions.pop(key, None)
++    _on_loop(adapter, adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS))
++
++
++@pytest.mark.parametrize("running", [True, False], ids=["deferred-reply", "direct-reply"])
++def test_final_reply_beside_notifying_process_waits_for_the_notice_turn(monkeypatch, running):
++    """G1: the final reply sent while the session owns a running notifying background process leaves
++    the task WORKING with that reply as progress; the notice turn's final reply, anchored to its own
++    event, completes the task with its text. Interim sends meanwhile are progress."""
++    adapter, url, seen = _adapter(monkeypatch)
++
++    def flow():
++        task, event, key = _start(adapter, url, seen, monkeypatch)
++        proc = _background_process(monkeypatch, key)
++        _turn(adapter, event, key, INTERIM, reply_to=event.message_id, running=running)
++        waiting = _get_task(url, task["id"])
++        assert waiting["status"]["state"] == protocol.STATE_WORKING, waiting
++        assert _status_text(waiting) == "waiting for background process: " + INTERIM
++
++        proc.exited = True  # the process ends; the gateway injects its notice as a new turn
++        notice = MessageEvent(text="[process proc_x exited]", message_type=MessageType.TEXT,
++                              source=event.source, internal=True, message_id="notice-evt-1")
++        assert adapter.note_progress(event.source.chat_id, "reading the output")
++        assert _status_text(_get_task(url, task["id"])) == "reading the output"
++        _turn(adapter, notice, key, "FINE-T1", reply_to="notice-evt-1", running=running)
++        return _wait_terminal(url, task["id"])
++
++    got = _live(adapter, flow)
++    assert got["status"]["state"] == protocol.STATE_COMPLETED, got
++    assert protocol.extract_text(got["artifacts"][0]) == "FINE-T1"
++
++
++def test_waiting_task_completes_with_its_last_reply_ten_minutes_after_the_process_ended(monkeypatch):
++    """G2: no final reply follows the process's end (fake clock): the orphan sweep leaves the task
++    alone, and the watchdog completes it with the reply it has 600 s after it first saw no process."""
++    import plugins.platforms.a2a.adapter as mod
++
++    adapter, url, seen = _adapter(monkeypatch)
++
++    def flow():
++        task, event, key = _start(adapter, url, seen, monkeypatch)
++        proc = _background_process(monkeypatch, key)
++        _turn(adapter, event, key, INTERIM, reply_to=event.message_id, running=False)
++        monkeypatch.setattr(mod, "_orphan_timeout", lambda: 0.0)
++        time.sleep(0.05)
++        assert adapter._fail_orphans_once() == []
++        t0 = 1_000_000.0
++        assert adapter._settle_background_once(now=t0) == []  # still running: no clock
++        proc.exited = True
++        assert adapter._settle_background_once(now=t0 + 5000) == []  # first tick without one
++        assert adapter._settle_background_once(now=t0 + 5000 + 599) == []
++        assert _get_task(url, task["id"])["status"]["state"] == protocol.STATE_WORKING
++        assert adapter._settle_background_once(now=t0 + 5000 + 600) == [task["id"]]
++        return _wait_terminal(url, task["id"])
++
++    got = _live(adapter, flow)
++    assert got["status"]["state"] == protocol.STATE_COMPLETED, got
++    assert protocol.extract_text(got["artifacts"][0]) == INTERIM
++
++
++@pytest.mark.parametrize("process", ["none", "silent"])
++def test_final_reply_without_notifying_process_completes_at_once(monkeypatch, process):
++    """G3: with no background process, or only one that will not notify the session, the final
++    reply completes the async task at once, as before."""
++    adapter, url, seen = _adapter(monkeypatch)
++
++    def flow():
++        task, event, key = _start(adapter, url, seen, monkeypatch)
++        if process == "silent":
++            _background_process(monkeypatch, key, notify=False)
++        _turn(adapter, event, key, "ALL DONE", reply_to=event.message_id, running=False)
++        return _wait_terminal(url, task["id"])
++
++    got = _live(adapter, flow)
++    assert got["status"]["state"] == protocol.STATE_COMPLETED, got
++    assert protocol.extract_text(got["artifacts"][0]) == "ALL DONE"
++
++
++def test_blocking_task_completes_beside_notifying_process(monkeypatch):
++    """A blocking task is unchanged: its final reply completes it even while a notifying background
++    process of its session runs."""
++    import threading
++
++    adapter, url, seen = _adapter(monkeypatch)
++
++    def flow():
++        result: dict = {}
++        caller = threading.Thread(target=lambda: result.update(_send(url, "quick", immediate=False)))
++        caller.start()
++        _task, event, key = _start(adapter, url, seen, monkeypatch, immediate=False)
++        _background_process(monkeypatch, key)
++        _turn(adapter, event, key, "BLOCKING DONE", reply_to=event.message_id, running=False)
++        caller.join(timeout=10)
++        return result
++
++    got = _live(adapter, flow)
++    assert got["status"]["state"] == protocol.STATE_COMPLETED, got
++    assert protocol.extract_text(got["artifacts"][0]) == "BLOCKING DONE"
+-- 
+2.47.3
+

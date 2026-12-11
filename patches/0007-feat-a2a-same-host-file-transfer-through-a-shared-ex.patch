@@ -1,0 +1,1458 @@
+From 3c4b60722005f53a4e0375124d6a4c53f59e1139 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:44:23 +0000
+Subject: [PATCH 07/13] feat(a2a): same-host file transfer through a shared
+ exchange folder (D9)
+
+a2a_call takes files: [paths] (max 10 x 100 MB). Each is hard-linked (copied
+across devices) into <root>/a2a_exchange/<context_id>/ and sent as a v1.0
+file:// Part with size and sha256; files to a non-loopback peer (base URL or
+the card's RPC URL) are refused before anything is sent.
+
+The server accepts a file:// Part only inside the exchange folder of the
+message's own context, opened with O_NOFOLLOW per component, regular, with
+matching size and sha256, and links it into the receiving profile's
+document cache; refusals become [file refused: ...] notes. Inline raw parts
+within the body cap are saved too.
+
+Result files come back from [A2A_FILE] <path> lines and from attachments sent
+during the turn; while the turn runs, send() holds the final reply until
+on_processing_complete so attachments sent after the text are included. Only
+files inside the task's own context folder are accepted, linked into
+<context>/out/ and returned as a files artifact. The blocking call and the
+follower verify them and link them into <home>/a2a_files/<context_id>/.
+Files older than 7 days are cleaned on adapter start and every 6 h.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md   |  31 +++
+ plugins/platforms/a2a/README.md   |  17 ++
+ plugins/platforms/a2a/__init__.py |   4 +-
+ plugins/platforms/a2a/adapter.py  | 184 ++++++++++++--
+ plugins/platforms/a2a/exchange.py | 382 ++++++++++++++++++++++++++++++
+ plugins/platforms/a2a/follower.py |  52 +++-
+ plugins/platforms/a2a/protocol.py |  29 ++-
+ plugins/platforms/a2a/tools.py    |  54 ++++-
+ tests/plugins/test_a2a_files.py   | 222 +++++++++++++++++
+ 9 files changed, 921 insertions(+), 54 deletions(-)
+ create mode 100644 plugins/platforms/a2a/exchange.py
+ create mode 100644 tests/plugins/test_a2a_files.py
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index fd74511365..dcc95ac583 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -217,6 +217,37 @@ whose record is marked `caller_cancelled` (by `a2a_task_cancel`; the mark is
+ re-read from the file, so a tool in another process counts) is dropped
+ without injection: the record is deleted and the task counted delivered.
+ 
++## File transfer (`exchange.py`, same host only)
++
++All local agents run as one Unix user in one gateway process, so a file moves as a hard link
++through one shared folder, `<root>/a2a_exchange/<context_id>/`. `<root>` is
++`get_default_hermes_root(home=get_hermes_home())`: it strips a `profiles/<name>` suffix, so the
++default profile and every named profile resolve the same folder. On the wire a file is a v1.0
++Part `{url: file://..., filename, mediaType, metadata: {size, sha256}}`.
++
++- **Sender** (`tools.py`): files are checked (regular, ≤100 MB, ≤10), refused for a non-loopback
++  peer URL and again for a non-loopback RPC URL from the card, then staged as
++  `<context>/<message id>-<name>`. The context id is generated before staging.
++- **Receiver** (`adapter._receive_files`): a part is accepted only when its path lies inside the
++  exchange folder of the message's own context, every component below the exchange root opens
++  with `O_NOFOLLOW` (no symlink, file or parent), the file is regular, and size and sha256 match.
++  It is linked (same inode re-checked) or copied (hashed while copied) into the receiving profile's
++  `cache/documents/`; the agent gets that path, never the sender's. Inline `raw` parts (within the
++  1 MiB body cap) are saved there too. Refusals become `[file refused: <name>: <reason>]` notes.
++- **Results**: `[A2A_FILE] <path>` lines of the final reply and attachments sent during the turn
++  (`send_document` / `send_image_file` / `send_voice` / `send_video` collect paths for the running
++  task of the context). The base adapter sends a turn's attachments after its final text, so while
++  the turn runs `send()` holds the final reply until `on_processing_complete` (30 s backstop);
++  outside a running turn it resolves at once as before. A result file is accepted only when its
++  realpath lies inside the task's own context folder; it is linked into `<context>/out/` and
++  returned as a `files` artifact. Bare paths in an A2A reply stay text (`extract_local_files` is
++  a no-op here).
++- **Caller**: the blocking reply and the follower (poll, stream artifacts, final Task) verify the
++  file parts with the receiver's checks and link them into `<profile home>/a2a_files/<context_id>/`.
++- **Clean-up**: files under the exchange root and `a2a_files/` whose later of mtime and ctime is
++  older than 7 days (a hard link keeps the original mtime; linking bumps ctime), on adapter start
++  and every 6 h from the follower tick.
++
+ ## Persistence (survives compaction)
+ A2A conversations are written to `~/.hermes/a2a_conversations/<context>.jsonl`,
+ outside the context-compaction pipeline — compaction and restarts can't lose
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 18b14e071c..de10dcd5c5 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -137,6 +137,23 @@ CLI), when `allow_gateway_injection` is not granted, or when the call has no
+ session to deliver to. A peer that finishes at once has its reply returned
+ directly, with no pending record.
+ 
++### Files (same host only)
++
++`a2a_call` takes `files: [paths]` (at most 10 files of 100 MB). Each file is hard-linked (copied
++across devices) into `<root>/a2a_exchange/<context_id>/`, where `<root>` is the Hermes root home
++shared by every profile (`~/.hermes`), and sent as a `file://` part with its size and sha256. The
++peer must be on this host: a non-loopback peer URL (or an Agent Card pointing the RPC off-host) is
++refused with "file transfer to remote peers is not supported" and nothing is sent.
++
++The receiving agent gets each file linked into its own document cache (`cache/documents/`) and
++the path in the task text. It returns files by writing them into the context folder named in the
++task and adding a line `[A2A_FILE] <path>` to its final reply, or by sending them as attachments
++(`MEDIA:` tags). Only files inside that context folder are returned; anything else (another
++context, `~/.hermes/.env`, any other path) is refused with a `[file refused: ...]` note. The caller
++verifies each returned file and links it into `<profile home>/a2a_files/<context_id>/`; the reply
++lists `[file received: <path>]`. Exchange and received files older than 7 days are deleted on
++adapter start and every 6 hours.
++
+ ## Inbound — be callable
+ 
+ When the `a2a` platform is enabled, Hermes serves a v1.0 Agent Card at
+diff --git a/plugins/platforms/a2a/__init__.py b/plugins/platforms/a2a/__init__.py
+index 9f0cd58811..2e6a44a21a 100644
+--- a/plugins/platforms/a2a/__init__.py
++++ b/plugins/platforms/a2a/__init__.py
+@@ -18,7 +18,9 @@ _PLATFORM_HINT = (
+     "would to a peer's request. If you cannot complete an A2A task "
+     "without more information from the peer, start your reply with "
+     "[INPUT_REQUIRED] followed by your question — the peer will be "
+-    "told the task needs input and can answer in the same context."
++    "told the task needs input and can answer in the same context. "
++    "To return a file to the peer, write it into the A2A exchange folder "
++    "named in the task and add a line [A2A_FILE] <path> to your final reply."
+ )
+ 
+ 
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 8881417452..1c057e1e9c 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -23,6 +23,7 @@ from collections import OrderedDict, deque
+ from concurrent.futures import Future
+ from concurrent.futures import TimeoutError as FuturesTimeout
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from pathlib import Path
+ from typing import Any, Dict, Optional
+ 
+ from gateway.platforms.base import BasePlatformAdapter, SendResult
+@@ -30,7 +31,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+ from gateway.config import Platform
+ from gateway.platforms._shared import coerce_port as _to_int, get_scoped_secret as _get_scoped_secret
+ 
+-from . import ask, follower, protocol, security
++from . import ask, exchange, follower, protocol, security
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -48,6 +49,9 @@ _UNSAFE_CONTEXT_ID = "contextId may only contain ASCII letters, digits, '-' and
+ _CONTEXT_BUSY = ("context busy: a task is still running on this context; check it with a2a_task_get, stop it "
+                  "with a2a_task_cancel, or start a new context")
+ _MAX_PROGRESS = 2000  # chars of one progress message (D5)
++# seconds a final reply waits for the turn's attachments (sent after it) when the turn never
++# reports completion; on_processing_complete normally releases it at once (D9).
++_ATTACHMENT_GRACE = 30.0
+ 
+ # Connected adapters of this process, for the on_interim_message hook (one per served profile).
+ _live_adapters: weakref.WeakSet[A2AAdapter] = weakref.WeakSet()
+@@ -141,6 +145,14 @@ def _active_profile_name() -> str:
+         return os.getenv("HERMES_PROFILE", "default") or "default"
+ 
+ 
++def _agent_path(path: Path) -> str:
++    """The path as the agent's terminal sees it (a sandboxed backend mounts the cache elsewhere)."""
++    with contextlib.suppress(Exception):
++        from terminal_backends.credential_files import to_agent_visible_cache_path
++        return to_agent_visible_cache_path(str(path))
++    return str(path)
++
++
+ def _profile_home(profile: str) -> Optional[str]:
+     with contextlib.suppress(Exception):
+         from hermes_cli.profiles import get_profile_dir
+@@ -182,6 +194,25 @@ def _safe_context_slug(value: str, max_len: int = 96) -> str:
+     return (slug or "ctx")[:max_len]
+ 
+ 
++def _return_files_hint(context_id: str) -> str:
++    """The line every inbound task carries: where to put files to return (D9)."""
++    folder = exchange.context_dir(context_id)
++    with contextlib.suppress(OSError):
++        from hermes_constants import mkdir_under_hermes_home
++        mkdir_under_hermes_home(folder)
++    return (f"[A2A files: to return a file to the peer, write it into {folder}/ and add a line "
++            f"\"{exchange.FILE_LINE} <path>\" for it to your final reply. Files elsewhere are refused.]")
++
++
++def _export_results(task_id: str, context_id: str, reply: str, attachments: list[str]) -> tuple[str, list[dict]]:
++    """(reply without its ``[A2A_FILE]`` lines + refusal notes, accepted result file Parts)."""
++    text, paths = exchange.split_file_lines(reply or "")
++    if not paths and not attachments:
++        return reply, []
++    parts, notes = exchange.export_results(paths + attachments, context_id, task_id)
++    return "\n\n".join(filter(None, [text, "\n".join(notes)])), parts
++
++
+ class A2ARequestHandler(BaseHTTPRequestHandler):
+     """HTTP handler for the A2A JSON-RPC surface; all state lives on ``self.server.adapter``."""
+ 
+@@ -364,6 +395,11 @@ class A2AAdapter(BasePlatformAdapter):
+         # context_id -> task_id (one live async task per context; a new message there is refused).
+         self._async_tasks: dict[str, tuple[str, str, float]] = {}
+         self._async_contexts: dict[str, str] = {}
++        # D9 result files. task_id -> session key of its turn; final reply text held until the
++        # turn's attachments are in; attachment paths sent during the turn.
++        self._task_sessions: dict[str, str] = {}
++        self._deferred: dict[str, str] = {}
++        self._task_files: dict[str, list[str]] = {}
+ 
+     @property
+     def name(self) -> str:
+@@ -406,6 +442,8 @@ class A2AAdapter(BasePlatformAdapter):
+                          "Set A2A_TRUSTED_PEERS, or A2A_ALLOW_ALL_USERS=true for a trusted network.", self.host)
+         self._wire_plugin_handlers(None)  # plugin-registered native handlers
+         self._follower = follower.start_follower(self._scope_ctx)
++        scope = self._scope_ctx.copy()
++        _daemon_thread(lambda: scope.run(follower.cleanup_files), "a2a-files-cleanup")
+         _live_adapters.add(self)
+         return True
+ 
+@@ -429,6 +467,7 @@ class A2AAdapter(BasePlatformAdapter):
+             self._active_tasks.clear()
+             self._async_tasks.clear()
+             self._async_contexts.clear()
++            self._deferred.clear()
+ 
+     def _watchdog_loop(self) -> None:
+         """Background thread that fails orphaned tasks (keeps them queryable)."""
+@@ -628,6 +667,9 @@ class A2AAdapter(BasePlatformAdapter):
+     def _pop_pending(self, task_id: str) -> None:
+         with self._pending_lock:
+             self._active_tasks.discard(task_id)
++            self._task_sessions.pop(task_id, None)
++            self._deferred.pop(task_id, None)
++            self._task_files.pop(task_id, None)
+             entry = self._pending.pop(task_id, None)
+             order = self._pending_order.get(entry[0]) if entry else None
+             if order and task_id in order:
+@@ -706,7 +748,8 @@ class A2AAdapter(BasePlatformAdapter):
+         (terminal_task, None) when it ends immediately, else (None, pending) with the future to wait on.
+         ``async_mode`` (local agent only): a waiter thread records the reply; the context is busy until then."""
+         agent = agent or self._agents[""]
+-        text = protocol.extract_text(params)
++        text = protocol.extract_text(params, skip_raw=True)
++        has_files = bool(exchange.file_parts(params) or exchange.raw_parts(params))
+         forwarded = not agent.get("local", True)
+         message_id = protocol.extract_message_id(params) if forwarded else ""
+         context_id = protocol.extract_context_id(params)
+@@ -720,7 +763,7 @@ class A2AAdapter(BasePlatformAdapter):
+         # dispatched into the same gateway session and read its history. Without named peers every
+         # caller is one owner: nothing new is claimed, but a context a named peer already owns
+         # (recorded while peer tokens were configured) stays theirs.
+-        refusal = ("Empty task — nothing to do." if not text
++        refusal = ("Empty task — nothing to do." if not text and not has_files
+                    else _UNSAFE_CONTEXT_ID if not protocol.is_file_safe_context_id(context_id)
+                    else self._claim_context(context_id, owner, record=bool(self._security_context.peer_tokens))
+                    or self._context_busy(context_id))
+@@ -747,7 +790,9 @@ class A2AAdapter(BasePlatformAdapter):
+             logger.warning("A2A: anti-loop triggered for context %s (turn %d > %d)", context_id, turn, max_turns)
+             return self._end_task(rec, protocol.STATE_REJECTED, f"Anti-loop protection: context {context_id} exceeded "
+                                   f"{max_turns} turns. Start a new context or increase A2A_MAX_PINGPONG_TURNS.")
+-        framed = security.wrap_inbound(peer, text)
++        file_notes = self._scope_ctx.copy().run(self._receive_files, params, context_id, task_id, agent)
++        text = "\n\n".join(filter(None, [text, file_notes]))
++        framed = security.wrap_inbound(peer, text) + "\n\n" + self._scope_ctx.copy().run(_return_files_hint, context_id)
+         security.audit("inbound", peer, task_id, text)
+         if not retry:
+             protocol.persist_message(context_id, "user", text, task_id, input_id=input_id or "")
+@@ -757,8 +802,8 @@ class A2AAdapter(BasePlatformAdapter):
+             self._activate_task(task_id)
+             try:
+                 reply, state = self._forward_to_profile(agent, peer, context_id, framed, input_id=input_id or task_id)
+-                self._record_outcome(task_id, context_id, peer, state, reply)
+-                return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"]), None
++                reply, files = self._record_outcome(task_id, context_id, peer, state, reply)
++                return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"], files=files), None
+             finally:
+                 self._pop_pending(task_id)
+         if self._loop is None or self._message_handler is None:
+@@ -766,10 +811,12 @@ class A2AAdapter(BasePlatformAdapter):
+         fut = self._add_pending(task_id, context_id)
+         event = MessageEvent(text=framed, message_type=MessageType.TEXT, message_id=task_id,
+                              source=self.build_source(chat_id=context_id, chat_name=f"a2a:{peer}", chat_type="dm", user_id=peer, user_name=peer))
++        session_key = ""  # unknown => the orphan sweep never fails the task
++        with contextlib.suppress(Exception):  # before dispatch: handle_message canonicalizes the same event
++            session_key = self._event_session_key(event)
++        with self._pending_lock:
++            self._task_sessions[task_id] = session_key
+         if async_mode:
+-            session_key = ""  # unknown => the orphan sweep never fails the task
+-            with contextlib.suppress(Exception):  # before dispatch: handle_message canonicalizes the same event
+-                session_key = self._event_session_key(event)
+             with self._pending_lock:
+                 self._async_tasks[task_id] = (context_id, session_key, time.time())
+                 self._async_contexts[context_id] = task_id
+@@ -789,6 +836,27 @@ class A2AAdapter(BasePlatformAdapter):
+             _daemon_thread(lambda: scope.run(self._finish_async, pending), f"a2a-async-{task_id[:8]}")
+         return None, pending
+ 
++    def _receive_files(self, params: dict, context_id: str, task_id: str, agent: dict) -> str:
++        """Verify the message's file Parts (D9) and link them into the receiving profile's document
++        cache -> the note lines that tell the agent where each file is (or why it was refused)."""
++        from hermes_constants import get_hermes_dir
++        parts, raws = exchange.file_parts(params), exchange.raw_parts(params)
++        if not parts and not raws:
++            return ""
++        home = None if agent.get("local", True) else _profile_home(str(agent.get("profile") or agent.get("slug") or ""))
++        dest = get_hermes_dir("cache/documents", "document_cache", home=Path(home) if home else None)
++        prefix = f"a2a_{task_id[:8]}_"
++        paths, notes = exchange.import_parts(parts, context_id, dest, prefix)
++        for i, part in enumerate(raws):
++            try:
++                if len(paths) + i >= exchange.MAX_FILES:
++                    raise ValueError(f"more than {exchange.MAX_FILES} files")
++                paths.append(exchange.save_raw(part, dest, prefix))
++            except (ValueError, OSError) as e:
++                notes.append(exchange.refused_note(str(part.get("filename") or ""), f"inline bytes not saved ({e})"))
++        return "\n".join([f"[file {p.name[len(prefix):]!r} from the peer, saved at: {_agent_path(p)}]"
++                          for p in paths] + notes)
++
+     def _forward_to_profile(self, agent: dict, peer: str, context_id: str, framed_text: str,
+                             *, input_id: Optional[str] = None) -> tuple[str, str]:
+         """Forward to the destination owner; never open its canonical database here."""
+@@ -815,8 +883,14 @@ class A2AAdapter(BasePlatformAdapter):
+                 protocol.STATE_COMPLETED if completed else protocol.STATE_FAILED)
+ 
+     def _record_outcome(self, task_id: str, context_id: str, peer: str, state: str, reply: str,
+-                        started: Optional[float] = None) -> None:
+-        """Persist + audit + count a finished task, mark it terminal, and fire its push callback."""
++                        started: Optional[float] = None) -> tuple[str, list[dict]]:
++        """Persist + audit + count a finished task, mark it terminal, and fire its push callback.
++        Returns (reply, result file Parts): the reply's ``[A2A_FILE]`` lines and the turn's
++        attachments become files (refusals become notes in the reply)."""
++        files: list[dict] = []
++        attachments = self._task_files.pop(task_id, [])
++        if state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
++            reply, files = self._scope_ctx.copy().run(_export_results, task_id, context_id, reply, attachments)
+         protocol.persist_message(context_id, "agent", reply, task_id)
+         security.audit("outbound", peer, task_id, reply)
+         m = protocol.metrics
+@@ -826,8 +900,9 @@ class A2AAdapter(BasePlatformAdapter):
+                 m.record_latency(time.time() - started)
+         else:
+             m.tasks_failed += 1
+-        self.tasks.complete(task_id, state, reply)
++        self.tasks.complete(task_id, state, reply, files=files)
+         self._send_push_notification(task_id, context_id, reply, state)
++        return reply, files
+ 
+     def _finalize_task(self, pending: dict, state: str, reply: str) -> tuple[str, str]:
+         """Record a dispatched task's outcome; returns (state, reply) after redaction and
+@@ -838,7 +913,7 @@ class A2AAdapter(BasePlatformAdapter):
+             stripped = reply.lstrip()
+             if state == protocol.STATE_COMPLETED and stripped.upper().startswith(protocol.INPUT_REQUIRED_MARKER):
+                 state, reply = protocol.STATE_INPUT_REQUIRED, stripped[len(protocol.INPUT_REQUIRED_MARKER):].strip()
+-            self._record_outcome(task_id, context_id, peer, state, reply, started=pending["started"])
++            reply, pending["files"] = self._record_outcome(task_id, context_id, peer, state, reply, started=pending["started"])
+             return state, reply
+         finally:
+             self._pop_pending(task_id)
+@@ -894,7 +969,8 @@ class A2AAdapter(BasePlatformAdapter):
+                                            created_at=pending["created_iso"])
+                 return _ok(req_id, protocol.send_message_response(task) if v1_response else task)
+             state, reply = self._finalize_task(pending, *self._await_reply(pending))
+-            task = protocol.build_task(pending["task_id"], pending["context_id"], state, reply, created_at=pending["created_iso"])
++            task = protocol.build_task(pending["task_id"], pending["context_id"], state, reply, created_at=pending["created_iso"],
++                                       files=pending.get("files"))
+         return _ok(req_id, protocol.send_message_response(task) if v1_response else task)
+ 
+     @staticmethod
+@@ -914,11 +990,14 @@ class A2AAdapter(BasePlatformAdapter):
+     def _keepalive(cls, handler):
+         return lambda: cls._sse_write(handler, ": keepalive\n\n")
+ 
+-    def _emit_terminal(self, handler, task_id: str, context_id: str, state: str, reply: str, req_id: Any = None) -> None:
++    def _emit_terminal(self, handler, task_id: str, context_id: str, state: str, reply: str, req_id: Any = None,
++                       files: Optional[list[dict]] = None) -> None:
+         """Emit the final artifact/status events and the closure marker. ``req_id`` threads into the
+-        JSON-RPC SSE envelope (§9.4)."""
++        JSON-RPC SSE envelope (§9.4). ``files``: result file Parts, one more artifact event."""
+         completed = bool(reply) and state == protocol.STATE_COMPLETED
+-        events = ([protocol.artifact_update(task_id, context_id, reply)] if completed else []) + [
++        file_events = [{"artifactUpdate": {"taskId": task_id, "contextId": context_id,
++                                           "artifact": protocol.file_artifact(files)}}] if files else []
++        events = ([protocol.artifact_update(task_id, context_id, reply)] if completed else []) + file_events + [
+             protocol.status_update(task_id, context_id, state, "" if completed else reply)]
+         for ev in events:
+             self._sse_write(handler, protocol.sse_data(ev, req_id))
+@@ -947,8 +1026,8 @@ class A2AAdapter(BasePlatformAdapter):
+             finally:
+                 self.tasks.unlisten(task_id, updates)
+             state, reply = self._finalize_task(pending, *outcome)
+-            pending = None
+-            self._emit_terminal(handler, task_id, context_id, state, reply, req_id=req_id)
++            files, pending = pending.get("files"), None
++            self._emit_terminal(handler, task_id, context_id, state, reply, req_id=req_id, files=files)
+         except (BrokenPipeError, ConnectionResetError):
+             if pending is not None:
+                 self._finalize_task(pending, protocol.STATE_FAILED, "[client disconnected]")
+@@ -972,7 +1051,8 @@ class A2AAdapter(BasePlatformAdapter):
+                                                   (updates, self._progress_emitter(handler, task_id, rec["context_id"], req_id)))
+             finally:
+                 self.tasks.unlisten(task_id, updates)
+-            self._emit_terminal(handler, task_id, rec["context_id"], state, reply, req_id=req_id)
++            done = self.tasks.get(task_id, *self._task_scope(agent, peer)) or {}
++            self._emit_terminal(handler, task_id, rec["context_id"], state, reply, req_id=req_id, files=done.get("files"))
+         except (BrokenPipeError, ConnectionResetError):
+             logger.debug("A2A: subscribe client disconnected")
+ 
+@@ -1143,11 +1223,67 @@ class A2AAdapter(BasePlatformAdapter):
+         elif reply_to and not self._is_pending_in(str(reply_to), chat_id):
+             logger.debug("A2A: notify send for context %s anchored to %s is no live task's final reply; ignored",
+                          chat_id, reply_to)  # command reply, or the late reply of a cancelled task
+-        elif not (self._resolve_task(str(reply_to), protocol.STATE_COMPLETED, content or "") if reply_to
+-                  else self._resolve_oldest_for_context(chat_id, protocol.STATE_COMPLETED, content or "")):
++        elif not (task_id := str(reply_to) if reply_to else self._running_task_of(chat_id)):
+             logger.debug("A2A: send() for context %s had no pending waiter", chat_id)  # late chunk / out-of-band
++        elif self._turn_running(task_id):
++            # The turn's attachments are sent AFTER its final text (D9): hold the reply until
++            # on_processing_complete, so they are part of the result (grace timer as backstop).
++            self._deferred[task_id] = content or ""
++            asyncio.get_running_loop().call_later(_ATTACHMENT_GRACE, self._release_deferred, task_id)
++        elif not self._resolve_task(task_id, protocol.STATE_COMPLETED, content or ""):
++            logger.debug("A2A: send() for context %s had no pending waiter", chat_id)
++        return SendResult(success=True, message_id=str(int(time.time() * 1000)))
++
++    def _running_task_of(self, context_id: str) -> str:
++        """The oldest pending task of ``context_id`` still waiting for its reply (the one whose turn runs)."""
++        with self._pending_lock:
++            return next((tid for tid in self._pending_order.get(context_id, ())
++                         if tid in self._pending and not self._pending[tid][1].done() and tid not in self._deferred), "")
++
++    def _turn_running(self, task_id: str) -> bool:
++        session_key = self._task_sessions.get(task_id)
++        return bool(session_key) and session_key in self._active_sessions
++
++    def _release_deferred(self, task_id: str) -> None:
++        if (text := self._deferred.pop(task_id, None)) is not None:
++            self._resolve_task(task_id, protocol.STATE_COMPLETED, text)
++
++    def _collect_attachment(self, chat_id: str, path: str, reply_to: Optional[str]) -> SendResult:
++        """An attachment of the running turn (sent with or after its final text) is a result file
++        of that turn's task; it is checked when the task finishes (D9)."""
++        task_id = str(reply_to) if reply_to and self._is_pending_in(str(reply_to), chat_id) else ""
++        if not task_id:
++            with self._pending_lock:
++                task_id = next((tid for tid in self._pending_order.get(chat_id, ())
++                                if tid in self._pending and not self._pending[tid][1].done()), "")
++        if not task_id:
++            return SendResult(success=False, error="no running A2A task for this context")
++        self._task_files.setdefault(task_id, []).append(str(path))
+         return SendResult(success=True, message_id=str(int(time.time() * 1000)))
+ 
++    async def send_document(self, chat_id: str, file_path: str, caption: Optional[str] = None,
++                            file_name: Optional[str] = None, reply_to: Optional[str] = None,
++                            metadata: Optional[dict[str, Any]] = None, **_kwargs) -> SendResult:
++        return self._collect_attachment(chat_id, file_path, reply_to)
++
++    async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
++                              reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None, **_kwargs) -> SendResult:
++        return self._collect_attachment(chat_id, image_path, reply_to)
++
++    async def send_voice(self, chat_id: str, audio_path: str, caption: Optional[str] = None,
++                         reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None, **_kwargs) -> SendResult:
++        return self._collect_attachment(chat_id, audio_path, reply_to)
++
++    async def send_video(self, chat_id: str, video_path: str, caption: Optional[str] = None,
++                         reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None, **_kwargs) -> SendResult:
++        return self._collect_attachment(chat_id, video_path, reply_to)
++
++    @staticmethod
++    def extract_local_files(content: str) -> tuple[list[str], str]:
++        """A bare path in an A2A reply stays text: only ``[A2A_FILE] <path>`` lines and MEDIA
++        attachments return files to the peer (the base would strip the path and send the file)."""
++        return [], content
++
+     def _is_pending_in(self, task_id: str, context_id: str) -> bool:
+         with self._pending_lock:
+             entry = self._pending.get(task_id)
+@@ -1164,7 +1300,9 @@ class A2AAdapter(BasePlatformAdapter):
+         cancellations, empty runs, or a reply the gateway already streamed to the user) so the
+         HTTP thread returns promptly."""
+         task_id = str(getattr(event, "message_id", "") or "")
+-        if task_id:
++        if task_id and (held := self._deferred.pop(task_id, None)) is not None:
++            self._resolve_task(task_id, protocol.STATE_COMPLETED, held)  # final text + attachments are in
++        elif task_id:
+             # A streamed turn never calls send() with notify=True (the gateway suppresses the
+             # normal final send once streaming delivered the body), so the SUCCESS default must
+             # not resolve with "" — that strands every A2A streaming reply as an empty completed
+diff --git a/plugins/platforms/a2a/exchange.py b/plugins/platforms/a2a/exchange.py
+new file mode 100644
+index 0000000000..268f6ea822
+--- /dev/null
++++ b/plugins/platforms/a2a/exchange.py
+@@ -0,0 +1,382 @@
++"""Same-host file transfer for A2A (D9): the shared exchange area and every check on it.
++
++All local agents run as one Unix user in one gateway process, each in its own profile home, so a
++file moves as a hard link (a copy across devices) through ONE shared directory:
++``<root>/a2a_exchange/<context_id>/``, where ``<root>`` is the Hermes ROOT home
++(``hermes_constants.get_default_hermes_root(home=<this profile's home>)``: it strips a
++``profiles/<name>`` suffix, so the default profile and every named profile name the same folder).
++
++On the wire a file is an A2A v1.0 Part ``{"url": "file://...", "filename", "mediaType",
++"metadata": {"size", "sha256"}}``. A receiver trusts nothing in it: the path must lie inside the
++exchange folder of the message's own context, every component below the exchange root is opened
++with ``O_NOFOLLOW`` (no symlink anywhere), the file must be regular, and size and sha256 must match.
++Accepted files are linked into the receiver's own home; the sender's path is never handed on.
++Remote peers (non-loopback URL) are refused: the file:// URI only means something on this host."""
++
++from __future__ import annotations
++
++import errno
++import hashlib
++import ipaddress
++import mimetypes
++import os
++import re
++import stat
++import time
++import urllib.parse
++import urllib.request
++import uuid
++from pathlib import Path
++from typing import Any, Optional
++
++from hermes_constants import get_default_hermes_root, get_hermes_home, mkdir_under_hermes_home
++
++EXCHANGE_DIR = "a2a_exchange"
++FILES_DIR = "a2a_files"  # <caller home>/a2a_files/<context_id>/: result files a caller received
++OUT_DIR = "out"  # <exchange>/<context_id>/out/: result files a receiving agent returned
++MAX_FILE_BYTES = 100 * 1024 * 1024
++MAX_FILES = 10
++MAX_AGE_SECONDS = 7 * 86400
++REMOTE_REFUSED = "file transfer to remote peers is not supported"
++FILE_LINE = "[A2A_FILE]"
++_FILE_LINE_RE = re.compile(r"^[ \t]*\[A2A_FILE\][ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
++_CHUNK = 1 << 20
++
++
++class FileRefused(Exception):
++    """A file that may not cross: the message is the reason shown in ``[file refused: ...]``."""
++
++
++def exchange_root() -> Path:
++    return get_default_hermes_root(home=get_hermes_home()) / EXCHANGE_DIR
++
++
++def context_dir(context_id: str) -> Path:
++    return exchange_root() / context_id
++
++
++def refused_note(name: str, reason: str) -> str:
++    return f"[file refused: {name + ': ' if name else ''}{reason}]"
++
++
++def is_loopback_url(url: str) -> bool:
++    host = (urllib.parse.urlsplit(url or "").hostname or "").lower().rstrip(".")
++    if host == "localhost":
++        return True
++    try:
++        return ipaddress.ip_address(host).is_loopback
++    except ValueError:
++        return False
++
++
++def _safe_name(name: str) -> str:
++    base = os.path.basename(str(name or "").replace("\\", "/"))
++    safe = re.sub(r"[^\w.\-]", "_", base).lstrip(".")[:120]
++    return safe or "file"
++
++
++def file_url(path: Path) -> str:
++    return "file://" + urllib.request.pathname2url(str(path))
++
++
++def file_part(path: Path, name: str, size: int, sha256: str) -> dict:
++    return {"url": file_url(path), "filename": name,
++            "mediaType": mimetypes.guess_type(name)[0] or "application/octet-stream",
++            "metadata": {"size": size, "sha256": sha256}}
++
++
++def file_parts(message: Any) -> list[dict]:
++    """The ``file://`` parts of a Message / Artifact / params payload (v1.0 ``url`` member)."""
++    msg = message.get("message", message) if isinstance(message, dict) else {}
++    parts = msg.get("parts", []) if isinstance(msg, dict) else []
++    return [p for p in parts if isinstance(p, dict) and str(p.get("url") or "").startswith("file:")]
++
++
++def raw_parts(message: Any) -> list[dict]:
++    msg = message.get("message", message) if isinstance(message, dict) else {}
++    parts = msg.get("parts", []) if isinstance(msg, dict) else []
++    return [p for p in parts if isinstance(p, dict) and isinstance(p.get("raw"), str)]
++
++
++def task_file_parts(task: Any) -> list[dict]:
++    """Every ``file://`` part of a Task's artifacts."""
++    if not isinstance(task, dict):
++        return []
++    return [p for art in task.get("artifacts") or [] if isinstance(art, dict) for p in file_parts(art)]
++
++
++# ── low-level: verified open, hash, link-or-copy ─────────────────────────────
++
++def _open_below(base: Path, path: str) -> tuple[int, int, str]:
++    """Open ``path`` inside ``base`` without following any symlink below ``base``:
++    (file fd, parent dir fd, leaf name). Raises FileRefused."""
++    if not path or not os.path.isabs(path) or os.path.normpath(path) != path:
++        raise FileRefused("not a normalized absolute path")
++    real_base = os.path.realpath(base)
++    rel = None
++    for spelling in (str(base), real_base):
++        candidate = os.path.relpath(path, spelling)
++        if candidate != os.curdir and not candidate.startswith(os.pardir):
++            rel = candidate
++            break
++    if rel is None:
++        raise FileRefused("outside this context's exchange folder")
++    parts = rel.split(os.sep)
++    try:
++        dir_fd = os.open(real_base, os.O_RDONLY | os.O_DIRECTORY)
++    except OSError:
++        raise FileRefused("exchange folder missing") from None
++    try:
++        for comp in parts[:-1]:
++            nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
++            os.close(dir_fd)
++            dir_fd = nxt
++        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
++    except OSError as e:
++        os.close(dir_fd)
++        raise FileRefused("symlink in path" if e.errno in (errno.ELOOP, errno.ENOTDIR) else "not found") from None
++    return fd, dir_fd, parts[-1]
++
++
++def _sha256_fd(fd: int) -> str:
++    h = hashlib.sha256()
++    os.lseek(fd, 0, os.SEEK_SET)
++    while chunk := os.read(fd, _CHUNK):
++        h.update(chunk)
++    return h.hexdigest()
++
++
++def _link_or_copy(fd: int, st: os.stat_result, src: str, src_dir_fd: Optional[int], dest: Path,
++                  expected_sha: str = "") -> str:
++    """Hard-link (copy across devices) the open file ``fd`` to ``dest``; returns its sha256. The
++    link is checked to be the same inode as ``fd`` (a swap between open and link is refused);
++    a copy is hashed while it is written. ``expected_sha``: refuse (and remove) on mismatch."""
++    try:
++        os.link(src, dest, src_dir_fd=src_dir_fd, follow_symlinks=False)
++        linked = os.stat(dest, follow_symlinks=False)
++        if (linked.st_dev, linked.st_ino) != (st.st_dev, st.st_ino):
++            dest.unlink()
++            raise FileRefused("file changed during transfer")
++        sha = _sha256_fd(fd)
++    except OSError as e:
++        if e.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EACCES):
++            raise
++        h = hashlib.sha256()
++        os.lseek(fd, 0, os.SEEK_SET)
++        with open(dest, "xb") as out:
++            while chunk := os.read(fd, _CHUNK):
++                h.update(chunk)
++                out.write(chunk)
++        sha = h.hexdigest()
++    if expected_sha and sha != expected_sha.lower():
++        dest.unlink(missing_ok=True)
++        raise FileRefused("sha256 mismatch")
++    return sha
++
++
++def _unique(dest_dir: Path, name: str) -> Path:
++    dest = dest_dir / name
++    return dest if not os.path.lexists(dest) else dest_dir / f"{uuid.uuid4().hex[:8]}-{name}"
++
++
++# ── sender: stage files into the exchange folder ─────────────────────────────
++
++def check_outbound(paths: Any) -> list[str]:
++    """Validate the ``files`` argument of a2a_call -> absolute paths. Raises ValueError."""
++    if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
++        raise ValueError("'files' must be a list of file paths")
++    if len(paths) > MAX_FILES:
++        raise ValueError(f"at most {MAX_FILES} files per call")
++    out = []
++    for raw in paths:
++        path = os.path.abspath(os.path.expanduser(raw.strip()))
++        try:
++            st = os.stat(path)
++        except OSError:
++            raise ValueError(f"file not found: {raw}") from None
++        if not stat.S_ISREG(st.st_mode):
++            raise ValueError(f"not a regular file: {raw}")
++        if st.st_size > MAX_FILE_BYTES:
++            raise ValueError(f"file larger than {MAX_FILE_BYTES // (1024 * 1024)} MB: {raw}")
++        out.append(path)
++    return out
++
++
++def stage_outbound(paths: list[str], context_id: str, scope: str) -> list[dict]:
++    """Link each file into ``<exchange>/<context_id>/<scope>-<name>`` -> its file parts."""
++    folder = context_dir(context_id)
++    mkdir_under_hermes_home(folder)
++    parts = []
++    for path in paths:
++        name = os.path.basename(path)
++        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
++        try:
++            st = os.fstat(fd)
++            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
++                raise ValueError(f"not a regular file within the size limit: {path}")
++            dest = _unique(folder, f"{scope[:12]}-{_safe_name(name)}")
++            sha = _link_or_copy(fd, st, path, None, dest)
++            parts.append(file_part(dest, name, st.st_size, sha))
++        finally:
++            os.close(fd)
++    return parts
++
++
++# ── receiver: verify a file:// part and link it into the receiver's home ─────
++
++def import_part(part: dict, context_id: str, dest_dir: Path, prefix: str = "") -> Path:
++    """Verify one ``file://`` part against ``<exchange>/<context_id>/`` and link it into
++    ``dest_dir``. Returns the local path; raises FileRefused."""
++    url = urllib.parse.urlsplit(str(part.get("url") or ""))
++    if url.scheme != "file" or url.netloc not in ("", "localhost"):
++        raise FileRefused("not a local file:// URI")
++    meta = part.get("metadata") if isinstance(part.get("metadata"), dict) else {}
++    size, sha = meta.get("size"), str(meta.get("sha256") or "")
++    if not isinstance(size, int) or isinstance(size, bool) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
++        raise FileRefused("size or sha256 missing")
++    if size > MAX_FILE_BYTES:
++        raise FileRefused("larger than the size limit")
++    fd, dir_fd, leaf = _open_below(context_dir(context_id), urllib.request.url2pathname(url.path))
++    try:
++        st = os.fstat(fd)
++        if not stat.S_ISREG(st.st_mode):
++            raise FileRefused("not a regular file")
++        if st.st_size != size:
++            raise FileRefused("size mismatch")
++        mkdir_under_hermes_home(dest_dir)
++        dest = _unique(dest_dir, prefix + _safe_name(part.get("filename") or leaf))
++        _link_or_copy(fd, st, leaf, dir_fd, dest, expected_sha=sha)
++        return dest
++    finally:
++        os.close(fd)
++        os.close(dir_fd)
++
++
++def import_parts(parts: list[dict], context_id: str, dest_dir: Path, prefix: str = "") -> tuple[list[Path], list[str]]:
++    """(accepted local paths, refusal notes) for the file parts of one message / task."""
++    paths, notes = [], []
++    for i, part in enumerate(parts):
++        name = _safe_name(part.get("filename") or "") if part.get("filename") else ""
++        if i >= MAX_FILES:
++            notes.append(refused_note(name, f"more than {MAX_FILES} files"))
++            continue
++        try:
++            paths.append(import_part(part, context_id, dest_dir, prefix))
++        except FileRefused as e:
++            notes.append(refused_note(name, str(e)))
++        except OSError as e:
++            notes.append(refused_note(name, f"unreadable ({e.strerror or e})"))
++    return paths, notes
++
++
++def save_raw(part: dict, dest_dir: Path, prefix: str = "") -> Path:
++    """An inline ``raw`` (base64) part, already within the request body cap, saved to ``dest_dir``."""
++    import base64
++    data = base64.b64decode(part["raw"], validate=True)
++    mkdir_under_hermes_home(dest_dir)
++    dest = _unique(dest_dir, prefix + _safe_name(part.get("filename") or "file"))
++    with open(dest, "xb") as out:
++        out.write(data)
++    return dest
++
++
++# ── returning results: [A2A_FILE] lines and attachments ──────────────────────
++
++def split_file_lines(text: str) -> tuple[str, list[str]]:
++    """(text without its ``[A2A_FILE] <path>`` lines, the paths)."""
++    paths = _FILE_LINE_RE.findall(text or "")
++    return (re.sub(r"\n{3,}", "\n\n", _FILE_LINE_RE.sub("", text or "")).strip() if paths else text), paths
++
++
++def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[list[dict], list[str]]:
++    """Result files of a task -> (file parts under ``<exchange>/<context_id>/out/``, refusal notes).
++    A file is accepted ONLY when its realpath lies inside the task's own context folder, which
++    keeps every other Hermes home path (``.env``, ``auth.json``, other contexts) out."""
++    folder = context_dir(context_id)
++    real_folder = os.path.realpath(folder)
++    parts, notes, seen = [], [], set()
++    for raw in paths:
++        name = os.path.basename(raw.strip())
++        real = os.path.realpath(os.path.expanduser(raw.strip()))
++        if real in seen:
++            continue
++        seen.add(real)
++        if len(parts) >= MAX_FILES:
++            notes.append(refused_note(name, f"more than {MAX_FILES} files"))
++            continue
++        if not os.path.isabs(os.path.expanduser(raw.strip())) or os.path.commonpath([real, real_folder]) != real_folder:
++            notes.append(refused_note(name, f"only files inside {folder} can be returned"))
++            continue
++        try:
++            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
++        except OSError:
++            notes.append(refused_note(name, "not found"))
++            continue
++        try:
++            st = os.fstat(fd)
++            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
++                notes.append(refused_note(name, "not a regular file within the size limit"))
++                continue
++            out = folder / OUT_DIR
++            mkdir_under_hermes_home(out)
++            dest = _unique(out, f"{task_id[:12]}-{_safe_name(name)}")
++            sha = _link_or_copy(fd, st, real, None, dest)
++            parts.append(file_part(dest, name, st.st_size, sha))
++        except (OSError, FileRefused) as e:
++            notes.append(refused_note(name, str(e)))
++        finally:
++            os.close(fd)
++    return parts, notes
++
++
++def import_results(task: Any, context_id: str) -> str:
++    """Caller side: verify the file parts of a peer's Task and link them into
++    ``<this home>/a2a_files/<context_id>/``; the lines to append to the reply text."""
++    parts = task_file_parts(task)
++    if not parts or not context_id:
++        return ""
++    paths, notes = import_parts(parts, context_id, get_hermes_home() / FILES_DIR / context_id)
++    lines = [f"[file received: {p}]" for p in paths] + notes
++    return "\n".join(lines)
++
++
++# ── clean-up ─────────────────────────────────────────────────────────────────
++
++def _age_reference(st: os.stat_result) -> float:
++    # A hard link keeps the original's mtime; linking bumps ctime, so the later of the two is
++    # when the entry arrived here.
++    return max(st.st_mtime, st.st_ctime)
++
++
++def cleanup(home: Optional[Path] = None, max_age: float = MAX_AGE_SECONDS, now: Optional[float] = None) -> int:
++    """Delete files older than ``max_age`` under ``<root>/a2a_exchange/`` and
++    ``<home>/a2a_files/``, then the directories left empty. Returns the files removed."""
++    home = Path(home) if home is not None else get_hermes_home()
++    cutoff = (now if now is not None else time.time()) - max_age
++    removed, emptied = 0, set()
++    for top in (get_default_hermes_root(home=home) / EXCHANGE_DIR, home / FILES_DIR):
++        if not top.is_dir() or top.is_symlink():
++            continue
++        for dirpath, dirnames, filenames in os.walk(top, topdown=False):
++            for name in filenames:
++                path = os.path.join(dirpath, name)
++                try:
++                    if _age_reference(os.lstat(path)) < cutoff:
++                        os.unlink(path)
++                        removed += 1
++                        emptied.add(dirpath)
++                except OSError:
++                    continue
++            for name in dirnames:
++                path = os.path.join(dirpath, name)
++                try:
++                    if os.path.islink(path):
++                        if _age_reference(os.lstat(path)) < cutoff:
++                            os.unlink(path)
++                    elif not os.listdir(path) and (path in emptied or os.lstat(path).st_mtime < cutoff):
++                        os.rmdir(path)
++                        emptied.add(dirpath)
++                except OSError:
++                    continue
++    return removed
++
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index b74d22e9b0..e042cca106 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -28,7 +28,7 @@ from typing import Any, Optional
+ 
+ from hermes_constants import get_hermes_home, hermes_home_key, mkdir_under_hermes_home
+ 
+-from . import protocol
++from . import exchange, protocol
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -39,6 +39,16 @@ MAX_ATTEMPTS = 20  # refused injections before a record is set aside as .failed
+ _STREAM_READ_TIMEOUT = 90.0  # a Hermes peer sends a keepalive every 5 s
+ _LOST = "lost"
+ _CLIENT_TERMINAL = protocol.TERMINAL_STATES | {protocol.STATE_INPUT_REQUIRED}
++CLEANUP_INTERVAL = 6 * 3600.0  # seconds between exchange / received-files clean-ups (D9)
++
++
++def cleanup_files() -> int:
++    """Delete exchange and received files older than 7 days (this profile's scope). Never raises."""
++    try:
++        return exchange.cleanup()
++    except Exception:
++        logger.warning("A2A: file clean-up failed", exc_info=True)
++        return 0
+ 
+ _registry_lock = threading.Lock()
+ _contexts: dict[str, Any] = {}  # profile home key -> PluginContext
+@@ -170,6 +180,7 @@ class ResultFollower:
+         self._delivered: set[str] = set()  # task ids whose injection was accepted (or set aside)
+         self._stop = threading.Event()
+         self.running = False
++        self._last_cleanup = time.time()  # the adapter's connect() ran one
+ 
+     @property
+     def pending_dir(self) -> Path:
+@@ -275,7 +286,12 @@ class ResultFollower:
+             return (_LOST, "") if self._not_found(resp["error"]) else None
+         task = resp.get("result")
+         state = _norm_state(((task or {}).get("status") or {}).get("state")) if isinstance(task, dict) else ""
+-        return (state, tools._reply_text_from_result(task)) if is_client_terminal(state) else None
++        return (state, self._result_text(rec, task)) if is_client_terminal(state) else None
++
++    def _result_text(self, rec: dict, task: Any) -> str:
++        """Reply text of a finished Task with its result files received into this profile (D9)."""
++        from . import tools
++        return self._scope.copy().run(tools._with_result_files, tools._reply_text_from_result(task), task, rec["context_id"])
+ 
+     def _subscribe(self, rec: dict) -> Optional[tuple[str, str]]:
+         """One SubscribeToTask stream -> (state, text) on a terminal event or "task not found", else
+@@ -286,7 +302,7 @@ class ResultFollower:
+         req = urllib.request.Request(rec["rpc_url"], data=json.dumps(body).encode("utf-8"), method="POST", headers={
+             "Content-Type": "application/json", "Accept": "text/event-stream",
+             "A2A-Version": protocol.PROTOCOL_VERSION, **headers})
+-        artifacts: list[str] = []
++        artifacts: list = []  # artifact texts, plus the dicts carrying result files (D9)
+         try:
+             with open_credentialed_url(req, timeout=_STREAM_READ_TIMEOUT) as resp:
+                 if "text/event-stream" not in (resp.headers.get("Content-Type") or ""):
+@@ -299,13 +315,22 @@ class ResultFollower:
+                     if not line.startswith("data:"):
+                         continue
+                     if (outcome := self._stream_event(json.loads(line[5:].strip() or "{}"), artifacts)) is not None:
+-                        return outcome
++                        return self._with_files(rec, outcome, artifacts)
+         except Exception as e:
+             logger.debug("A2A: SubscribeToTask %s at %s ended: %s", rec["task_id"], rec["rpc_url"], e)
+         return None
+ 
+-    def _stream_event(self, event: Any, artifacts: list[str]) -> Optional[tuple[str, str]]:
+-        """One SSE payload (JSON-RPC envelope per §9.4, or a legacy bare StreamResponse)."""
++    def _with_files(self, rec: dict, outcome: tuple[str, str], artifacts: list) -> tuple[str, str]:
++        """A streamed outcome plus the result files its artifacts / final Task carried (D9)."""
++        found = [a for src in artifacts if isinstance(src, dict) for a in (src.get("artifacts") or [src])]
++        if not found:
++            return outcome
++        from . import tools
++        return outcome[0], self._scope.copy().run(tools._with_result_files, outcome[1], {"artifacts": found}, rec["context_id"])
++
++    def _stream_event(self, event: Any, artifacts: list) -> Optional[tuple[str, str]]:
++        """One SSE payload (JSON-RPC envelope per §9.4, or a legacy bare StreamResponse). Artifact
++        texts go to ``artifacts``, and so do the artifacts / final Task carrying result files."""
+         from . import tools
+         if not isinstance(event, dict):
+             return None
+@@ -317,16 +342,21 @@ class ResultFollower:
+         if isinstance(art := event.get("artifactUpdate"), dict):
+             if text := protocol.extract_text(art.get("artifact") or {}):
+                 artifacts.append(text)
++            if exchange.file_parts(art.get("artifact") or {}):
++                artifacts.append(art["artifact"])
+             return None
+         if isinstance(task := event.get("task"), dict):
+             state = _norm_state((task.get("status") or {}).get("state"))
+-            return (state, tools._reply_text_from_result(task)) if is_client_terminal(state) else None
++            if not is_client_terminal(state):
++                return None
++            artifacts.append(task)
++            return state, tools._reply_text_from_result(task)
+         update = event.get("statusUpdate") if isinstance(event.get("statusUpdate"), dict) else event
+         status = update.get("status") if isinstance(update.get("status"), dict) else {}
+         state = _norm_state(status.get("state"))
+         if not is_client_terminal(state):
+             return None
+-        return state, "\n".join(artifacts) or protocol.extract_text(status.get("message") or {})
++        return state, "\n".join(a for a in artifacts if isinstance(a, str)) or protocol.extract_text(status.get("message") or {})
+ 
+     # ── following ────────────────────────────────────────────────────────────
+     def _follow(self, rec: dict) -> None:
+@@ -354,7 +384,11 @@ class ResultFollower:
+                 logger.warning("A2A: async result follower tick failed", exc_info=True)
+ 
+     def tick(self) -> None:
+-        """Rescan the pending dir, retry refused injections, and GetTask every task still running."""
++        """Rescan the pending dir, retry refused injections, and GetTask every task still running;
++        every CLEANUP_INTERVAL also clear old transferred files."""
++        if time.time() - self._last_cleanup >= CLEANUP_INTERVAL:
++            self._last_cleanup = time.time()
++            self._scope.copy().run(cleanup_files)
+         self.scan()
+         with self._lock:
+             records = list(self._records.values())
+diff --git a/plugins/platforms/a2a/protocol.py b/plugins/platforms/a2a/protocol.py
+index ea4e999e5f..4155bbf27e 100644
+--- a/plugins/platforms/a2a/protocol.py
++++ b/plugins/platforms/a2a/protocol.py
+@@ -162,10 +162,11 @@ def _json_or_str(data: Any) -> str:
+         return str(data)
+ 
+ 
+-def extract_text(message_or_params: dict) -> str:
++def extract_text(message_or_params: dict, *, skip_raw: bool = False) -> str:
+     """Concatenated text from an A2A Message / Task-result / params payload. v1.0, v0.3
+     (``kind``) and pre-0.3 (``type``) Parts all carry ``text``; file Parts render as
+-    URL/filename (raw base64 noted, not decoded); data Parts render their JSON."""
++    URL/filename (raw base64 noted, not decoded, unless ``skip_raw``: the caller saves it);
++    data Parts render their JSON. ``file://`` Parts are never text: ``exchange`` verifies them."""
+     msg = message_or_params.get("message", message_or_params)
+     chunks = []
+     for part in msg.get("parts", []) if isinstance(msg, dict) else []:
+@@ -173,12 +174,14 @@ def extract_text(message_or_params: dict) -> str:
+             continue
+         if isinstance(txt := part.get("text"), str):
+             chunks.append(txt)
+-        elif isinstance(url := part.get("url"), str) and url:
++        elif isinstance(url := part.get("url"), str) and url.startswith("file:"):
++            continue
++        elif isinstance(url, str) and url:
+             chunks.append(_file_note(part.get("filename") or part.get("name") or "", url,
+                                      part.get("mediaType") or part.get("mimeType") or ""))
+         elif isinstance(v03 := part.get("file"), dict) and isinstance(v03.get("fileWithUri"), str):
+             chunks.append(_file_note(v03.get("name") or "", v03["fileWithUri"], v03.get("mimeType") or ""))
+-        elif isinstance(part.get("raw"), str):
++        elif isinstance(part.get("raw"), str) and not skip_raw:
+             chunks.append(_file_note(part.get("filename") or "", f"{len(part['raw'])} bytes base64-encoded",
+                                      part.get("mediaType") or ""))
+         elif (data := part.get("data")) is not None:
+@@ -198,7 +201,8 @@ def extract_context_id(params: dict) -> str:
+     return (str(msg.get("contextId") or "") if isinstance(msg, dict) else "") or str(params.get("contextId") or "")
+ 
+ 
+-def build_task(task_id: str, context_id: str, state: str, agent_text: str = "", *, created_at: str = "") -> dict:
++def build_task(task_id: str, context_id: str, state: str, agent_text: str = "", *, created_at: str = "",
++               files: Optional[list[dict]] = None) -> dict:
+     """A2A v1.0 Task. ``created_at`` is accepted but NOT serialized: the v1.0 Task proto has no
+     createdAt and strict ProtoJSON parsers (a2a-sdk) reject unknown fields."""
+     status: dict[str, Any] = {"state": state, "timestamp": now_iso()}
+@@ -207,9 +211,16 @@ def build_task(task_id: str, context_id: str, state: str, agent_text: str = "",
+         task["status"]["message"] = text_message(ROLE_AGENT, agent_text, context_id)
+         if state == STATE_COMPLETED:
+             task["artifacts"] = [{"artifactId": uuid.uuid4().hex, "parts": [text_part(agent_text)]}]
++    if files and state in (STATE_COMPLETED, STATE_INPUT_REQUIRED):
++        task.setdefault("artifacts", []).append(file_artifact(files))
+     return task
+ 
+ 
++def file_artifact(files: list[dict]) -> dict:
++    """The result files of a task (``exchange.file_part`` Parts) as one artifact."""
++    return {"artifactId": uuid.uuid4().hex, "name": "files", "parts": list(files)}
++
++
+ def status_update(task_id: str, context_id: str, state: str, text: str = "") -> dict:
+     """v1.0 StreamResponse with a statusUpdate member."""
+     status: dict[str, Any] = {"state": state, "timestamp": now_iso()}
+@@ -423,13 +434,13 @@ class TaskStore:
+         with self._lock:
+             return dict(rec) if (rec := self._scoped(task_id, agent_slug, tenant, owner)) else None
+ 
+-    def complete(self, task_id: str, state: str, reply: str = "") -> Optional[dict]:
+-        """Transition a task to a terminal state. Idempotent."""
++    def complete(self, task_id: str, state: str, reply: str = "", files: Optional[list[dict]] = None) -> Optional[dict]:
++        """Transition a task to a terminal state. Idempotent. ``files``: its result file Parts."""
+         with self._lock:
+             rec = self._tasks.get(task_id)
+             if not rec or rec["state"] in TERMINAL_STATES:
+                 return None
+-            rec.update(state=state, reply=reply, completed_at=time.time())
++            rec.update(state=state, reply=reply, completed_at=time.time(), files=list(files or []))
+             watchers = self._watchers.pop(task_id, [])
+             self._listeners.pop(task_id, None)
+             self._trim_locked()
+@@ -482,7 +493,7 @@ class TaskStore:
+         """Render a stored record as an A2A v1.0 Task; a running task carries its latest progress."""
+         text = rec.get("reply", "") or ("" if rec["state"] in TERMINAL_STATES else rec.get("progress", ""))
+         task = build_task(rec["task_id"], rec["context_id"], rec["state"], text,
+-                          created_at=rec.get("created_iso", ""))
++                          created_at=rec.get("created_iso", ""), files=rec.get("files"))
+         if not include_artifacts:
+             task.pop("artifacts", None)
+         return task
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index cedb3ab8f2..5d80f3ca86 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ 
+ import contextlib
+ import json
++import os
+ import logging
+ import urllib.error
+ import urllib.request
+@@ -14,7 +15,7 @@ from typing import Any, Optional
+ 
+ from gateway.platforms._shared import coerce_port as _coerce_int, get_scoped_secret as _get_scoped_secret
+ 
+-from . import protocol, security
++from . import exchange, protocol, security
+ from hermes_cli.urllib_security import open_credentialed_url
+ 
+ logger = logging.getLogger(__name__)
+@@ -95,17 +96,24 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
+ 
+ 
+ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: str,
+-                       configuration: Optional[dict] = None) -> tuple[Any, str, str, str, str]:
++                       configuration: Optional[dict] = None, files: Optional[list[str]] = None) -> tuple[Any, str, str, str, str]:
+     """POST one SendMessage -> (payload, context_id, rpc_url, rpc_id, tenant). Raises urllib errors /
+-    ValueError for the caller to format; handles redaction, audit, outbound persistence, metrics."""
++    ValueError for the caller to format; handles redaction, audit, outbound persistence, metrics.
++    ``files`` (checked paths): staged into the shared exchange folder of the context and sent as
++    ``file://`` Parts; only to a loopback endpoint (D9)."""
+     headers = _auth_header(peer.get("auth", {}) or {})
+     timeout = int(peer.get("timeout", _DEFAULT_TIMEOUT))
+     rpc_url, tenant = _peer_endpoint(agent_label, peer)
++    if files and not exchange.is_loopback_url(rpc_url):  # the card may point the RPC elsewhere
++        raise ValueError(f"Error: {exchange.REMOTE_REFUSED} (peer '{agent_label}' is served at {rpc_url}).")
+     ctx = context_id or protocol.new_context_id()
+     safe_message = security.redact_outbound(message)
+     # v1.0: contextId lives inside the Message, not at the params top level.
+     rpc_params: dict[str, Any] = {"message": protocol.text_message(protocol.ROLE_USER, safe_message, context_id=ctx)}
+     rpc_body: dict[str, Any] = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "SendMessage", "params": rpc_params}
++    if files:
++        rpc_params["message"]["parts"] += exchange.stage_outbound(files, ctx, rpc_body["id"])
++        safe_message += "\n" + "\n".join(f"[file sent: {os.path.basename(f)}]" for f in files)
+     if tenant:
+         rpc_body["params"]["tenant"] = tenant
+     if configuration:
+@@ -138,9 +146,10 @@ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
+     return _rpc_url(base_url, card), tenant
+ 
+ 
+-def _send_task(agent_label: str, peer: dict, message: str, context_id: str) -> tuple[str, str, str]:
++def _send_task(agent_label: str, peer: dict, message: str, context_id: str,
++               files: Optional[list[str]] = None) -> tuple[str, str, str]:
+     """One blocking SendMessage to a peer -> (reply_text, context_id, state)."""
+-    payload, ctx, _rpc, rpc_id, _tenant = _post_send_message(agent_label, peer, message, context_id)
++    payload, ctx, _rpc, rpc_id, _tenant = _post_send_message(agent_label, peer, message, context_id, files=files)
+     return _record_reply(payload, ctx, rpc_id)
+ 
+ 
+@@ -151,11 +160,19 @@ def _record_reply(payload: Any, ctx: str, rpc_id: str) -> tuple[str, str, str]:
+     if isinstance(payload, dict):
+         reply_ctx = payload.get("contextId", ctx)
+         state = (payload.get("status") or {}).get("state", "")
++        reply = _with_result_files(reply, payload, str(reply_ctx or ""))
+     protocol.persist_message(reply_ctx, "agent", reply, rpc_id)
+     protocol.metrics.inbound_total += 1
+     return reply, reply_ctx, state
+ 
+ 
++def _with_result_files(text: str, task: Any, context_id: str) -> str:
++    """``text`` plus the peer's result files, verified and linked into this profile's
++    ``a2a_files/<context_id>/`` (one ``[file received: <path>]`` or refusal line each)."""
++    lines = exchange.import_results(task, context_id) if protocol.is_file_safe_context_id(context_id) else ""
++    return "\n\n".join(filter(None, [text, lines]))
++
++
+ def _reply_text_from_result(result: Any) -> str:
+     result = protocol.unwrap_send_message_response(result)
+     if not isinstance(result, dict):
+@@ -211,20 +228,29 @@ def a2a_call(args: dict, **_: Any) -> str:
+     peer = _resolve_peer(agent)
+     if not peer or not peer.get("url"):
+         return f"Error: unknown agent '{agent}'. Configure it under 'a2a_agents' in config.yaml or pass a full http(s):// URL."
++    files = None
++    if args.get("files"):
++        if not exchange.is_loopback_url(peer["url"]):
++            return f"Error: {exchange.REMOTE_REFUSED} (peer '{agent}' is at {peer['url']}); nothing was sent."
++        try:
++            files = exchange.check_outbound(args["files"])
++        except ValueError as e:
++            return f"Error: {e}; nothing was sent."
+     wait = _as_bool(args.get("wait"))
+     if not (peer.get("async") if wait is None else not wait):
+-        return _call_blocking(agent, peer, message, context_id)
++        return _call_blocking(agent, peer, message, context_id, files=files)
+     from . import follower as _follower
+     if (fol := _follower.current_follower()) is None:
+-        return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_FOLLOWER)
++        return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_FOLLOWER, files=files)
+     if not fol.injection_allowed():
+         return _call_blocking(agent, peer, message, context_id,
+-                              note=_BLOCKING_NO_INJECTION.format(plugin_id=getattr(fol.ctx, "plugin_id", "platforms/a2a")))
++                              note=_BLOCKING_NO_INJECTION.format(plugin_id=getattr(fol.ctx, "plugin_id", "platforms/a2a")),
++                              files=files)
+     if (caller := _follower.capture_caller()) is None:
+-        return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_SESSION)
++        return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_SESSION, files=files)
+     try:
+         payload, ctx, rpc_url, rpc_id, tenant = _post_send_message(
+-            agent, peer, message, context_id, configuration={"returnImmediately": True})
++            agent, peer, message, context_id, configuration={"returnImmediately": True}, files=files)
+     except Exception as e:
+         return _call_error(agent, e)
+     task_id = str(payload.get("id") or "") if isinstance(payload, dict) else ""
+@@ -264,9 +290,10 @@ def _call_error(agent: str, e: Exception) -> str:
+     return f"Error: call to '{agent}' failed — {e}."
+ 
+ 
+-def _call_blocking(agent: str, peer: dict, message: str, context_id: str, note: str = "") -> str:
++def _call_blocking(agent: str, peer: dict, message: str, context_id: str, note: str = "",
++                   files: Optional[list[str]] = None) -> str:
+     try:
+-        reply, reply_ctx, state = _send_task(agent, peer, message, context_id)
++        reply, reply_ctx, state = _send_task(agent, peer, message, context_id, files=files)
+     except Exception as e:
+         return _call_error(agent, e)
+     return _format_reply(agent, reply, reply_ctx, state, note=note)
+@@ -530,6 +557,9 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
+                  {"agent": _str("Configured peer name (from a2a_agents) or a full http(s):// URL."),
+                   "message": _str("The task / message to send the peer, in natural language."),
+                   "context_id": _str("Optional: context id from a prior reply, to continue the conversation."),
++                  "files": {"type": "array", "items": {"type": "string"},
++                            "description": "Optional: paths of local files to hand the peer (same-host peers only; "
++                            "max 10 files of 100 MB). Files the peer returns are listed in its reply."},
+                   "wait": {"type": "boolean", "description": "Optional: true waits for the reply (blocking); false "
+                            "returns a task id at once and delivers the result later as a new message. Default: "
+                            "the peer's 'async' setting (blocking when unset)."}},
+diff --git a/tests/plugins/test_a2a_files.py b/tests/plugins/test_a2a_files.py
+new file mode 100644
+index 0000000000..406e1a6fab
+--- /dev/null
++++ b/tests/plugins/test_a2a_files.py
+@@ -0,0 +1,222 @@
++"""A2A same-host file transfer (D9): a2a_call ``files`` staged as file:// Parts in the shared exchange
++folder, verified and linked into the receiver's own home; result files returned by ``[A2A_FILE]``
++lines or turn attachments (sent after the final text); refusals; remote peers; clean-up."""
++
++from __future__ import annotations
++
++import asyncio
++import contextvars
++import hashlib
++import os
++import re
++import time
++from pathlib import Path
++
++import pytest
++
++from gateway.platforms.event import ProcessingOutcome
++from plugins.platforms.a2a import exchange, follower, protocol, tools
++from tests.plugins.test_a2a_async import _adapter, _free_port, _live, _rpc
++from tests.plugins.test_a2a_async_client import SESSION_KEY, FakeCtx, _call, _config, _home, _until
++
++
++@pytest.fixture(autouse=True)
++def _clean(monkeypatch):
++    for var in ("A2A_BEARER_TOKEN", "A2A_PEER_TOKENS", "A2A_HOST", "A2A_TRUSTED_PEERS"):
++        monkeypatch.delenv(var, raising=False)
++    yield
++    for fol in list(follower._followers.values()):
++        follower.stop_follower(fol)
++    follower._contexts.clear()
++
++
++def _sha(path) -> str:
++    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
++
++
++def _file_agent(monkeypatch, out_size: int = 5 * 1024 * 1024, *, attach: bool = False, lines: tuple = ()):
++    """Live adapter whose agent records the files it got, writes ``out_size`` bytes into the
++    context folder named in the task and returns them by ``[A2A_FILE]`` line or (``attach``) as an
++    attachment sent AFTER its final text, as the gateway does. ``lines``: extra reply lines."""
++    adapter, url, seen = _adapter(monkeypatch, reply=None)
++    got: dict = {"received": [], "out": []}
++
++    async def handle_message(event):
++        seen.append(event)
++        got["text"] = event.text
++        got["received"] += [(p, _sha(p)) for p in re.findall(r"saved at: (\S+)\]", event.text)]
++        folder = Path(re.search(r"write it into (\S+)/ and", event.text).group(1))
++        out = folder / "result.bin"
++        out.write_bytes(os.urandom(out_size))
++        got["out"].append(_sha(out))
++        chat, tid = event.source.chat_id, event.message_id
++        key = adapter._task_sessions[tid]
++        adapter._active_sessions[key] = asyncio.Event()  # the turn runs while it delivers
++        try:
++            body = "\n".join(["RESULT READY", *(() if attach else (f"[A2A_FILE] {out}",)), *lines])
++            await adapter.send(chat, body, reply_to=tid, metadata={"notify": True})
++            if attach:
++                await adapter.send_document(chat, str(out), reply_to=tid)
++        finally:
++            adapter._active_sessions.pop(key, None)
++        await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
++
++    adapter.handle_message = handle_message  # type: ignore[method-assign]
++    return adapter, url, got
++
++
++def _received(text: str) -> list[Path]:
++    return [Path(p) for p in re.findall(r"\[file received: (\S+)\]", text)]
++
++
++# ── G1: 20 MB there, 5 MB back, blocking and async ───────────────────────────
++
++def test_blocking_round_trip_20mb_there_5mb_back(monkeypatch, tmp_path):
++    src = tmp_path / "input.dat"
++    src.write_bytes(os.urandom(20 * 1024 * 1024))
++    peer, url, got = _file_agent(monkeypatch)
++    _config(monkeypatch, url, is_async=False)
++    out = _live(peer, lambda: _call({"files": [str(src)]}))
++    [(path, sha)] = got["received"]
++    assert sha == _sha(src) and Path(path).is_relative_to(_home() / "cache") and Path(path) != src
++    [back] = _received(out)
++    assert _sha(back) == got["out"][0] and back.is_relative_to(_home() / exchange.FILES_DIR)
++    assert "RESULT READY" in out and "[A2A_FILE]" not in out
++
++
++def test_async_round_trip_files_delivered_by_follower(monkeypatch, tmp_path):
++    from gateway.config import PlatformConfig
++    from plugins.platforms.a2a.adapter import A2AAdapter
++
++    src = tmp_path / "input.dat"
++    src.write_bytes(os.urandom(20 * 1024 * 1024))
++    peer, url, got = _file_agent(monkeypatch)
++    caller_port = _free_port()
++    monkeypatch.setenv("A2A_PORT", str(caller_port))
++    caller = A2AAdapter(PlatformConfig(enabled=True, extra={"port": caller_port}))
++    _config(monkeypatch, url, is_async=True)
++    ctx = FakeCtx()
++    follower.register_context(ctx)
++
++    async def run():
++        assert await peer.connect() and await caller.connect()
++        try:
++            out = await asyncio.to_thread(_call, {"files": [str(src)]})
++            assert "accepted" in out, out
++            assert await asyncio.to_thread(_until, lambda: ctx.calls, 30)
++        finally:
++            await caller.disconnect()
++            await peer.disconnect()
++
++    asyncio.run(run())
++    assert got["received"][0][1] == _sha(src)
++    [call] = ctx.calls
++    assert call["session_key"] == SESSION_KEY
++    [back] = _received(call["content"])
++    assert _sha(back) == got["out"][0]
++
++
++# ── G5: an attachment sent after the final text is part of the result ────────
++
++def test_attachment_after_final_text_is_a_result_file(monkeypatch):
++    peer, url, got = _file_agent(monkeypatch, out_size=1024, attach=True)
++    _config(monkeypatch, url, is_async=False)
++    out = _live(peer, lambda: _call({}))
++    [back] = _received(out)
++    assert _sha(back) == got["out"][0] and "RESULT READY" in out
++
++
++# ── G2: inbound refusals ─────────────────────────────────────────────────────
++
++def _part(path: Path, *, size=None, sha=None, name="f.txt") -> dict:
++    data = path.read_bytes() if path.exists() else b""
++    return exchange.file_part(path, name, len(data) if size is None else size,
++                              hashlib.sha256(data).hexdigest() if sha is None else sha)
++
++
++def test_inbound_refusals(monkeypatch, tmp_path):
++    ctx = "ctx-refusals"
++    folder = exchange.context_dir(ctx)
++    folder.mkdir(parents=True)
++    good = folder / "good.txt"
++    good.write_text("ok")
++    outside = tmp_path / "outside.txt"
++    outside.write_text("secret")
++    other = exchange.context_dir("ctx-other")
++    other.mkdir(parents=True)
++    (other / "theirs.txt").write_text("theirs")
++    (folder / "link.txt").symlink_to(outside)
++    (folder / "linkdir").symlink_to(tmp_path)
++    parts = [_part(good, name="good.txt"), _part(outside, name="outside.txt"),
++             _part(other / "theirs.txt", name="theirs.txt"),
++             {**_part(outside, name="link.txt"), "url": exchange.file_url(folder / "link.txt")},
++             {**_part(outside, name="parent.txt"), "url": exchange.file_url(folder / "linkdir" / "outside.txt")},
++             _part(good, size=3, name="size.txt"), _part(good, sha="0" * 64, name="sha.txt")]
++    adapter, url, seen = _adapter(monkeypatch)
++    msg = protocol.text_message(protocol.ROLE_USER, "take these", context_id=ctx)
++    msg["parts"] += parts
++    _live(adapter, lambda: _rpc(url, "SendMessage", {"message": msg}))
++    text = seen[0].text
++    assert re.search(r"'good.txt' from the peer, saved at: ", text)
++    for name in ("outside.txt", "theirs.txt", "link.txt", "parent.txt", "size.txt", "sha.txt"):
++        assert f"[file refused: {name}: " in text, (name, text)
++    assert text.count("saved at:") == 1
++
++
++# ── G3: result-file refusals ─────────────────────────────────────────────────
++
++def test_result_file_refusals(monkeypatch):
++    env = _home() / ".env"
++    env.write_text("API_KEY=x")
++    other = exchange.context_dir("ctx-someone-else")
++    other.mkdir(parents=True)
++    (other / "theirs.bin").write_bytes(b"theirs")
++    peer, url, _got = _file_agent(monkeypatch, out_size=16,
++                                  lines=(f"[A2A_FILE] {env}", "[A2A_FILE] ~/.env", f"[A2A_FILE] {other / 'theirs.bin'}"))
++    _config(monkeypatch, url, is_async=False)
++    out = _live(peer, lambda: _call({}))
++    assert len(_received(out)) == 1  # the agent's own result.bin
++    assert out.count("[file refused: .env: only files inside") == 2
++    assert "[file refused: theirs.bin: only files inside" in out
++
++
++# ── G4: remote peers ─────────────────────────────────────────────────────────
++
++def test_files_to_remote_peer_refused_nothing_sent(monkeypatch, tmp_path):
++    src = tmp_path / "a.txt"
++    src.write_text("x")
++    _config(monkeypatch, "http://203.0.113.7:9900/", is_async=False)
++    sent = []
++    monkeypatch.setattr(tools, "_http_json", lambda *a, **k: sent.append(a) or {})
++    out = _call({"files": [str(src)]})
++    assert exchange.REMOTE_REFUSED in out and "nothing was sent" in out and not sent
++    assert not (exchange.exchange_root()).exists() or not any(exchange.exchange_root().iterdir())
++
++
++def test_files_refused_when_card_points_rpc_off_host(monkeypatch, tmp_path):
++    src = tmp_path / "a.txt"
++    src.write_text("x")
++    _config(monkeypatch, "http://127.0.0.1:9/", is_async=False)
++    monkeypatch.setattr(tools, "_peer_endpoint", lambda *a: ("http://203.0.113.7:9900/rpc", ""))
++    posted = []
++    monkeypatch.setattr(tools, "_http_post_json", lambda *a, **k: posted.append(a) or {})
++    out = _call({"files": [str(src)]})
++    assert exchange.REMOTE_REFUSED in out and not posted
++
++
++# ── G6: clean-up ─────────────────────────────────────────────────────────────
++
++def test_cleanup_removes_only_entries_older_than_7_days():
++    later = time.time() + 8 * 86400
++    old_ex = exchange.context_dir("ctx-old") / "old.bin"
++    young_ex = exchange.context_dir("ctx-young") / "young.bin"
++    old_in = _home() / exchange.FILES_DIR / "ctx-old" / "old.bin"
++    young_in = _home() / exchange.FILES_DIR / "ctx-young" / "young.bin"
++    for p in (old_ex, young_ex, old_in, young_in):
++        p.parent.mkdir(parents=True, exist_ok=True)
++        p.write_bytes(b"x")
++    for p in (young_ex, young_in):  # touched one hour before "now"
++        os.utime(p, (later - 3600, later - 3600))
++    assert contextvars.copy_context().run(exchange.cleanup, None, exchange.MAX_AGE_SECONDS, later) == 2
++    assert young_ex.exists() and young_in.exists()
++    assert not old_ex.exists() and not old_in.exists() and not old_ex.parent.exists()
+-- 
+2.47.3
+

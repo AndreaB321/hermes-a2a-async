@@ -1,0 +1,691 @@
+From dc10f2487ebd282a7753af758a4d476d7232772c Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:33:43 +0000
+Subject: [PATCH 06/13] feat(a2a): side question on a running task
+ (hermes/askTask, a2a_ask) and /stop-equivalent cancel (async stage 2, D8 +
+ D7)
+
+D8: a Hermes JSON-RPC extension `hermes/askTask` (taskId, question -> {answer})
+answers a side question about a running return-immediately task from a
+snapshot of its session through agent/side_question.py, the /btw path, within
+60 s, without touching the running turn, the anti-loop counter or the
+conversation log. Same auth, trust, rate limit and per-caller scoping as
+GetTask. The question is framed with wrap_inbound, the answer redacted. The
+two private GatewayRunner helpers /btw uses are reached in ask.py only; when
+they are missing the call answers a clear -32054 error, and a test asserts
+they still exist on the real runner class. A finished task gets -32053
+"task not running (state: ...)". Client tool a2a_ask(task_id, question, agent?).
+
+D7 follow-up: cancel_session_processing cancels only the asyncio handler;
+the agent keeps running its tool loop in the executor thread. /stop first
+calls the runner's _interrupt_and_clear_session (hard interrupt, run
+invalidated, slot dropped); CancelTask now does the same when the runner has
+it. The task's async row is read before its Future resolves, since the
+waiter thread releases it at once and the stop could otherwise find nothing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md   |  30 +++-
+ plugins/platforms/a2a/README.md   |  24 ++-
+ plugins/platforms/a2a/adapter.py  |  58 +++++++-
+ plugins/platforms/a2a/ask.py      | 102 +++++++++++++
+ plugins/platforms/a2a/plugin.yaml |   1 +
+ plugins/platforms/a2a/protocol.py |   2 +
+ plugins/platforms/a2a/tools.py    |  42 +++++-
+ tests/plugins/test_a2a_ask.py     | 234 ++++++++++++++++++++++++++++++
+ 8 files changed, 479 insertions(+), 14 deletions(-)
+ create mode 100644 plugins/platforms/a2a/ask.py
+ create mode 100644 tests/plugins/test_a2a_ask.py
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index df897d1804..fd74511365 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -45,6 +45,10 @@ must not touch core files.** A2A now lives entirely under
+   clears the mark when the peer does not confirm `canceled`.
+ - `a2a_task_list()` — this profile's `a2a_pending/*.json` (the directory is
+   under the profile home, so other profiles' calls never show).
++- `a2a_ask(task_id, question, agent?)` — `hermes/askTask` on the peer, peer
++  resolved as for `a2a_task_get`; waits up to 75 s (the peer gives up at 60).
++  A `method not found` answer is reported as "peer does not support side
++  questions".
+ 
+ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
+ 
+@@ -61,6 +65,23 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
+ - JSON-RPC methods: `message/send`, `message/stream` (SSE), `tasks/get`,
+   `tasks/list`, `tasks/cancel`, `tasks/subscribe`,
+   `tasks/pushNotificationConfig/create` (legacy `set` names accepted).
++- **Hermes extension `hermes/askTask`** (not in the A2A spec): params `taskId`,
++  `question`; result `{answer}`. Same auth, trust, rate limit and per-caller
++  task scoping as `GetTask`; not a message, so no anti-loop turn and nothing
++  written to the conversation log (one `ask` audit line). Only a running
++  return-immediately task of this adapter is answered; any other gets
++  `-32053` "task not running (state: ...)". The question is framed with
++  `security.wrap_inbound`, answered by `agent/side_question.py`
++  `answer_side_question` (the `/btw` path: a tool-less cache-parity fork of
++  the live agent, else a one-shot call) on a snapshot of the task's session
++  (the live agent's `_session_messages`, else the stored transcript), with a
++  60 s limit (the fork is interrupted when it passes); the answer is
++  redacted with `security.redact_outbound`. The inputs come from two private
++  `GatewayRunner` helpers `/btw` uses (`_resolve_session_agent_runtime` with
++  `record_notice=False`, `_cached_agent_for`), reached through
++  `adapter.gateway_runner` in `ask.py` only; when they are missing the call
++  answers `-32054` with a clear message, and a test asserts they still exist
++  on the real class.
+ - **Live-session injection (the #11025 insight):** inbound tasks route through
+   the normal `MessageEvent` → `handle_message` path keyed by the A2A
+   `contextId`, so the agent that answers is the same one serving the user —
+@@ -221,8 +242,13 @@ them (#11025 requirement). The `a2a_history` tool recalls them by context id.
+   served; the card advertises exactly that.
+ - **`tenant` field, extended Agent Card, `stateTransitionHistory`.**
+ - **True task abort for blocking tasks:** `CancelTask` on a running
+-  return-immediately task stops its turn through the core stop path
+-  (`cancel_session_processing` of the task's session, as `/stop` does), marks
++  return-immediately task stops its turn as `/stop` does: the runner's
++  `_interrupt_and_clear_session` (hard interrupt of the agent thread, run
++  generation bumped, slot dropped; reached through `adapter.gateway_runner`,
++  skipped when absent), then `cancel_session_processing` of the task's
++  session (which alone cancels only the asyncio handler, not the executor
++  thread running the tool loop). The task's async row is read before its
++  Future resolves, since the waiter thread releases it at once. It marks
+   it CANCELED, and a final reply the turn still sends completes nothing (its
+   task id is no longer pending). A blocking task is marked CANCELED and its
+   reply dropped, but its turn is not stopped. The caller's follower injects a
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 87157a75a7..18b14e071c 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -43,6 +43,8 @@ The agent gets eight tools:
+ - `a2a_task_get(task_id, agent?)` — state, latest progress and (once
+   finished) final text of a task on a peer.
+ - `a2a_task_cancel(task_id, agent?)` — cancel a task on a peer.
++- `a2a_ask(task_id, question, agent?)` — ask a busy peer a quick question
++  about its running task without interrupting it (Hermes peers only).
+ - `a2a_task_list()` — this profile's pending async calls.
+ 
+ ### Async calls
+@@ -69,8 +71,11 @@ text says the task was cancelled and no result will follow. The reply is also
+ written to the conversation log, so `a2a_history` shows it.
+ 
+ On the serving side, `CancelTask` on a running return-immediately task stops
+-the agent's turn (the same core stop path as `/stop`) and no reply is
+-delivered for it afterwards.
++the agent's turn as `/stop` does: the gateway runner's interrupt first (the
++agent thread's tool loop is hard-interrupted, the run invalidated and the
++session slot freed), then the cancel of the session's handler task. Cancelling
++the handler task alone would leave the agent thread running its tools. No
++reply is delivered for the task afterwards.
+ 
+ Delivery injects the message into the caller's session, which the plugin may
+ do only with this grant in the calling profile's `config.yaml` (the gateway
+@@ -111,6 +116,21 @@ profile's, or one already delivered) pass `agent` (the configured peer name or
+ URL). None of the three sends a message, so none moves the peer's anti-loop
+ turn counter (a cancel, like any `CancelTask`, resets it on the peer).
+ 
++#### Side questions
++
++`a2a_ask(task_id, question)` asks the peer a quick question about a task it is
++still running ("how far are you?", "what have you found so far?"). The peer
++answers it the way `/btw` does: one model call on a snapshot of the task's
++conversation (the running turn's own steps when its agent is live), with no
++tools, while the task keeps running untouched. It is not a message: the
++peer's anti-loop counter and conversation log do not move. The peer answers
++within 60 s or returns an error; a task that has finished gets
++`task not running (state: ...)`. The tool finds the peer like `a2a_task_get`.
++
++It uses `hermes/askTask`, a **Hermes extension** to A2A JSON-RPC (params
++`taskId`, `question`; result `{answer}`). Peers that are not Hermes answer
++"method not found", which the tool reports as unsupported.
++
+ `a2a_call` runs blocking instead, and says so in its result, when the A2A
+ platform is not connected in this process for the calling profile (e.g. the
+ CLI), when `allow_gateway_injection` is not granted, or when the call has no
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 17dafed6d0..8881417452 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -30,7 +30,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+ from gateway.config import Platform
+ from gateway.platforms._shared import coerce_port as _to_int, get_scoped_secret as _get_scoped_secret
+ 
+-from . import follower, protocol, security
++from . import ask, follower, protocol, security
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -79,6 +79,8 @@ _METHOD_TABLE = (
+     ("_rpc_push_config_get", "GetTaskPushNotificationConfig", "tasks/pushNotificationConfig/get"),
+     ("_rpc_push_config_list", "ListTaskPushNotificationConfigs", "tasks/pushNotificationConfig/list"),
+     ("_rpc_push_config_delete", "DeleteTaskPushNotificationConfig", "tasks/pushNotificationConfig/delete"),
++    # Hermes extension (not in the A2A spec): a side question about a running task (D8).
++    ("_rpc_ask_task", "hermes/askTask"),
+ )
+ # JSON-RPC method -> (adapter handler name, is_v1)
+ _METHODS: dict[str, tuple[str, bool]] = {
+@@ -1002,30 +1004,72 @@ class A2AAdapter(BasePlatformAdapter):
+             return error or _err(req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}")
+         if rec["state"] in protocol.TERMINAL_STATES:
+             return _err(req_id, protocol.ERR_TASK_NOT_CANCELABLE, f"task {task_id} already {rec['state']}")
++        with self._pending_lock:  # read first: once the Future resolves, the waiter thread releases it
++            async_entry = self._async_tasks.get(task_id)
+         self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
+         self._turns.reset(rec["context_id"])
+         self._resolve_task(task_id, protocol.STATE_CANCELED, "")
+-        self._stop_turn(task_id)
++        self._stop_turn(task_id, async_entry, peer)
+         rec = self.tasks.get(task_id, *self._task_scope(agent, peer)) or rec
+         return _ok(req_id, protocol.TaskStore.to_task(rec))
+ 
+-    def _stop_turn(self, task_id: str) -> bool:
+-        """Stop the agent turn of a running return-immediately task through the core stop path
+-        (``cancel_session_processing`` of its session, as ``/stop`` does). The task is already
+-        CANCELED and its Future resolved, so a final reply the turn still sends completes nothing."""
++    def _rpc_ask_task(self, req_id: Any, params: dict, agent: Optional[dict] = None, peer: str = "") -> dict:
++        """Hermes extension ``hermes/askTask``: answer a side question about a running async task from
++        a snapshot of its session (``ask.py``), without interrupting its turn. Not a message: the
++        anti-loop counter and the conversation log are untouched."""
++        task_id, rec, error = self._find_task(req_id, params, agent, peer)
++        if error or rec is None:
++            return error or _err(req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}")
++        question = str(params.get("question") or "").strip()
++        if not question:
++            return _err(req_id, protocol.ERR_INVALID_PARAMS, "question is required")
+         with self._pending_lock:
+             entry = self._async_tasks.get(task_id)
++        if rec["state"] in protocol.TERMINAL_STATES or not entry or not entry[1]:
++            how = "" if rec["state"] in protocol.TERMINAL_STATES else " as an async task of this agent"
++            return _err(req_id, protocol.ERR_TASK_NOT_RUNNING, f"task not running{how} (state: {rec['state']})")
++        security.audit("ask", peer, task_id, question)
++        source = self.build_source(chat_id=rec["context_id"], chat_name=f"a2a:{peer}", chat_type="dm",
++                                   user_id=peer, user_name=peer)
++        try:
++            answer = ask.ask_session(getattr(self, "gateway_runner", None), source, entry[1],
++                                     security.wrap_inbound(peer, question), self._scope_ctx.copy())
++        except ask.AskUnavailable as e:
++            return _err(req_id, protocol.ERR_ASK_UNAVAILABLE, security.redact_outbound(str(e)))
++        return _ok(req_id, {"answer": security.redact_outbound(answer)})
++
++    def _stop_turn(self, task_id: str, entry: Optional[tuple[str, str, float]], peer: str = "") -> bool:
++        """Stop the agent turn of a running return-immediately task as ``/stop`` does: the runner's
++        interrupt (hard-interrupts the agent thread's tool loop, invalidates the run, frees the slot),
++        then ``cancel_session_processing`` of its session. The task is already CANCELED and its Future
++        resolved, so a final reply the turn still sends completes nothing. ``entry``: the task's
++        ``_async_tasks`` row, read before its Future resolved."""
+         session_key = entry[1] if entry else ""
+         if not session_key or self._loop is None:
+             return False
++        source = self.build_source(chat_id=entry[0], chat_name=f"a2a:{peer}", chat_type="dm", user_id=peer, user_name=peer)
+         try:
+-            asyncio.run_coroutine_threadsafe(self.cancel_session_processing(session_key), self._loop)
++            asyncio.run_coroutine_threadsafe(self._stop_session_turn(session_key, source), self._loop)
+         except Exception:
+             logger.warning("A2A: could not stop the turn of cancelled task %s", task_id, exc_info=True)
+             return False
+         logger.info("A2A: task %s cancelled; stopping the turn of session %s", task_id, session_key)
+         return True
+ 
++    async def _stop_session_turn(self, session_key: str, source) -> None:
++        """``cancel_session_processing`` alone cancels only the asyncio handler; the agent runs in an
++        executor thread, so its tool loop would go on. ``/stop`` (gateway/slash_commands.py) first
++        calls the runner's ``_interrupt_and_clear_session``; so does this, when the runner has it."""
++        interrupt = getattr(getattr(self, "gateway_runner", None), "_interrupt_and_clear_session", None)
++        if callable(interrupt):
++            try:
++                from gateway.run import _INTERRUPT_REASON_STOP  # a control reason, never read as user text
++                await interrupt(session_key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
++                                invalidation_reason="a2a_task_cancel")
++            except Exception:
++                logger.warning("A2A: runner interrupt of session %s failed", session_key, exc_info=True)
++        await self.cancel_session_processing(session_key)
++
+     def _register_inline_push(self, task_id: str, params: dict, agent: Optional[dict] = None, peer: str = "") -> None:
+         """v1.0: message/send can carry configuration.taskPushNotificationConfig."""
+         cfg = (params.get("configuration") or {}).get("taskPushNotificationConfig") or {}
+diff --git a/plugins/platforms/a2a/ask.py b/plugins/platforms/a2a/ask.py
+new file mode 100644
+index 0000000000..34c6a243ea
+--- /dev/null
++++ b/plugins/platforms/a2a/ask.py
+@@ -0,0 +1,102 @@
++"""Side question on a running A2A task (Hermes extension ``hermes/askTask``): one model call on a
++snapshot of the task's session, as ``/btw`` makes it (``agent/side_question.py``). The running turn,
++its history and its prompt cache are untouched; the fork answering it may call no tool."""
++
++from __future__ import annotations
++
++import contextvars
++import logging
++import threading
++from concurrent.futures import Future
++from concurrent.futures import TimeoutError as FuturesTimeout
++from typing import Any
++
++logger = logging.getLogger(__name__)
++
++ASK_TIMEOUT = 60.0  # seconds a peer waits for the answer
++
++# GatewayRunner internals /btw uses (gateway/slash_commands.py ``_handle_btw_command``). This module is
++# the plugin's only user of them; tests assert they still exist on the real runner class.
++RUNNER_METHODS = ("_resolve_session_agent_runtime", "_cached_agent_for")
++
++
++class AskUnavailable(RuntimeError):
++    """The side question cannot be answered here (no runner, no provider, timeout, failure)."""
++
++
++def session_inputs(runner: Any, source: Any, session_key: str) -> tuple[list, Any, dict]:
++    """(history snapshot, live agent or None, main_runtime) of ``session_key``: the inputs /btw
++    gives ``answer_side_question``. The live agent's in-turn messages are the snapshot when it has
++    them (the running task's own steps); otherwise the session's stored transcript."""
++    missing = [m for m in RUNNER_METHODS if not callable(getattr(runner, m, None))]
++    if runner is None or missing:
++        raise AskUnavailable("side questions are unavailable: this gateway does not expose "
++                             + (", ".join(missing) if runner is not None else "its runner to the A2A adapter"))
++    model, rt = runner._resolve_session_agent_runtime(source=source, record_notice=False)
++    parent = runner._cached_agent_for(session_key)
++    history = list(getattr(parent, "_session_messages", None) or [])
++    store = getattr(runner, "session_store", None)
++    session_id = getattr(parent, "session_id", None) or (store.peek_session_id(session_key) if store else None)
++    if not history and store is not None and session_id:
++        history = list(store.load_transcript(session_id) or [])
++    if not history:
++        raise AskUnavailable("the task's session has no conversation to answer from yet")
++    if not (rt or {}).get("api_key"):
++        raise AskUnavailable("no model provider is configured for side questions")
++    runtime = {"model": model, **{k: rt.get(k) for k in ("provider", "base_url", "api_key", "api_mode")},
++               "session_id": session_id}
++    return history, parent, runtime
++
++
++class _Stop:
++    """Interrupts the cache-parity fork once the peer stopped waiting (as the TUI's /btw holder)."""
++
++    def __init__(self) -> None:
++        self.stopped = threading.Event()
++        self._lock = threading.Lock()
++        self._fork = None
++
++    def set_fork(self, fork: Any) -> None:
++        with self._lock:
++            self._fork = fork
++        if fork is not None and self.stopped.is_set():
++            self.stop()
++
++    def stop(self) -> None:
++        self.stopped.set()
++        with self._lock:
++            fork = self._fork
++        if fork is not None:
++            from agent.interrupt_compat import request_hard_interrupt
++            request_hard_interrupt(fork, None)
++
++
++def ask_session(runner: Any, source: Any, session_key: str, question: str,
++                scope: contextvars.Context, timeout: float | None = None) -> str:
++    """Answer ``question`` (already framed) about ``session_key``'s conversation within ``timeout``
++    seconds, run in ``scope`` (the adapter's profile). Raises ``AskUnavailable``."""
++    timeout = ASK_TIMEOUT if timeout is None else timeout
++    done: Future = Future()
++    stop = _Stop()
++
++    def body() -> None:
++        try:
++            from agent.side_question import answer_side_question
++            history, parent, runtime = session_inputs(runner, source, session_key)
++            done.set_result(answer_side_question(question, history, parent_agent=parent, main_runtime=runtime,
++                                                 timeout=timeout, on_fork=stop.set_fork,
++                                                 should_stop=stop.stopped.is_set) or "")
++        except BaseException as e:  # the waiter reports it; nothing escapes the thread
++            done.set_exception(e)
++
++    threading.Thread(target=lambda: scope.run(body), name="a2a-ask", daemon=True).start()
++    try:
++        return done.result(timeout=timeout)
++    except FuturesTimeout:
++        stop.stop()
++        raise AskUnavailable(f"no answer within {timeout:g} s") from None
++    except AskUnavailable:
++        raise
++    except Exception as e:
++        logger.warning("A2A: side question failed: %s", e)
++        raise AskUnavailable(f"side question failed: {e}") from e
+diff --git a/plugins/platforms/a2a/plugin.yaml b/plugins/platforms/a2a/plugin.yaml
+index f52258b7bd..520aa6d0d7 100644
+--- a/plugins/platforms/a2a/plugin.yaml
++++ b/plugins/platforms/a2a/plugin.yaml
+@@ -39,6 +39,7 @@ provides_tools:
+   - a2a_task_get
+   - a2a_task_cancel
+   - a2a_task_list
++  - a2a_ask
+ # requires_env / optional_env are surfaced in the `hermes config` UI via the
+ # platform-plugin env var injector in hermes_cli/config.py.
+ requires_env: []
+diff --git a/plugins/platforms/a2a/protocol.py b/plugins/platforms/a2a/protocol.py
+index d53441fd4f..ea4e999e5f 100644
+--- a/plugins/platforms/a2a/protocol.py
++++ b/plugins/platforms/a2a/protocol.py
+@@ -38,6 +38,8 @@ INPUT_REQUIRED_MARKER = "[INPUT_REQUIRED]"
+ ERR_PARSE, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND = -32700, -32602, -32601
+ ERR_TASK_NOT_FOUND, ERR_TASK_NOT_CANCELABLE = -32001, -32002  # A2A spec: TaskNotFoundError / TaskNotCancelableError
+ ERR_UNAUTHORIZED, ERR_RATE_LIMITED, ERR_UNTRUSTED_PEER = -32050, -32051, -32052
++# Hermes extension hermes/askTask: the task has no running turn / no answer could be given.
++ERR_TASK_NOT_RUNNING, ERR_ASK_UNAVAILABLE = -32053, -32054
+ 
+ # Anti-loop: max inbound turns per context. A2A_MAX_PINGPONG_TURNS env, capped at 20.
+ _DEFAULT_MAX_PINGPONG, _HARD_MAX_PINGPONG = 5, 20
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index f3c0857b92..cedb3ab8f2 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -344,13 +344,13 @@ def _task_target(args: dict) -> tuple[Optional[dict], str]:
+     return {"peer": agent, "rpc_url": rpc_url, "task_id": task_id, "tenant": tenant, "pending": False}, ""
+ 
+ 
+-def _task_rpc(method: str, target: dict) -> dict:
++def _task_rpc(method: str, target: dict, extra: Optional[dict] = None, max_timeout: int = 30) -> dict:
+     """One task RPC (never SendMessage) -> the JSON-RPC response."""
+     from . import follower as _follower
+     headers, params = _follower.task_request(target)
+-    body = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": method, "params": params}
++    body = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": method, "params": {**params, **(extra or {})}}
+     timeout = int((_resolve_peer(target["peer"]) or {}).get("timeout", _DEFAULT_TIMEOUT))
+-    return _http_post_json(target["rpc_url"], body, headers, min(timeout, 30))
++    return _http_post_json(target["rpc_url"], body, headers, min(timeout, max_timeout))
+ 
+ 
+ def _task_header(target: dict, task: dict, state: str) -> str:
+@@ -415,6 +415,32 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
+             + (" No '[A2A result]' message will follow for it." if target["pending"] else ""))
+ 
+ 
++_ASK_METHOD = "hermes/askTask"  # Hermes extension; a non-Hermes peer answers "method not found"
++_ASK_WAIT = 75  # seconds: the peer answers or gives up within 60
++
++
++def a2a_ask(args: dict, **_: Any) -> str:
++    """Side question to a busy peer about its running task; the task keeps running untouched."""
++    question = str(args.get("question") or "").strip()
++    if not question:
++        return "Error: 'question' is required."
++    target, error = _task_target(args)
++    if target is None:
++        return error
++    try:
++        resp = _task_rpc(_ASK_METHOD, target, {"question": question}, max_timeout=_ASK_WAIT)
++    except Exception as e:
++        return _call_error(target["peer"], e)
++    if "error" in resp:
++        err = resp["error"] if isinstance(resp["error"], dict) else {"message": resp["error"]}
++        if err.get("code") == protocol.ERR_METHOD_NOT_FOUND:
++            return f"Error: peer '{target['peer']}' does not support side questions ({_ASK_METHOD} is a Hermes extension)."
++        return f"Error: peer '{target['peer']}' could not answer: {err.get('message', err)}"
++    answer = str((resp.get("result") or {}).get("answer") or "").strip() if isinstance(resp.get("result"), dict) else ""
++    return (f"[{target['peer']} · task {target['task_id']} · side answer; the task keeps running]\n"
++            + (answer or "(empty answer)"))
++
++
+ def a2a_task_list(args: dict | None = None, **_: Any) -> str:
+     """This profile's pending async a2a_call tasks."""
+     from . import follower as _follower
+@@ -530,6 +556,16 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
+                          "agent": _str("Optional: the peer's configured name or URL; needed only for a task "
+                                        "that is not one of this profile's pending async calls.")},
+                         ["task_id"]),
++    "a2a_ask": (a2a_ask,
++                "Ask a busy remote A2A agent a quick question about a task it is still running (e.g. an async "
++                "a2a_call): how far it is, what it found so far. The peer answers from a snapshot of its "
++                "conversation without interrupting the task, which keeps running. Peers other than Hermes may "
++                "not support it.",
++                {"task_id": _str("Task id returned by a2a_call (or listed by a2a_task_list)."),
++                 "question": _str("The question, in natural language."),
++                 "agent": _str("Optional: the peer's configured name or URL; needed only for a task that "
++                               "is not one of this profile's pending async calls.")},
++                ["task_id", "question"]),
+     "a2a_task_list": (a2a_task_list,
+                       "List this profile's pending async A2A calls: peer, task id, context id, age in seconds and "
+                       "last known state.", {}, []),
+diff --git a/tests/plugins/test_a2a_ask.py b/tests/plugins/test_a2a_ask.py
+new file mode 100644
+index 0000000000..b15d7f3772
+--- /dev/null
++++ b/tests/plugins/test_a2a_ask.py
+@@ -0,0 +1,234 @@
++"""A2A side question (D8, Hermes extension ``hermes/askTask`` + the ``a2a_ask`` tool) and the full
++``/stop``-equivalent cancel (D7 follow-up), against a live peer adapter with a fake gateway runner.
++The side question is answered from the task session's snapshot while the task keeps running; the
++anti-loop counter never moves; a finished task or a runner without the /btw helpers gets a clear error."""
++
++from __future__ import annotations
++
++import asyncio
++import inspect
++import time
++
++import pytest
++
++from gateway.run import GatewayRunner, _INTERRUPT_REASON_STOP, _is_control_interrupt_message
++from plugins.platforms.a2a import ask, protocol, security, tools
++from tests.plugins.test_a2a_async import _adapter, _get_task, _live, _no_tokens, _rpc, _send
++from tests.plugins.test_a2a_async_cancel import _final
++
++LIVE_HISTORY = [{"role": "user", "content": "long job"}, {"role": "assistant", "content": "step 3 of 5"}]
++
++
++class FakeAgent:
++    session_id = "sess-1"
++    _session_messages = LIVE_HISTORY
++
++
++class FakeRunner:
++    """The GatewayRunner surface the plugin reaches (names checked against the real class below)."""
++
++    def __init__(self):
++        self.calls: list = []
++
++    def _resolve_session_agent_runtime(self, *, source=None, record_notice=True, **_):
++        self.calls.append(("runtime", source.chat_id, record_notice))
++        return "model-x", {"api_key": "k", "provider": "prov", "base_url": "http://llm", "api_mode": "chat"}
++
++    def _profile_name_for_source(self, source, **_):
++        return None
++
++    def _cached_agent_for(self, session_key, **_):
++        self.calls.append(("agent", session_key))
++        return FakeAgent()
++
++    async def _interrupt_and_clear_session(self, session_key, source, *, interrupt_reason, invalidation_reason, **_):
++        self.calls.append(("interrupt", session_key, source.chat_id, interrupt_reason))
++
++
++@pytest.fixture
++def side_answers(monkeypatch):
++    """Mocked ``answer_side_question``: records its inputs, answers (after ``delay``) with ``answer``."""
++    seen: list = []
++    cfg = {"answer": "Halfway: 3 of 5 done. Mail ops@example.com", "delay": 0.0}
++
++    def fake(question, history, *, parent_agent=None, main_runtime=None, timeout=None, **_):
++        seen.append({"question": question, "history": list(history), "parent": parent_agent,
++                     "runtime": main_runtime, "timeout": timeout})
++        time.sleep(cfg["delay"])
++        return cfg["answer"]
++
++    monkeypatch.setattr("agent.side_question.answer_side_question", fake)
++    return seen, cfg
++
++
++def _peer(monkeypatch, runner=None, **kw):
++    peer, url, _seen = _adapter(monkeypatch, **kw)
++    peer.gateway_runner = runner
++    monkeypatch.setattr(tools, "_load_config", lambda: {"a2a_agents": {"peer": {"url": url}}})
++    return peer, url
++
++
++def _ask(task_id: str, question: str = "How far are you?") -> str:
++    return tools.a2a_ask({"task_id": task_id, "agent": "peer", "question": question})
++
++
++def test_ask_answers_while_the_task_keeps_running(monkeypatch, side_answers):
++    """G1: an answer from the side-question function, the task stays WORKING, its later final
++    result is unchanged, and the anti-loop counter does not move."""
++    seen, _cfg = side_answers
++    runner = FakeRunner()
++    peer, url = _peer(monkeypatch, runner, reply=None)
++
++    def flow():
++        task = _send(url, "long job")
++        turns_before = peer._turns._turns.get(task["contextId"])
++        t0 = time.monotonic()
++        out = _ask(task["id"])
++        elapsed = time.monotonic() - t0
++        after_ask = _get_task(url, task["id"])
++        turns_after = peer._turns._turns.get(task["contextId"])
++        _final(peer, task["contextId"], "REAL ANSWER", reply_to=task["id"])
++        deadline = time.monotonic() + 5
++        while (got := _get_task(url, task["id"]))["status"]["state"] == protocol.STATE_WORKING:
++            assert time.monotonic() < deadline
++            time.sleep(0.1)
++        return task, out, elapsed, after_ask, turns_before, turns_after, got
++
++    task, out, elapsed, after_ask, turns_before, turns_after, got = _live(peer, flow)
++    assert "side answer; the task keeps running" in out and "Halfway: 3 of 5 done." in out
++    assert "ops@example.com" not in out and "[redacted-email]" in out  # answer redacted outbound
++    assert elapsed < ask.ASK_TIMEOUT
++    [call] = seen
++    assert call["question"] == security.wrap_inbound("ip:127.0.0.1", "How far are you?")  # framed like inbound text
++    assert call["history"] == LIVE_HISTORY and isinstance(call["parent"], FakeAgent)
++    assert call["runtime"]["model"] == "model-x" and call["runtime"]["api_key"] == "k"
++    assert call["runtime"]["session_id"] == "sess-1" and call["timeout"] == ask.ASK_TIMEOUT
++    assert ("runtime", task["contextId"], False) in runner.calls  # read-only runtime lookup
++    assert after_ask["status"]["state"] == protocol.STATE_WORKING
++    assert turns_after == turns_before
++    assert got["status"]["state"] == protocol.STATE_COMPLETED
++    assert protocol.extract_text(got["artifacts"][0]) == "REAL ANSWER"
++
++
++def test_ask_on_a_finished_task_is_refused_with_its_state(monkeypatch, side_answers):
++    """G2: a finished task -> "task not running" with its state; nothing is asked."""
++    seen, _cfg = side_answers
++    peer, url = _peer(monkeypatch, FakeRunner(), delay=0.1, reply="DONE")
++
++    def flow():
++        task = _send(url, "quick job")
++        deadline = time.monotonic() + 5
++        while _get_task(url, task["id"])["status"]["state"] == protocol.STATE_WORKING:
++            assert time.monotonic() < deadline
++            time.sleep(0.1)
++        raw = _rpc(url, "hermes/askTask", {"taskId": task["id"], "question": "still there?"})
++        return raw, _ask(task["id"])
++
++    raw, out = _live(peer, flow)
++    assert raw["error"]["code"] == protocol.ERR_TASK_NOT_RUNNING
++    expected = f"task not running (state: {protocol.STATE_COMPLETED})"
++    assert raw["error"]["message"] == expected
++    assert out.startswith("Error:") and expected in out
++    assert seen == []
++
++
++@pytest.mark.parametrize("runner", [None, object()], ids=["no-runner", "runner-without-btw-helpers"])
++def test_ask_without_the_runner_helpers_is_a_clear_error(monkeypatch, side_answers, runner):
++    """G2: no runner, or one lacking the /btw helpers -> a clear error, the task untouched."""
++    seen, _cfg = side_answers
++    peer, url = _peer(monkeypatch, runner, reply=None)
++
++    def flow():
++        task = _send(url, "long job")
++        return _rpc(url, "hermes/askTask", {"taskId": task["id"], "question": "how far?"}), _get_task(url, task["id"])
++
++    raw, after = _live(peer, flow)
++    assert raw["error"]["code"] == protocol.ERR_ASK_UNAVAILABLE
++    assert raw["error"]["message"].startswith("side questions are unavailable")
++    if runner is not None:
++        assert all(m in raw["error"]["message"] for m in ask.RUNNER_METHODS)
++    assert after["status"]["state"] == protocol.STATE_WORKING and seen == []
++
++
++def test_ask_gives_up_after_the_timeout(monkeypatch, side_answers):
++    _seen, cfg = side_answers
++    cfg["delay"] = 3.0
++    monkeypatch.setattr(ask, "ASK_TIMEOUT", 0.5)
++    peer, url = _peer(monkeypatch, FakeRunner(), reply=None)
++
++    def flow():
++        task = _send(url, "long job")
++        return _rpc(url, "hermes/askTask", {"taskId": task["id"], "question": "how far?"})
++
++    raw = _live(peer, flow)
++    assert raw["error"]["code"] == protocol.ERR_ASK_UNAVAILABLE and "no answer within 0.5 s" in raw["error"]["message"]
++
++
++def test_real_runner_still_has_the_private_helpers_the_plugin_uses():
++    """G2: fails loudly when core renames or reshapes what ``ask.py`` and ``_stop_session_turn`` call."""
++    for name in (*ask.RUNNER_METHODS, "_interrupt_and_clear_session"):
++        assert hasattr(GatewayRunner, name), f"GatewayRunner.{name} is gone; update plugins/platforms/a2a"
++    assert {"source", "record_notice"} <= set(inspect.signature(GatewayRunner._resolve_session_agent_runtime).parameters)
++    assert {"interrupt_reason", "invalidation_reason"} <= set(
++        inspect.signature(GatewayRunner._interrupt_and_clear_session).parameters)
++    assert _is_control_interrupt_message(_INTERRUPT_REASON_STOP)  # never injected as user text
++
++
++def _cancel_flow(monkeypatch, *, waiter_wins_race: bool = False):
++    runner = FakeRunner()
++    peer, url = _peer(monkeypatch, runner, reply=None)
++    order: list = []
++
++    async def cancel_session_processing(session_key, **kwargs):
++        order.append(("cancel", session_key))
++        runner.calls.append(("cancel", session_key))
++
++    peer.cancel_session_processing = cancel_session_processing  # type: ignore[method-assign]
++    if waiter_wins_race:  # the waiter thread releases the async row the moment the Future resolves
++        resolve = peer._resolve_task
++
++        def resolve_then_release(task_id, state, text):
++            out = resolve(task_id, state, text)
++            peer._release_async(task_id)
++            return out
++
++        peer._resolve_task = resolve_then_release  # type: ignore[method-assign]
++
++    def flow():
++        task = _send(url, "long job")
++        session_key = peer._async_tasks[task["id"]][1]
++        cancelled = _rpc(url, "CancelTask", {"id": task["id"]})["result"]
++        deadline = time.monotonic() + 5
++        while not order:
++            assert time.monotonic() < deadline
++            time.sleep(0.05)
++        return task, session_key, cancelled
++
++    task, session_key, cancelled = _live(peer, flow)
++    return runner, order, task, session_key, cancelled
++
++
++def test_cancel_interrupts_the_agent_thread_like_stop(monkeypatch):
++    """D7: CancelTask runs the runner's /stop interrupt (agent thread hard-interrupted, run
++    invalidated) for the task's session, then cancels the handler task."""
++    runner, order, task, session_key, cancelled = _cancel_flow(monkeypatch)
++    interrupts = [c for c in runner.calls if c[0] == "interrupt"]
++    assert interrupts == [("interrupt", session_key, task["contextId"], _INTERRUPT_REASON_STOP)]
++    assert order == [("cancel", session_key)]
++    assert [c[0] for c in runner.calls if c[0] in ("interrupt", "cancel")] == ["interrupt", "cancel"]
++    assert cancelled["status"]["state"] == protocol.STATE_CANCELED
++
++
++def test_cancel_stops_the_turn_even_when_the_waiter_releases_first(monkeypatch):
++    """D7: the async row is read before the Future resolves, so the waiter thread releasing it at
++    once cannot leave the turn running."""
++    runner, order, _task, session_key, _cancelled = _cancel_flow(monkeypatch, waiter_wins_race=True)
++    assert order == [("cancel", session_key)]
++    assert [c[1] for c in runner.calls if c[0] == "interrupt"] == [session_key]
++
++
++def test_ask_tool_is_declared_and_registered():
++    from pathlib import Path
++    manifest = (Path(tools.__file__).parent / "plugin.yaml").read_text()
++    assert "\n  - a2a_ask\n" in manifest and "a2a_ask" in tools._TOOLS
++    assert "without interrupting" in tools._TOOLS["a2a_ask"][1]
+-- 
+2.47.3
+
