@@ -20,7 +20,9 @@ _PLATFORM_HINT = (
     "[INPUT_REQUIRED] followed by your question — the peer will be "
     "told the task needs input and can answer in the same context. "
     "To return a file to the peer, write it into the A2A exchange folder "
-    "named in the task and add a line [A2A_FILE] <path> to your final reply."
+    "named in the task and add a line [A2A_FILE] <path> to your final reply. "
+    "For an A2A task, if a command must run in the background, wait for it "
+    "to finish before giving your final answer when practical."
 )
 
 

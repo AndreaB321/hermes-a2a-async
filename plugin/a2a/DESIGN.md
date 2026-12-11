@@ -110,6 +110,21 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
   the base adapter holds no running or queued turn for its session key
   (`_active_sessions` / `_pending_messages`, read-only); an unknown session key
   is never failed.
+- **Background work of an async task:** the terminal tool caps foreground
+  commands, so the agent may move a long one to a background process and end
+  its turn with an interim answer, then answer for real in the turn the
+  gateway starts when the process exits (that turn's event id is not the task
+  id). So when a return-immediately task's final reply arrives (notify send,
+  held reply released by `on_processing_complete`, or a streamed final text)
+  while its session key owns a running process with `notify_on_complete`
+  (`process_registry.list_sessions(session_key=...)`, read-only), the task is
+  not completed: it stays WORKING, the reply becomes its progress prefixed
+  `waiting for background process: `, and it is marked awaiting. The next
+  final reply on its context, whatever its anchor, is the task's reply and is
+  checked the same way (a process still running keeps it waiting). Interim
+  sends stay progress. The orphan sweep skips an awaiting task; instead the
+  watchdog completes it with the reply it has once its session has run no
+  such process and no turn for 10 minutes. Blocking tasks are unchanged.
 - **Progress (`on_interim_message`):** `register()` subscribes the core
   `on_interim_message` hook, which fires only for the agent's own mid-turn
   assistant text (`agent/stream_delivery.py::_emit_interim_assistant_message`).

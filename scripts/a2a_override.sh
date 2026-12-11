@@ -17,6 +17,39 @@ homes() {
   for d in "$ROOT"/profiles/*/; do [[ -f "$d/config.yaml" ]] && echo "${d%/}"; done
 }
 
+
+# A user-installed copy of a plugin must be listed in plugins.enabled of each
+# profile (the bundled one loads without it). `hermes plugins enable` would also
+# add the plugin's toolset to every platform of the profile, which this script
+# avoids: it only inserts the plugins.enabled entry.
+ensure_enabled() {
+  python3 -I - "$1/config.yaml" <<'PY'
+import sys, yaml, pathlib
+p = pathlib.Path(sys.argv[1])
+if not p.exists():
+    sys.exit(0)
+text = p.read_text()
+cfg = yaml.safe_load(text) or {}
+plugins = cfg.get("plugins") or {}
+enabled = plugins.get("enabled") or []
+if "platforms/a2a" in enabled:
+    sys.exit(0)
+lines = text.splitlines(keepends=True)
+try:
+    top = next(i for i, l in enumerate(lines) if l.rstrip() == "plugins:")
+    idx = next(i for i in range(top + 1, len(lines))
+               if lines[i].rstrip() == "  enabled:" or not lines[i].startswith((" ", "\n")))
+except StopIteration:
+    print(f"WARN {p}: no plugins block; add platforms/a2a to plugins.enabled by hand"); sys.exit(0)
+if lines[idx].rstrip() != "  enabled:":
+    print(f"WARN {p}: no plugins.enabled list; add platforms/a2a by hand"); sys.exit(0)
+lines.insert(idx + 1, "    - platforms/a2a\n")
+p.write_text("".join(lines))
+assert "platforms/a2a" in (yaml.safe_load(p.read_text())["plugins"]["enabled"])
+print(f"enabled platforms/a2a in {p}")
+PY
+}
+
 src_rev() { git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown; }
 
 case "$cmd" in
@@ -32,6 +65,7 @@ case "$cmd" in
       rm -rf -- "$dst"; mkdir -p "$dst"; cp -a "$SRC/." "$dst/"; find "$dst" -name __pycache__ -prune -exec rm -rf {} +
       printf 'repo=%s\nrev=%s\ninstalled=%s\n' "$REPO" "$rev" "$(date -Is)" > "$dst/$MARK"
       echo "installed $rev -> $dst"
+      ensure_enabled "$h"
     done < <(homes)
     echo "Restart the gateway to load it: systemctl --user restart hermes-gateway.service"
     ;;

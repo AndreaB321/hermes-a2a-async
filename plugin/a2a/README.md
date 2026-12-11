@@ -70,6 +70,13 @@ longer knows the task, e.g. after a restart). A `canceled` result with no
 text says the task was cancelled and no result will follow. The reply is also
 written to the conversation log, so `a2a_history` shows it.
 
+On the serving side, if the agent moves a long command of a return-immediately
+task to a background process that notifies it on exit, the answer it gives
+meanwhile does not end the task: the task stays `working` with that answer as
+its progress (`waiting for background process: ...`), and the agent's answer
+after the process exits is the result. If no answer follows within 10 minutes
+of the process ending, the task completes with the earlier answer.
+
 On the serving side, `CancelTask` on a running return-immediately task stops
 the agent's turn as `/stop` does: the gateway runner's interrupt first (the
 agent thread's tool loop is hard-interrupted, the run invalidated and the

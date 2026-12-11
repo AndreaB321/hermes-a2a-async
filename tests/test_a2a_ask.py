@@ -99,7 +99,8 @@ def test_ask_answers_while_the_task_keeps_running(monkeypatch, side_answers):
     assert "ops@example.com" not in out and "[redacted-email]" in out  # answer redacted outbound
     assert elapsed < ask.ASK_TIMEOUT
     [call] = seen
-    assert call["question"] == security.wrap_inbound("ip:127.0.0.1", "How far are you?")  # framed like inbound text
+    assert call["question"].endswith(security.wrap_inbound("ip:127.0.0.1", "How far are you?"))  # framed like inbound text
+    assert "Task request: long job" in call["question"]
     assert call["history"] == LIVE_HISTORY and isinstance(call["parent"], FakeAgent)
     assert call["runtime"]["model"] == "model-x" and call["runtime"]["api_key"] == "k"
     assert call["runtime"]["session_id"] == "sess-1" and call["timeout"] == ask.ASK_TIMEOUT
@@ -108,6 +109,41 @@ def test_ask_answers_while_the_task_keeps_running(monkeypatch, side_answers):
     assert turns_after == turns_before
     assert got["status"]["state"] == protocol.STATE_COMPLETED
     assert protocol.extract_text(got["artifacts"][0]) == "REAL ANSWER"
+
+
+def test_ask_carries_the_tasks_own_facts_when_the_snapshots_lack_the_turn(monkeypatch, side_answers):
+    """First turn of a session: neither the live agent nor the transcript holds the in-flight turn. The
+    text given to the side-question function still has the task's request, state and latest progress."""
+    seen, _cfg = side_answers
+    runner = FakeRunner()
+    peer, url = _peer(monkeypatch, runner, reply=None)
+
+    class EmptyAgent(FakeAgent):
+        _session_messages = [{"role": "assistant", "content": "starting"}]
+
+    runner._cached_agent_for = lambda session_key, **_: EmptyAgent()
+    runner.session_store = type("S", (), {"peek_session_id": lambda self, k: "sess-1",
+                                          "load_transcript": lambda self, sid: []})()
+
+    def flow():
+        task = _send(url, "run the backup check")
+        peer.tasks.set_progress(task["id"], "step 2 of 3")
+        out = _ask(task["id"], "what are you doing now?")
+        _final(peer, task["contextId"], "done", reply_to=task["id"])
+        return out
+
+    out = _live(peer, flow)
+    assert "side answer" in out
+    [call] = seen
+    assert "run the backup check" in call["question"] and "step 2 of 3" in call["question"]
+    assert call["question"].endswith(security.wrap_inbound("ip:127.0.0.1", "what are you doing now?"))
+    assert not any(m.get("role") == "user" for m in call["history"])
+
+
+def test_snapshot_is_the_deduplicated_union_of_transcript_and_live_messages():
+    stored = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]
+    live = [{"role": "assistant", "content": "b"}, {"role": "assistant", "content": "c"}]
+    assert ask._union(stored, live) == stored + [{"role": "assistant", "content": "c"}]
 
 
 def test_ask_on_a_finished_task_is_refused_with_its_state(monkeypatch, side_answers):
