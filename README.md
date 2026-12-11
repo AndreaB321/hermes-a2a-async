@@ -61,6 +61,8 @@ a2a_agents:
 scripts/a2a_override.sh remove && systemctl --user restart hermes-gateway.service
 ```
 
+`remove` deletes the installed copy and also removes `platforms/a2a` from `plugins.enabled` in that home's `config.yaml` (the original is kept as `config.yaml.a2a-override.bak`).
+
 ## After every `hermes update`
 
 Run `scripts/a2a_override.sh status`. If the bundled plugin changed since `BASE_COMMIT`, rebase the patches onto the
