@@ -3,6 +3,11 @@
 An extended version of Hermes Agent's bundled A2A (agent-to-agent) plugin. It is installed as a per-profile
 override and leaves the Hermes core untouched.
 
+> **Not an official Nous Research project.** This is an independent, experimental modification of the A2A plugin
+> that ships with [Hermes Agent](https://github.com/NousResearch/hermes-agent). Nous Research did not write,
+> review or endorse the changes. The files under `plugin/a2a/` keep the original manifest, including its author
+> and version fields, so that the patches apply cleanly to the upstream tree.
+
 ## Why
 
 The A2A plugin bundled with Hermes Agent makes every call a blocking one. Three limits followed from that:
@@ -62,6 +67,18 @@ that time, so two agents are occupied by one request. The async call gives the c
 does, without the dispatcher queue. The difference in peer working time (71 s against 47 to 48 s) comes from
 requests that were worded differently and from single runs; it is not evidence that the peer works faster
 over A2A.
+
+## Compatibility and plans
+
+- **Tested with** hermes-agent `8a257b680e` (the commit in `BASE_COMMIT`), `7e0c21cc20` and `19ff1bea80`. Other
+  versions are not covered.
+- **It replaces the bundled plugin** in every profile where it is installed, and it calls two private functions
+  of the Hermes gateway for the side question (`a2a_ask`). Hermes Agent changes quickly, so check after every
+  update (see "After every `hermes update`").
+- **Experimental.** It has been used on one host. Read the known limits in `STATUS.md` before relying on it.
+- **Upstream.** The author intends to submit these changes to Nous Research for inclusion in the bundled A2A
+  plugin of Hermes Agent. `patches/` holds them as commits on top of `BASE_COMMIT`, with their tests, for that
+  purpose. If they are accepted, this override is no longer needed.
 
 ## Layout
 
@@ -186,3 +203,8 @@ scripts/run_tests.sh tests/plugins/test_a2a_*.py
 ## Status
 
 See `STATUS.md` for the live test results and known limits.
+
+## Licence
+
+MIT, the same licence as Hermes Agent. The original plugin is copyright Nous Research; the modifications are
+copyright AndreaB321. See `LICENSE`.
