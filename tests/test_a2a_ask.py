@@ -100,7 +100,7 @@ def test_ask_answers_while_the_task_keeps_running(monkeypatch, side_answers):
     assert elapsed < ask.ASK_TIMEOUT
     [call] = seen
     assert call["question"].endswith(security.wrap_inbound("ip:127.0.0.1", "How far are you?"))  # framed like inbound text
-    assert "Task request: long job" in call["question"]
+    assert "\n> long job\n" in call["question"]  # the peer's request, quoted apart from the adapter's facts
     assert call["history"] == LIVE_HISTORY and isinstance(call["parent"], FakeAgent)
     assert call["runtime"]["model"] == "model-x" and call["runtime"]["api_key"] == "k"
     assert call["runtime"]["session_id"] == "sess-1" and call["timeout"] == ask.ASK_TIMEOUT

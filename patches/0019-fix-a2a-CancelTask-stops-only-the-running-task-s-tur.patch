@@ -1,0 +1,417 @@
+From 67205639df13872d041213842b09a023daac1ca9 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 07:35:27 +0000
+Subject: [PATCH 19/22] fix(a2a): CancelTask stops only the running task's
+ turn; atomic one-async-task-per-context claim
+
+Every task of a context shares its gateway session, so CancelTask of a blocking task queued behind
+another one's turn interrupted that turn (which then ended CANCELED), and CancelTask of the running
+task left the tasks queued behind it to their reply timeout. Under the pending lock and before the
+task is marked CANCELED, the cancel now decides whether the task's turn is the running one (oldest
+pending task still waiting, its reply not held for attachments; an async task, alone on its
+context, as before). Only then is the turn stopped; the runner's interrupt discards the events
+queued behind it whatever discard_pending says, so those tasks end FAILED at once with a text
+naming the cancelled task. A queued task's cancel only marks it CANCELED and resolves its waiter.
+
+SendMessage checked "context busy" and registered the async task under separate lock acquisitions,
+with file import and the conversation-log write in between, so two concurrent returnImmediately
+sends on one context were both accepted. The busy check now claims the context for the task in the
+same acquisition (async: as its live async task; blocking: as a task being admitted, which an async
+send waits on like a pending one) and the claim is dropped on every path that registers nothing.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md          |  12 +-
+ plugins/platforms/a2a/adapter.py         |  79 +++++++++-
+ tests/plugins/test_a2a_review2_server.py | 184 ++++++++++++++++++++++-
+ 3 files changed, 266 insertions(+), 9 deletions(-)
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index 64e0c1db14..6c5553ecb7 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -296,8 +296,16 @@ them (#11025 requirement). The `a2a_history` tool recalls them by context id.
+   thread running the tool loop). The task's async row is read before its
+   Future resolves, since the waiter thread releases it at once. It marks
+   it CANCELED, and a final reply the turn still sends completes nothing (its
+-  task id is no longer pending). A blocking task is marked CANCELED and its
+-  reply dropped, but its turn is not stopped. The caller's follower injects a
++  task id is no longer pending). Every task of a context shares its gateway
++  session, so a blocking task's turn is stopped the same way only when that
++  task is the context's running one (its oldest pending task still waiting,
++  its reply not held for attachments), decided under the pending lock before
++  it is marked CANCELED. The runner's interrupt discards the events queued
++  behind that turn whatever `discard_pending` says, so the other pending
++  tasks of the context end FAILED at once, with a text naming the cancelled
++  task. A blocking task queued behind another one's turn is only marked
++  CANCELED and its waiter resolved: the running turn goes on, and its own
++  turn, if it still runs, completes nothing. The caller's follower injects a
+   short "cancelled" note for a CANCELED result.
+ - **DID / Ed25519 identity, OAuth2 scopes, x402 micropayments** (#14559
+   bindu) — heavy, niche; revisit if there's real demand.
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 292e4d4ebd..342ea8a008 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -102,6 +102,8 @@ _METHODS: dict[str, tuple[str, bool]] = {
+ 
+ _INTERRUPTED_TEXT = "[interrupted: the agent's gateway restarted before the task finished; the work did not complete]"
+ _NO_REPLY_TEXT = "[the agent ended its turn without a reply]"
++_QUEUED_BEHIND_CANCELLED_TEXT = ("[not run: this message was queued behind the turn of task {}, which was cancelled; "
++                                 "the turn was stopped and this message discarded with it. Send it again.]")
+ 
+ 
+ def _notifying_processes(session_key: str) -> frozenset[str]:
+@@ -430,6 +432,8 @@ class A2AAdapter(BasePlatformAdapter):
+         # context_id -> task_id (one live async task per context; a new message there is refused).
+         self._async_tasks: dict[str, tuple[str, str, float]] = {}
+         self._async_contexts: dict[str, str] = {}
++        # context_id -> blocking tasks past the busy check and not yet pending (``_context_busy``).
++        self._admitting: dict[str, set[str]] = {}
+         # task_id -> notifying processes its session already ran when it was dispatched (an earlier
+         # task's): the task never waits for them.
+         self._bg_baseline: dict[str, frozenset[str]] = {}
+@@ -509,6 +513,7 @@ class A2AAdapter(BasePlatformAdapter):
+             self._active_tasks.clear()
+             self._async_tasks.clear()
+             self._async_contexts.clear()
++            self._admitting.clear()
+             self._bg_baseline.clear()
+             self._deferred.clear()
+             self._deferred_timers.clear()
+@@ -689,6 +694,10 @@ class A2AAdapter(BasePlatformAdapter):
+             self._active_tasks.add(task_id)
+             self._pending[task_id] = (context_id, fut)
+             self._pending_order.setdefault(context_id, deque()).append(task_id)
++            if (admitting := self._admitting.get(context_id)) is not None:  # its claim is now this entry
++                admitting.discard(task_id)
++                if not admitting:
++                    self._admitting.pop(context_id, None)
+         return fut
+ 
+     def _activate_task(self, task_id: str) -> None:
+@@ -809,13 +818,35 @@ class A2AAdapter(BasePlatformAdapter):
+         return lambda text: self._sse_write(handler, protocol.sse_data(
+             protocol.status_update(task_id, context_id, protocol.STATE_WORKING, text), req_id))
+ 
+-    def _context_busy(self, context_id: str, async_mode: bool = False) -> Optional[str]:
++    def _context_busy(self, context_id: str, async_mode: bool = False, reserve: str = "") -> Optional[str]:
+         """An async task owns its context until it ends. An async request is also refused while a
+-        blocking task runs there; a blocking request then steers it as a follow-up."""
++        blocking task runs there; a blocking request then steers it as a follow-up. ``reserve`` (a
++        task id): when not busy, claim the context for that task in the same lock acquisition (async:
++        as its live async task; blocking: as a task being admitted, which an async request waits on
++        like a pending one), so a concurrent send is decided against it. ``_unreserve`` drops a claim
++        the task did not turn into a registration."""
+         with self._pending_lock:
+-            busy = context_id in self._async_contexts or (async_mode and bool(self._pending_order.get(context_id)))
++            busy = context_id in self._async_contexts or (async_mode and bool(
++                self._pending_order.get(context_id) or self._admitting.get(context_id)))
++            if not busy and reserve:
++                if async_mode:
++                    self._async_contexts[context_id] = reserve
++                else:
++                    self._admitting.setdefault(context_id, set()).add(reserve)
+             return _CONTEXT_BUSY if busy else None
+ 
++    def _unreserve(self, context_id: str, task_id: str) -> None:
++        """Drop the claim ``_context_busy(reserve=task_id)`` made, unless the task was registered
++        (pending / live async task) and owns the context through that registration."""
++        with self._pending_lock:
++            admitting = self._admitting.get(context_id)
++            if admitting is not None:
++                admitting.discard(task_id)
++                if not admitting:
++                    self._admitting.pop(context_id, None)
++            if self._async_contexts.get(context_id) == task_id and task_id not in self._async_tasks:
++                self._async_contexts.pop(context_id, None)
++
+     def _release_async(self, task_id: str) -> None:
+         with self._pending_lock:
+             entry = self._async_tasks.pop(task_id, None)
+@@ -874,13 +905,28 @@ class A2AAdapter(BasePlatformAdapter):
+         # dispatched into the same gateway session and read its history. Without named peers every
+         # caller is one owner: nothing new is claimed, but a context a named peer already owns
+         # (recorded while peer tokens were configured) stays theirs.
++        # The busy check also claims the context for this task (a dispatched one: a forward to
++        # another profile never enters this context's queue), so a concurrent send on it is decided
++        # against this one; the claim is dropped below on every path that registers nothing.
++        task_id = protocol.new_task_id()
+         refusal = ("Empty task — nothing to do." if not text and not has_files
+                    else _UNSAFE_CONTEXT_ID if not protocol.is_file_safe_context_id(context_id)
+                    else self._claim_context(context_id, owner, record=bool(self._security_context.peer_tokens))
+-                   or self._context_busy(context_id, async_mode))
++                   or self._context_busy(context_id, async_mode, reserve="" if forwarded else task_id))
+         if refusal:
+             rec = self.tasks.create(protocol.new_task_id(), context_id, peer, *self._scope_for_agent(agent), owner=owner)
+             return self._end_task(rec, protocol.STATE_REJECTED, refusal)
++        try:
++            return self._admit_task(params, peer, agent, async_mode, remote, text, forwarded, message_id,
++                                    context_id, owner, task_id)
++        finally:
++            self._unreserve(context_id, task_id)
++
++    def _admit_task(self, params: dict, peer: str, agent: dict, async_mode: bool, remote: bool, text: str,
++                    forwarded: bool, message_id: str, context_id: str, owner: str,
++                    task_id: str) -> tuple[Optional[dict], Optional[dict]]:
++        """The rest of ``_prepare_task`` for a message past its refusal checks, ``task_id`` holding
++        the context's claim: record, import its files, persist and dispatch it."""
+         # A retry after a timeout must find its accepted work, not queue a second turn.
+         input_id = ("a2a-msg:" + hashlib.sha256(f"{context_id}\0{message_id}".encode()).hexdigest()
+                     if message_id else None)
+@@ -888,7 +934,6 @@ class A2AAdapter(BasePlatformAdapter):
+         # one whose id the LRU evicted or a restart forgot.
+         retry = input_id is not None and (self._note_forwarded_input(input_id)
+                                           or protocol.logged_input(context_id, input_id))
+-        task_id = protocol.new_task_id()
+         # The owner answers a resend from the accepted admission; it is not another turn of the loop.
+         turn = 0 if retry else self._turns.track(context_id)
+         max_turns = protocol.max_pingpong_turns()
+@@ -1204,10 +1249,16 @@ class A2AAdapter(BasePlatformAdapter):
+             return _err(req_id, protocol.ERR_TASK_NOT_CANCELABLE, f"task {task_id} already {rec['state']}")
+         with self._pending_lock:  # read first: once the Future resolves, the waiter thread releases it
+             session_key = self._task_sessions.get(task_id, "")
++            queued_behind = self._turn_tasks_locked(rec["context_id"], task_id)
+         self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
+         self._turns.reset(rec["context_id"])
+         self._resolve_task(task_id, protocol.STATE_CANCELED, "")
+-        self._stop_turn(task_id, rec["context_id"], session_key, peer)
++        if queued_behind is not None:
++            # Stopping the turn discards the events queued behind it (the runner's interrupt drops a
++            # parked follow-up whatever ``discard_pending`` says): their tasks end now, not at timeout.
++            for other in queued_behind:
++                self._resolve_task(other, protocol.STATE_FAILED, _QUEUED_BEHIND_CANCELLED_TEXT.format(task_id))
++            self._stop_turn(task_id, rec["context_id"], session_key, peer)
+         rec = self.tasks.get(task_id, *self._task_scope(agent, peer)) or rec
+         return _ok(req_id, protocol.TaskStore.to_task(rec))
+ 
+@@ -1373,6 +1424,22 @@ class A2AAdapter(BasePlatformAdapter):
+             logger.debug("A2A: send() for context %s had no pending waiter", chat_id)
+         return SendResult(success=True, message_id=str(int(time.time() * 1000)))
+ 
++    def _turn_tasks_locked(self, context_id: str, task_id: str) -> Optional[list[str]]:
++        """Caller holds ``_pending_lock``. When ``task_id`` is the task whose turn runs on its
++        context's session, the other live tasks of the context (queued behind that turn); None when
++        its turn is not the running one. The running task is the oldest pending one still waiting
++        (as for ``_running_task_of``); a blocking task is not running behind an older one whose reply
++        is held for attachments, nor while its own is (that turn is ending). Every task of a context
++        shares its session, so only the running task's cancel may stop the turn. An async task is
++        alone on its context: its cancel stops its session's turn, as before."""
++        live = [tid for tid in self._pending_order.get(context_id, ())
++                if tid in self._pending and not self._pending[tid][1].done()]
++        if task_id in self._async_tasks:
++            return [tid for tid in live if tid != task_id]
++        if not live or live[0] != task_id or task_id in self._deferred:
++            return None
++        return live[1:]
++
+     def _running_task_of(self, context_id: str) -> str:
+         """The oldest pending task of ``context_id`` still waiting for its reply (the one whose turn runs)."""
+         with self._pending_lock:
+diff --git a/tests/plugins/test_a2a_review2_server.py b/tests/plugins/test_a2a_review2_server.py
+index 8a187aca68..0e96388f1c 100644
+--- a/tests/plugins/test_a2a_review2_server.py
++++ b/tests/plugins/test_a2a_review2_server.py
+@@ -4,12 +4,17 @@ A task waits only for the notifying background processes its own work started: a
+ already running in the context's session when the task was dispatched (left by an earlier task, or
+ by a cancelled one) neither keeps it WORKING nor lends it its notice turn's reply. And a final reply
+ held for its turn's attachments is released only by its own grace timer, never by the timer of an
+-earlier deferral of the same task."""
++earlier deferral of the same task.
++
++CancelTask stops a context's turn only for the task whose turn it is, and a task queued behind a
++cancelled turn ends at once; one live async task per context holds against concurrent sends."""
+ 
+ from __future__ import annotations
+ 
+ import asyncio
++import concurrent.futures
+ import itertools
++import threading
+ import time
+ 
+ import pytest
+@@ -191,3 +196,180 @@ def test_old_grace_timer_does_not_release_the_notice_turns_reply(monkeypatch):
+     assert protocol.extract_text(done["artifacts"][0]) == "FINE-T1"
+     files = [p for a in done["artifacts"] for p in a["parts"] if "text" not in p]
+     assert len(files) == 1, done["artifacts"]
++
++
++# -- CancelTask stops only the running task's turn; one live async task per context is atomic --
++
++def _blocking(url: str, text: str, ctx: str) -> dict:
++    return _send_ctx(url, text, ctx=ctx, immediate=False)
++
++
++def _stopping_core(adapter, seen) -> list:
++    """Record each session the adapter stops; like the core, stopping ends the running turn (the
++    first dispatched event) as CANCELLED."""
++    stopped: list = []
++
++    async def cancel_session_processing(session_key, **_kwargs):
++        stopped.append(session_key)
++        await adapter.on_processing_complete(seen[0], ProcessingOutcome.CANCELLED)
++
++    adapter.cancel_session_processing = cancel_session_processing  # type: ignore[method-assign]
++    return stopped
++
++
++def _two_blocking_tasks(pool, url, seen, ctx: str):
++    """Task A dispatched (its turn runs), then task B on the same context (queued behind it)."""
++    first = pool.submit(_blocking, url, "task A", ctx)
++    _until(lambda: len(seen) == 1)
++    second = pool.submit(_blocking, url, "task B", ctx)
++    _until(lambda: len(seen) == 2)
++    return first, second, seen[0].message_id, seen[1].message_id
++
++
++def test_cancel_of_a_queued_blocking_task_leaves_the_running_turn_alone(monkeypatch):
++    """G1: CancelTask of task B, queued behind task A's turn on the same context, does not stop
++    that turn: A still completes with its reply, B is CANCELED."""
++    adapter, url, seen = _adapter(monkeypatch)
++    stopped = _stopping_core(adapter, seen)
++    ctx = f"ctx-cancel-queued-{time.time_ns()}"
++
++    def flow():
++        with concurrent.futures.ThreadPoolExecutor(2) as pool:
++            first, second, a_id, b_id = _two_blocking_tasks(pool, url, seen, ctx)
++            cancelled = _rpc(url, "CancelTask", {"id": b_id})["result"]
++            b_done = second.result(10)
++            time.sleep(0.3)  # a stop would be scheduled on the loop by now
++            _on_loop(adapter, adapter.send(ctx, "A ANSWER", reply_to=a_id, metadata={"notify": True}))
++            return cancelled, b_done, first.result(10)
++
++    cancelled, b_done, a_done = _live(adapter, flow)
++    assert stopped == []
++    assert cancelled["status"]["state"] == protocol.STATE_CANCELED
++    assert b_done["status"]["state"] == protocol.STATE_CANCELED, b_done
++    assert a_done["status"]["state"] == protocol.STATE_COMPLETED, a_done
++    assert protocol.extract_text(a_done["artifacts"][0]) == "A ANSWER"
++
++
++def test_cancel_of_the_running_blocking_task_fails_the_tasks_queued_behind_it(monkeypatch):
++    """G2: CancelTask of task A stops its turn; task B, whose queued event that stop discards,
++    ends FAILED at once with a text naming the cancelled task instead of waiting for its timeout."""
++    monkeypatch.setenv("A2A_REPLY_TIMEOUT", "8")
++    adapter, url, seen = _adapter(monkeypatch)
++    stopped = _stopping_core(adapter, seen)
++    ctx = f"ctx-cancel-running-{time.time_ns()}"
++
++    def flow():
++        with concurrent.futures.ThreadPoolExecutor(2) as pool:
++            first, second, a_id, _b_id = _two_blocking_tasks(pool, url, seen, ctx)
++            key = adapter._task_sessions[a_id]
++            t0 = time.monotonic()
++            cancelled = _rpc(url, "CancelTask", {"id": a_id})["result"]
++            b_done = second.result(15)
++            waited = time.monotonic() - t0
++            _until(lambda: stopped)
++            return key, a_id, cancelled, first.result(10), b_done, waited
++
++    key, a_id, cancelled, a_done, b_done, waited = _live(adapter, flow)
++    assert key and stopped == [key]
++    assert cancelled["status"]["state"] == protocol.STATE_CANCELED
++    assert a_done["status"]["state"] == protocol.STATE_CANCELED, a_done
++    assert b_done["status"]["state"] == protocol.STATE_FAILED, b_done
++    assert "was cancelled" in _status_text(b_done) and a_id in _status_text(b_done), b_done
++    assert waited < 5, waited
++
++
++def _slow_user_persist(monkeypatch, delay: float = 0.5, entered: threading.Event | None = None):
++    """Widen the window between the busy check and the task's registration: writing the inbound
++    message to the conversation log takes ``delay`` seconds."""
++    real = protocol.persist_message
++
++    def slow(context_id, role, text, *args, **kwargs):
++        if role == "user":
++            if entered is not None:
++                entered.set()
++            time.sleep(delay)
++        return real(context_id, role, text, *args, **kwargs)
++
++    monkeypatch.setattr(protocol, "persist_message", slow)
++
++
++def test_concurrent_async_sends_on_one_context_admit_exactly_one(monkeypatch):
++    """G4: two returnImmediately sends racing on one context: one is accepted (WORKING), the other
++    REJECTED as busy, and only one turn is dispatched."""
++    adapter, url, seen = _adapter(monkeypatch)
++    _slow_user_persist(monkeypatch)
++    ctx = f"ctx-async-race-{time.time_ns()}"
++    start = threading.Barrier(2)
++
++    def send(text):
++        start.wait(5)
++        return _send_ctx(url, text, ctx=ctx)
++
++    def flow():
++        with concurrent.futures.ThreadPoolExecutor(2) as pool:
++            results = [f.result(15) for f in [pool.submit(send, "one"), pool.submit(send, "two")]]
++        time.sleep(0.2)
++        return results, len(seen)
++
++    results, dispatched = _live(adapter, flow)
++    states = sorted(r["status"]["state"] for r in results)
++    assert states == sorted([protocol.STATE_WORKING, protocol.STATE_REJECTED]), results
++    rejected = next(r for r in results if r["status"]["state"] == protocol.STATE_REJECTED)
++    assert "context busy" in _status_text(rejected)
++    assert dispatched == 1
++
++
++@pytest.mark.parametrize("first", ["blocking", "async"])
++def test_blocking_and_async_send_racing_on_one_context_are_decided_atomically(monkeypatch, first):
++    """A blocking and a returnImmediately send on one context, the second arriving while the first
++    is still being admitted: the async one is refused while a blocking task is there, and a
++    blocking one is refused while an async task owns the context."""
++    adapter, url, seen = _adapter(monkeypatch)
++    entered = threading.Event()
++    _slow_user_persist(monkeypatch, delay=1.0, entered=entered)
++    ctx = f"ctx-mixed-race-{time.time_ns()}"
++
++    def flow():
++        with concurrent.futures.ThreadPoolExecutor(1) as pool:
++            admitted = pool.submit(_send_ctx, url, "first", ctx=ctx, immediate=first == "async")
++            assert entered.wait(5)
++            second = _send_ctx(url, "second", ctx=ctx, immediate=first == "blocking")
++            _until(lambda: seen)
++            if first == "blocking":  # answer the blocking task so its request returns
++                _on_loop(adapter, adapter.send(ctx, "ANSWER", reply_to=seen[0].message_id, metadata={"notify": True}))
++            return admitted.result(15), second, len(seen)
++
++    admitted, second, dispatched = _live(adapter, flow)
++    assert second["status"]["state"] == protocol.STATE_REJECTED, second
++    assert "context busy" in _status_text(second)
++    assert admitted["status"]["state"] == (protocol.STATE_COMPLETED if first == "blocking" else protocol.STATE_WORKING)
++    assert dispatched == 1
++
++
++@pytest.mark.parametrize("immediate", [True, False], ids=["async", "blocking"])
++def test_context_is_free_again_after_an_exception_during_file_import(monkeypatch, immediate):
++    """G4: a send that fails while importing its files leaves no claim on the context: the next
++    returnImmediately send there is accepted."""
++    adapter, url, _seen = _adapter(monkeypatch)
++    ctx = f"ctx-import-error-{time.time_ns()}"
++
++    real, calls = adapter._receive_files, []
++
++    def fails_once(*args, **kwargs):
++        calls.append(args)
++        if len(calls) == 1:
++            raise OSError("disk full")
++        return real(*args, **kwargs)
++
++    monkeypatch.setattr(adapter, "_receive_files", fails_once)
++
++    def flow():
++        params = {"message": protocol.text_message(protocol.ROLE_USER, "with a file", context_id=ctx)}
++        with pytest.raises(OSError):
++            adapter._prepare_task(params, "peer", async_mode=immediate, client_ip="127.0.0.1")
++        claims = (dict(adapter._async_contexts), dict(adapter._admitting))
++        return claims, _send_ctx(url, "next", ctx=ctx)
++
++    claims, after = _live(adapter, flow)
++    assert claims == ({}, {})
++    assert after["status"]["state"] == protocol.STATE_WORKING, after
+-- 
+2.47.3
+

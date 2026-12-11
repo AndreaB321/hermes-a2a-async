@@ -1,0 +1,263 @@
+From 53d2a79917823eec666d66e2ac624453a5edd391 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 07:23:04 +0000
+Subject: [PATCH 17/22] fix(a2a): remove staged exchange files when a send is
+ refused; pin the file limits
+
+A send with files copies them into the exchange folder before the POST. When the
+request raised, the peer answered a JSON-RPC error, or the task came back REJECTED,
+the copies stayed for 7 days. _post_send_message now removes exactly what it staged
+(regular files directly in the context folder, no symlink followed, then the folder
+if empty) via exchange.remove_staged; an accepted send keeps them.
+
+Adds tests for check_outbound and inbound MAX_FILES, the declared-size limit, the
+_copy cap, and cleanup of an old symlink without following it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/exchange.py       |  29 +++++
+ plugins/platforms/a2a/tools.py          |  19 +++-
+ tests/plugins/test_a2a_review2_files.py | 141 +++++++++++++++++++++++-
+ 3 files changed, 183 insertions(+), 6 deletions(-)
+
+diff --git a/plugins/platforms/a2a/exchange.py b/plugins/platforms/a2a/exchange.py
+index 93da87b5bd..939df81f6d 100644
+--- a/plugins/platforms/a2a/exchange.py
++++ b/plugins/platforms/a2a/exchange.py
+@@ -285,6 +285,35 @@ def stage_outbound(files: list[Outbound], context_id: str, scope: str) -> list[d
+     return parts
+ 
+ 
++def remove_staged(parts: list[dict], context_id: str) -> None:
++    """Undo ``stage_outbound`` for a send that was refused: unlink the files named by ``parts``
++    (what it returned), only regular files directly inside this context's folder, no symlink
++    followed; then the folder if that left it empty. Best effort, never raises."""
++    try:
++        folder = context_dir(context_id)
++        dir_fd = os.open(os.path.join(os.path.realpath(folder.parent), folder.name),
++                         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
++    except (OSError, ValueError):
++        return
++    try:
++        for part in parts:
++            path = urllib.request.url2pathname(urllib.parse.urlsplit(str(part.get("url") or "")).path)
++            name = os.path.basename(path)
++            if not name or os.path.dirname(path) not in (str(folder), os.path.join(os.path.realpath(folder.parent), folder.name)):
++                continue
++            try:
++                if stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
++                    os.unlink(name, dir_fd=dir_fd)
++            except OSError:
++                continue
++    finally:
++        os.close(dir_fd)
++    try:
++        os.rmdir(folder)  # only succeeds when empty
++    except OSError:
++        pass
++
++
+ # ── receiver: verify a file:// part and copy it into the receiver's home ─────
+ 
+ def import_part(part: dict, context_id: str, dest_dir: Path, prefix: str = "") -> Path:
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index de05f0edd3..80e4b0fecb 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -115,8 +115,10 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+     # v1.0: contextId lives inside the Message, not at the params top level.
+     rpc_params: dict[str, Any] = {"message": protocol.text_message(protocol.ROLE_USER, safe_message, context_id=ctx)}
+     rpc_body: dict[str, Any] = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "SendMessage", "params": rpc_params}
++    staged: list[dict] = []
+     if files:
+-        rpc_params["message"]["parts"] += exchange.stage_outbound(files, ctx, rpc_body["id"])
++        staged = exchange.stage_outbound(files, ctx, rpc_body["id"])
++        rpc_params["message"]["parts"] += staged
+         safe_message += "\n" + "\n".join(f"[file sent: {os.path.basename(f.path)}]" for f in files)
+     if tenant:
+         rpc_body["params"]["tenant"] = tenant
+@@ -125,10 +127,17 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+     security.audit("outbound", agent_label, rpc_body["id"], safe_message)
+     protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
+     protocol.metrics.outbound_total += 1
+-    resp = _http_post_json(rpc_url, rpc_body, headers, timeout)
+-    if "error" in resp:
+-        raise ValueError(f"Peer '{agent_label}' returned an error: {resp['error'].get('message', resp['error'])}")
+-    return protocol.unwrap_send_message_response(resp.get("result", {})), ctx, rpc_url, rpc_body["id"], tenant
++    try:
++        resp = _http_post_json(rpc_url, rpc_body, headers, timeout)
++        if "error" in resp:
++            raise ValueError(f"Peer '{agent_label}' returned an error: {resp['error'].get('message', resp['error'])}")
++    except BaseException:  # the send was refused or never arrived: the staged copies would only linger
++        exchange.remove_staged(staged, ctx)
++        raise
++    payload = protocol.unwrap_send_message_response(resp.get("result", {}))
++    if staged and isinstance(payload, dict) and (payload.get("status") or {}).get("state") == protocol.STATE_REJECTED:
++        exchange.remove_staged(staged, ctx)  # busy context, anti-loop...: the peer took no file
++    return payload, ctx, rpc_url, rpc_body["id"], tenant
+ 
+ 
+ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
+diff --git a/tests/plugins/test_a2a_review2_files.py b/tests/plugins/test_a2a_review2_files.py
+index b11e1c1f02..97ccb4755f 100644
+--- a/tests/plugins/test_a2a_review2_files.py
++++ b/tests/plugins/test_a2a_review2_files.py
+@@ -7,11 +7,13 @@ from __future__ import annotations
+ import hashlib
+ import os
+ import re
++import time
++import urllib.error
+ from pathlib import Path
+ 
+ import pytest
+ 
+-from plugins.platforms.a2a import exchange, tools
++from plugins.platforms.a2a import exchange, protocol, tools
+ from tests.plugins.test_a2a_async_client import _call, _config, _home
+ 
+ 
+@@ -128,3 +130,140 @@ def test_symlinked_context_folder_refused_for_import_export_and_staging(tmp_path
+ 
+     assert _tree(tmp_path) == before_src == before | {str(src)}
+     assert sorted(p.name for p in elsewhere.iterdir()) == ["r.bin"]
++
++
++# ── a send that is refused takes its staged copies back ──────────────────────
++
++def _send_with_files(monkeypatch, tmp_path, answer, *, is_async=False):
++    """One a2a_call with two files to context ``ctx-sent``; ``answer`` is the peer's reply (a dict) or
++    an exception to raise. -> (tool output, the staged files that remain)."""
++    files = []
++    for name in ("a.txt", "b.txt"):
++        f = tmp_path / name
++        f.write_text(name)
++        files.append(str(f))
++    _config(monkeypatch, "http://127.0.0.1:9/", is_async=is_async)
++    monkeypatch.setattr(tools, "_peer_endpoint", lambda *a: ("http://127.0.0.1:9/", ""))
++    seen_at_post: list = []
++
++    def post(*a, **k):
++        seen_at_post.append(sorted(os.path.basename(p) for p in _tree(exchange.exchange_root()) if os.path.isfile(p)))
++        if isinstance(answer, Exception):
++            raise answer
++        return answer
++    monkeypatch.setattr(tools, "_http_post_json", post)
++    out = _call({"files": files, "context_id": "ctx-sent"})
++    assert len(seen_at_post) == 1 and len([n for n in seen_at_post[0] if n.endswith(("a.txt", "b.txt"))]) == 2, out
++    return out, [p for p in _tree(exchange.exchange_root()) if os.path.isfile(p)]
++
++
++def _task(state: str) -> dict:
++    return {"result": {"task": {"id": "t1", "contextId": "ctx-sent", "status": {"state": state}}}}
++
++
++@pytest.mark.parametrize("answer", [
++    urllib.error.URLError("connection refused"),
++    urllib.error.HTTPError("http://127.0.0.1:9/", 500, "boom", {}, None),
++    {"error": {"code": -32000, "message": "busy"}},
++    _task(protocol.STATE_REJECTED),
++], ids=["network", "http", "jsonrpc-error", "rejected"])
++@pytest.mark.parametrize("is_async", [False, True])
++def test_refused_send_removes_its_staged_files(monkeypatch, tmp_path, answer, is_async):
++    kept = exchange.context_dir("ctx-sent") / "other-rpc-keep.txt"  # not staged by this call
++    kept.parent.mkdir(parents=True)
++    kept.write_text("keep")
++    _out, left = _send_with_files(monkeypatch, tmp_path, answer, is_async=is_async)
++    assert [p for p in left if p != str(kept)] == [] and kept.exists()
++    kept.unlink()
++    out, left = _send_with_files(monkeypatch, tmp_path, answer, is_async=is_async)
++    assert left == [] and not exchange.context_dir("ctx-sent").exists(), out  # the empty folder goes too
++
++
++def test_accepted_send_keeps_its_staged_files(monkeypatch, tmp_path):
++    _out, left = _send_with_files(monkeypatch, tmp_path, _task(protocol.STATE_COMPLETED))
++    assert len(left) == 2
++
++
++def test_remove_staged_unlinks_only_regular_files_directly_in_the_folder(tmp_path):
++    folder = exchange.context_dir("ctx-rm")
++    folder.mkdir(parents=True)
++    outside = tmp_path / "outside.txt"
++    outside.write_text("mine")
++    (folder / "link.txt").symlink_to(outside)
++    (folder / "sub").mkdir()
++    (folder / "sub" / "deep.txt").write_text("deep")
++    (folder / "ok.txt").write_text("ok")
++    parts = [_part(outside, "outside.txt"),
++             {**_part(outside, "link.txt"), "url": exchange.file_url(folder / "link.txt")},
++             {**_part(outside, "deep.txt"), "url": exchange.file_url(folder / "sub" / "deep.txt")},
++             _part(folder / "ok.txt", "ok.txt")]
++    exchange.remove_staged(parts, "ctx-rm")
++    assert outside.exists() and (folder / "link.txt").is_symlink() and (folder / "sub" / "deep.txt").exists()
++    assert not (folder / "ok.txt").exists() and folder.exists()
++
++
++# ── limits that exist in exchange.py, each pinned ────────────────────────────
++
++def test_check_outbound_refuses_more_than_max_files(tmp_path):
++    paths = []
++    for i in range(exchange.MAX_FILES + 1):
++        f = tmp_path / f"f{i}.txt"
++        f.write_text("x")
++        paths.append(str(f))
++    with pytest.raises(ValueError, match=f"at most {exchange.MAX_FILES} files per call"):
++        exchange.check_outbound(paths)
++    assert len(exchange.check_outbound(paths[:exchange.MAX_FILES])) == exchange.MAX_FILES
++
++
++def test_inbound_import_refuses_files_beyond_max_files(tmp_path):
++    folder = exchange.context_dir("ctx-many")
++    folder.mkdir(parents=True)
++    src = folder / "f.txt"
++    src.write_text("x")
++    parts = [_part(src, "f.txt")] * (exchange.MAX_FILES + 1)  # every one of them is valid
++    paths, notes = exchange.import_parts(parts, "ctx-many", tmp_path / "dest")
++    assert len(paths) == exchange.MAX_FILES
++    assert notes == [f"[file refused: f.txt: more than {exchange.MAX_FILES} files]"]
++
++
++def test_inbound_import_refuses_a_declared_size_over_the_limit(monkeypatch, tmp_path):
++    monkeypatch.setattr(exchange, "MAX_FILE_BYTES", 4)
++    folder = exchange.context_dir("ctx-big")
++    folder.mkdir(parents=True)
++    src = folder / "f.txt"
++    src.write_text("ab")  # the file itself is small: only the declared size is over the limit
++    part = exchange.file_part(src, "f.txt", 10, hashlib.sha256(b"ab").hexdigest())
++    with pytest.raises(exchange.FileRefused, match="larger than the size limit"):
++        exchange.import_part(part, "ctx-big", tmp_path / "dest")
++
++
++@pytest.mark.parametrize("ranged", [True, False])
++def test_copy_refuses_data_over_the_cap_whatever_the_declared_size(monkeypatch, tmp_path, ranged):
++    monkeypatch.setattr(exchange, "MAX_FILE_BYTES", 4)
++    if not ranged:
++        monkeypatch.delattr(os, "copy_file_range", raising=False)
++    src = tmp_path / "grown.bin"
++    src.write_bytes(b"0123456789")  # declared small, grew past the cap
++    dest = tmp_path / "copy.bin"
++    fd = os.open(src, os.O_RDONLY)
++    try:
++        with pytest.raises(exchange.FileRefused, match="larger than the size limit"):
++            exchange._copy(fd, dest)
++    finally:
++        os.close(fd)
++    assert not dest.exists()
++
++
++def test_cleanup_removes_an_old_symlink_itself_and_does_not_follow_it(tmp_path):
++    target_dir = tmp_path / "precious-dir"
++    target_dir.mkdir()
++    (target_dir / "keep.txt").write_text("keep")
++    target_file = tmp_path / "precious.txt"
++    target_file.write_text("keep")
++    folder = exchange.context_dir("ctx-links")
++    folder.mkdir(parents=True)
++    (folder / "dirlink").symlink_to(target_dir, target_is_directory=True)
++    (folder / "filelink").symlink_to(target_file)
++    exchange.cleanup(None, exchange.MAX_AGE_SECONDS, time.time() + 8 * 86400)
++    assert not os.path.lexists(folder / "dirlink") and not os.path.lexists(folder / "filelink")
++    assert (target_dir / "keep.txt").read_text() == "keep" and target_file.read_text() == "keep"
+-- 
+2.47.3
+

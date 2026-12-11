@@ -28,9 +28,11 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from hermes_constants import get_default_hermes_root, get_hermes_home, mkdir_under_hermes_home
+
+from . import protocol
 
 EXCHANGE_DIR = "a2a_exchange"
 FILES_DIR = "a2a_files"  # <caller home>/a2a_files/<context_id>/: result files a caller received
@@ -52,8 +54,31 @@ def exchange_root() -> Path:
     return get_default_hermes_root(home=get_hermes_home()) / EXCHANGE_DIR
 
 
+def _checked_context_id(context_id: str) -> str:
+    """``context_id`` when it is one safe path component (ASCII letters, digits, ``-``, ``_``).
+    Raises ValueError: any other id (``..``, ``/``, empty) could name a folder outside the root."""
+    if not context_id or not protocol.is_file_safe_context_id(context_id):
+        raise ValueError(f"unsafe context id for file transfer: {context_id!r}")
+    return context_id
+
+
 def context_dir(context_id: str) -> Path:
-    return exchange_root() / context_id
+    """``<exchange root>/<context_id>``. Raises ValueError for an unsafe id."""
+    return exchange_root() / _checked_context_id(context_id)
+
+
+def _real_context_dir(context_id: str) -> str:
+    """The context folder spelled under the REAL exchange root, its own name left unresolved, and
+    refused (FileRefused) unless it is a real directory there: a symlink is never followed."""
+    folder = context_dir(context_id)
+    real = os.path.join(os.path.realpath(folder.parent), folder.name)
+    try:
+        st = os.lstat(real)
+    except OSError:
+        raise FileRefused("exchange folder missing") from None
+    if not stat.S_ISDIR(st.st_mode):
+        raise FileRefused("exchange folder of this context is not a real directory")
+    return real
 
 
 def refused_note(name: str, reason: str) -> str:
@@ -109,11 +134,11 @@ def task_file_parts(task: Any) -> list[dict]:
 # ── low-level: verified open, hash, copy ─────────────────────────────────────
 
 def _open_below(base: Path, path: str) -> tuple[int, int, str]:
-    """Open ``path`` inside ``base`` without following any symlink below ``base``:
-    (file fd, parent dir fd, leaf name). Raises FileRefused."""
+    """Open ``path`` inside ``base`` without following any symlink from ``base`` itself down
+    (only ``base``'s parent is resolved): (file fd, parent dir fd, leaf name). Raises FileRefused."""
     if not path or not os.path.isabs(path) or os.path.normpath(path) != path:
         raise FileRefused("not a normalized absolute path")
-    real_base = os.path.realpath(base)
+    real_base = os.path.join(os.path.realpath(base.parent), base.name)
     rel = None
     for spelling in (str(base), real_base):
         candidate = os.path.relpath(path, spelling)
@@ -122,9 +147,9 @@ def _open_below(base: Path, path: str) -> tuple[int, int, str]:
             break
     if rel is None:
         raise FileRefused("outside this context's exchange folder")
-    parts = rel.split(os.sep)
+    parts = [base.name, *rel.split(os.sep)]
     try:
-        dir_fd = os.open(real_base, os.O_RDONLY | os.O_DIRECTORY)
+        dir_fd = os.open(os.path.dirname(real_base), os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
         raise FileRefused("exchange folder missing") from None
     try:
@@ -198,8 +223,15 @@ def _unique(dest_dir: Path, name: str) -> Path:
 
 # ── sender: stage files into the exchange folder ─────────────────────────────
 
-def check_outbound(paths: Any) -> list[str]:
-    """Validate the ``files`` argument of a2a_call -> absolute paths. Raises ValueError."""
+class Outbound(NamedTuple):
+    """A file ``check_outbound`` accepted: its absolute path and the size it had then."""
+    path: str
+    size: int
+
+
+def check_outbound(paths: Any) -> list[Outbound]:
+    """Validate the ``files`` argument of a2a_call -> the accepted files. A symlink as the file
+    itself is refused. Raises ValueError."""
     if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
         raise ValueError("'files' must be a list of file paths")
     if len(paths) > MAX_FILES:
@@ -208,35 +240,78 @@ def check_outbound(paths: Any) -> list[str]:
     for raw in paths:
         path = os.path.abspath(os.path.expanduser(raw.strip()))
         try:
-            st = os.stat(path)
+            st = os.lstat(path)
         except OSError:
             raise ValueError(f"file not found: {raw}") from None
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"symlink not allowed: {raw}")
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"not a regular file: {raw}")
         if st.st_size > MAX_FILE_BYTES:
             raise ValueError(f"file larger than {MAX_FILE_BYTES // (1024 * 1024)} MB: {raw}")
-        out.append(path)
+        out.append(Outbound(path, st.st_size))
     return out
 
 
-def stage_outbound(paths: list[str], context_id: str, scope: str) -> list[dict]:
-    """Copy each file into ``<exchange>/<context_id>/<scope>-<name>`` -> its file parts."""
+def stage_outbound(files: list[Outbound], context_id: str, scope: str) -> list[dict]:
+    """Copy each file into ``<exchange>/<context_id>/<scope>-<name>`` -> its file parts. The
+    context folder must be a real directory (never a symlink); each source is opened without
+    following a symlink and must still be the regular file of the size ``check_outbound`` saw."""
     folder = context_dir(context_id)
-    mkdir_under_hermes_home(folder)
+    if not os.path.lexists(folder):
+        mkdir_under_hermes_home(folder)
+    try:
+        _real_context_dir(context_id)
+    except FileRefused as e:
+        raise ValueError(f"{e}: {folder}") from None
     parts = []
-    for path in paths:
+    for path, size in files:
         name = os.path.basename(path)
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise ValueError(f"symlink not allowed: {path}") from None
+            raise
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
-                raise ValueError(f"not a regular file within the size limit: {path}")
+            if not stat.S_ISREG(st.st_mode) or st.st_size != size or st.st_size > MAX_FILE_BYTES:
+                raise ValueError(f"not the regular file of {size} bytes that was checked: {path}")
             dest = _unique(folder, f"{scope[:12]}-{_safe_name(name)}")
             sha = _copy(fd, dest)
             parts.append(file_part(dest, name, st.st_size, sha))
         finally:
             os.close(fd)
     return parts
+
+
+def remove_staged(parts: list[dict], context_id: str) -> None:
+    """Undo ``stage_outbound`` for a send that was refused: unlink the files named by ``parts``
+    (what it returned), only regular files directly inside this context's folder, no symlink
+    followed; then the folder if that left it empty. Best effort, never raises."""
+    try:
+        folder = context_dir(context_id)
+        dir_fd = os.open(os.path.join(os.path.realpath(folder.parent), folder.name),
+                         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except (OSError, ValueError):
+        return
+    try:
+        for part in parts:
+            path = urllib.request.url2pathname(urllib.parse.urlsplit(str(part.get("url") or "")).path)
+            name = os.path.basename(path)
+            if not name or os.path.dirname(path) not in (str(folder), os.path.join(os.path.realpath(folder.parent), folder.name)):
+                continue
+            try:
+                if stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+                    os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                continue
+    finally:
+        os.close(dir_fd)
+    try:
+        os.rmdir(folder)  # only succeeds when empty
+    except OSError:
+        pass
 
 
 # ── receiver: verify a file:// part and copy it into the receiver's home ─────
@@ -310,7 +385,10 @@ def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[lis
     A file is accepted ONLY when its realpath lies inside the task's own context folder, which
     keeps every other Hermes home path (``.env``, ``auth.json``, other contexts) out."""
     folder = context_dir(context_id)
-    real_folder = os.path.realpath(folder)
+    try:
+        real_folder = _real_context_dir(context_id)
+    except FileRefused as e:
+        return [], [refused_note(os.path.basename(raw.strip()), str(e)) for raw in paths]
     parts, notes, seen = [], [], set()
     for raw in paths:
         name = os.path.basename(raw.strip())
@@ -352,6 +430,8 @@ def import_results(task: Any, context_id: str) -> str:
     parts = task_file_parts(task)
     if not parts or not context_id:
         return ""
+    if not protocol.is_file_safe_context_id(context_id):
+        return "\n".join(refused_note(_safe_name(p.get("filename") or ""), "unsafe context id") for p in parts)
     paths, notes = import_parts(parts, context_id, get_hermes_home() / FILES_DIR / context_id)
     lines = [f"[file received: {p}]" for p in paths] + notes
     return "\n".join(lines)

@@ -174,6 +174,16 @@ def _record(peer: FakePeer) -> dict:
                                tenant="", caller={"session_key": SESSION_KEY, "origin": None})
 
 
+def _pending(rec: dict, home: Path | None = None, suffix: str = ".json") -> Path:
+    """The record file (``suffix=".delivered.json"``: the tombstone) of ``rec``, named by its key."""
+    return (home or _home()) / "a2a_pending" / f"{follower._key(rec)}{suffix}"
+
+
+def _called(peer: FakePeer) -> dict:
+    """The key fields of the record an a2a_call to ``peer`` leaves (the rpc url without its slash)."""
+    return {"peer": "peer", "rpc_url": peer.url.rstrip("/"), "task_id": peer.task_id}
+
+
 def _call(args: dict, *, session_key: str = SESSION_KEY) -> str:
     from gateway.session_context import clear_session_vars, set_session_vars
 
@@ -211,7 +221,7 @@ def test_stream_and_poll_both_see_completion_inject_once(monkeypatch, peer):
     assert call["session_key"] == SESSION_KEY and call["origin"] is None
     assert call["content"].startswith("[A2A result] peer=peer task=task-1 context=ctx-1 state=completed\n\n")
     assert "<<<A2A_PEER_REPLY task=task-1>>>\nFULL REPLY TEXT\n<<<END_A2A_PEER_REPLY>>>" in call["content"]
-    assert not (_home() / "a2a_pending" / "task-1.json").exists()
+    assert not _pending(_record(peer)).exists()
     assert [m["text"] for m in protocol.load_conversation("ctx-1")] == ["FULL REPLY TEXT"]
 
 
@@ -220,7 +230,7 @@ def test_refused_injection_keeps_record_and_retries_next_tick(monkeypatch, peer)
     peer.state = protocol.STATE_COMPLETED
     ctx = FakeCtx(results=[False, True])
     fol = _start(ctx, poll_interval=1.0)
-    path = _home() / "a2a_pending" / "task-1.json"
+    path = _pending(_record(peer))
     fol.add(_record(peer))
     assert _until(lambda: path.exists() and json.loads(path.read_text()).get("attempts") == 1)
     assert len(ctx.calls) == 1
@@ -239,13 +249,13 @@ def test_pending_record_delivered_once_after_follower_restart(monkeypatch, peer)
     fol.add(_record(peer))
     time.sleep(0.5)  # streams end while WORKING; resubscribe / polls find nothing yet
     follower.stop_follower(fol)
-    assert (_home() / "a2a_pending" / "task-1.json").exists() and not ctx.calls
+    assert _pending(_record(peer)).exists() and not ctx.calls
     peer.state = protocol.STATE_COMPLETED
     _start(ctx)
     assert _until(lambda: ctx.calls)
     time.sleep(1.0)
     assert len(ctx.calls) == 1 and "FULL REPLY TEXT" in ctx.calls[0]["content"]
-    assert not (_home() / "a2a_pending" / "task-1.json").exists()
+    assert not _pending(_record(peer)).exists()
 
 
 def test_task_not_found_delivers_one_lost_result(monkeypatch, peer):
@@ -257,7 +267,7 @@ def test_task_not_found_delivers_one_lost_result(monkeypatch, peer):
     time.sleep(1.0)
     assert len(ctx.calls) == 1
     assert ctx.calls[0]["content"].startswith("[A2A result] peer=peer task=task-1 context=ctx-1 state=lost\n\n")
-    assert not (_home() / "a2a_pending" / "task-1.json").exists()
+    assert not _pending(_record(peer)).exists()
 
 
 # ── G6: per-profile pending dir and context ─────────────────────────────────
@@ -274,13 +284,13 @@ def test_secondary_profile_uses_its_own_pending_dir_and_context(monkeypatch, pee
     _start(ctx_beta, home=beta)
     out = _in_home(beta, lambda: _call({"wait": False}))
     assert "Task task-1 accepted" in out, out
-    assert (beta / "a2a_pending" / "task-1.json").exists()
+    assert _pending(_called(peer), beta).exists()
     assert not (_home() / "a2a_pending").exists()
     release.set()
     assert _until(lambda: ctx_beta.calls)
     time.sleep(0.5)
     assert len(ctx_beta.calls) == 1 and not ctx_default.calls
-    assert not (beta / "a2a_pending" / "task-1.json").exists()
+    assert not _pending(_called(peer), beta).exists()
     assert _in_home(beta, lambda: protocol.load_conversation("ctx-1"))[-1]["text"] == "FULL REPLY TEXT"
 
 
@@ -318,7 +328,7 @@ def test_async_peer_with_follower_returns_task_id_fast(monkeypatch, peer):
     assert time.monotonic() - t0 < 1.0
     assert "Task task-1 accepted" in out and "[A2A result] peer=peer task=task-1" in out
     assert peer.sends[-1]["configuration"] == {"returnImmediately": True}
-    rec = json.loads((_home() / "a2a_pending" / "task-1.json").read_text())
+    rec = json.loads(_pending(_called(peer)).read_text())
     assert rec["session_key"] == SESSION_KEY and rec["rpc_url"] == peer.url.rstrip("/")
     assert rec["origin"]["platform"] == "telegram" and rec["origin"]["chat_id"] == "123"
     assert "auth" not in rec and "token" not in json.dumps(rec)

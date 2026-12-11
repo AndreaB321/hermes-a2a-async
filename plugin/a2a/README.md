@@ -32,7 +32,7 @@ a2a_agents:
 
 ## Outbound — call other agents
 
-The agent gets eight tools:
+The agent gets nine tools:
 
 - `a2a_discover(url)` — what can this agent do?
 - `a2a_call(agent, message, context_id?, wait?)` — send it a task, get the reply.
@@ -140,24 +140,29 @@ It uses `hermes/askTask`, a **Hermes extension** to A2A JSON-RPC (params
 
 `a2a_call` runs blocking instead, and says so in its result, when the A2A
 platform is not connected in this process for the calling profile (e.g. the
-CLI), when `allow_gateway_injection` is not granted, or when the call has no
-session to deliver to. A peer that finishes at once has its reply returned
+CLI), when `allow_gateway_injection` is not granted, when the call has no
+session to deliver to, when the calling turn is itself serving an A2A task
+or its session cannot be woken later, or when the profile already follows
+50 pending async tasks. A peer that finishes at once has its reply returned
 directly, with no pending record.
 
 ### Files (same host only)
 
-`a2a_call` takes `files: [paths]` (at most 10 files of 100 MB). Each file is hard-linked (copied
-across devices) into `<root>/a2a_exchange/<context_id>/`, where `<root>` is the Hermes root home
+`a2a_call` takes `files: [paths]` (at most 10 files of 100 MB). Each file is copied
+into `<root>/a2a_exchange/<context_id>/`, where `<root>` is the Hermes root home
 shared by every profile (`~/.hermes`), and sent as a `file://` part with its size and sha256. The
 peer must be on this host: a non-loopback peer URL (or an Agent Card pointing the RPC off-host) is
-refused with "file transfer to remote peers is not supported" and nothing is sent.
+refused with "file transfer to remote peers is not supported" and nothing is sent. A path whose
+last component is a symlink is refused, and so is an unsafe context id, before anything is
+written. There is no restriction on which directories a file may be sent from. Staged copies are
+removed when the send is refused.
 
-The receiving agent gets each file linked into its own document cache (`cache/documents/`) and
+The receiving agent gets each file copied into its own document cache (`cache/documents/`) and
 the path in the task text. It returns files by writing them into the context folder named in the
 task and adding a line `[A2A_FILE] <path>` to its final reply, or by sending them as attachments
 (`MEDIA:` tags). Only files inside that context folder are returned; anything else (another
 context, `~/.hermes/.env`, any other path) is refused with a `[file refused: ...]` note. The caller
-verifies each returned file and links it into `<profile home>/a2a_files/<context_id>/`; the reply
+verifies each returned file and copies it into `<profile home>/a2a_files/<context_id>/`; the reply
 lists `[file received: <path>]`. Exchange and received files older than 7 days are deleted on
 adapter start and every 6 hours.
 

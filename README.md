@@ -12,8 +12,8 @@ override and leaves the Hermes core untouched.
 | **Status and progress** | `a2a_task_get`, `a2a_task_list`. The agent's interim text becomes the task's progress. |
 | **Cancel** | `a2a_task_cancel` stops the running turn the same way `/stop` does. Command replies no longer complete a task. |
 | **Side question** | `a2a_ask` asks a busy agent about its running task without disturbing it. It uses the Hermes extension method `hermes/askTask`, built on core's `/btw` side-question engine, and the question carries the task's own request and progress. |
-| **Files (same host only)** | `a2a_call(files=[...])`. Files are copied into `<root>/a2a_exchange/<context>/` and checked by path, symlinks, size and sha256. The peer returns files with `[A2A_FILE] <path>` from the task's own context folder. They arrive in `<caller home>/a2a_files/<context>/`. File transfer with remote peers is refused. Exchange files are cleaned up after 7 days. |
-| **Safety** | Peer text injected into a session is framed as untrusted and its delimiters are neutralised. Returned files can only come from the task's own folder. Remote peers can send no files. |
+| **Files (same host only)** | `a2a_call(files=[...])`. Files are copied into `<root>/a2a_exchange/<context>/` after a check of each path (regular file, last component not a symlink, at most 10 files of 100 MB); the receiver checks path, symlinks, size and sha256. There is no restriction on which directories a file may be sent from. The peer returns files with `[A2A_FILE] <path>` from the task's own context folder. They arrive in `<caller home>/a2a_files/<context>/`. File transfer with remote peers is refused. Exchange files are cleaned up after 7 days. |
+| **Safety** | Peer text injected into a session is framed as untrusted and its delimiters are neutralised, also in variant spellings. Peer-chosen states and ids are shown only as known states and safe labels. An async call made from inside an A2A task, or from a session that cannot be woken later, runs blocking. Returned files can only come from the task's own folder. Remote peers can send no files. |
 
 Full design: `plugin/a2a/README.md` and `plugin/a2a/DESIGN.md`.
 
@@ -36,6 +36,10 @@ systemctl --user restart hermes-gateway.service
 scripts/a2a_override.sh status       # installed revision per home, and upstream drift of the bundled plugin
 ```
 
+When `install` or `remove` edits a `config.yaml`, it keeps the previous file as
+`config.yaml.a2a-override.bak`. A config it cannot edit safely is left unchanged, with a warning.
+`bash scripts/test_a2a_override.sh` tests the script against temporary roots.
+
 Async results need, in every profile that **calls** peers:
 
 ```yaml
@@ -51,7 +55,7 @@ To make a peer asynchronous by default:
 
 ```yaml
 a2a_agents:
-  hone-agent:
+  peer-agent:
     async: true
 ```
 
