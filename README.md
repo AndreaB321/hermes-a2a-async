@@ -200,6 +200,43 @@ cp tests/*.py "$tmp/tests/plugins/"
 rm -rf "$tmp"
 ```
 
+## Seeing what the agents are doing
+
+`scripts/a2a_tasks.py` reads the audit log (`a2a_audit.jsonl`) and the async records (`a2a_pending/`) of
+every profile under a Hermes root and prints one row per task: who asked whom, what, the state, the duration
+and the error. It writes nothing. `--help` explains how each state is derived and how the caller's and the
+peer's lines are joined. Python 3 standard library only.
+
+```bash
+scripts/a2a_tasks.py --since 24h                    # the last day, newest first, with a footer
+scripts/a2a_tasks.py --problems --caller alpha --json   # failures of one caller, as JSON
+```
+
+Sample (synthetic):
+
+```
+START                CALLER  PEER        MODE   STATE    DURATION  REQUEST
+2026-12-11 23:17:12  alpha   beta        async  open            -  Rotate the logs of the web service
+2026-12-11 23:07:12  alpha   beta        -      refused         -  file refused (credentials): /home/user/.env
+2026-12-11 22:57:12  alpha   peer-agent  -      sent            -  Draft the weekly status note
+2026-12-11 22:42:12  alpha   beta        -      failed      5m00s  Summarise yesterday's backup log
+                     error: [agent did not reply in time]
+2026-12-11 22:27:12  alpha   beta        -      replied     47.0s  Check the disk usage of /srv and report the …
+
+5 tasks shown of 5 matching, since 2026-12-10 23:27:12 (3 profiles read under /home/user/.hermes)
+States: open 1, refused 1, sent 1, failed 1, replied 1; problems 2; duration median 2m53s, max 5m00s
+Caller -> peer: tasks, problems, median, max duration
+  alpha -> beta: 4, 2 problems, median 2m53s, max 5m00s
+  alpha -> peer-agent: 1, 0 problems, median -, max -
+Open now (a2a_pending): 1
+  alpha -> beta  age 9m59s  task task-3  Rotate the logs of the web service
+Skipped: 0
+```
+
+The audit lines carry no final state and no mode for a blocking call, and the caller's line and the peer's
+line of one task carry different ids, so `replied`, `sent` and `-` mark what the logs cannot tell.
+Tests: `python3 scripts/test_a2a_tasks.py`.
+
 ## Tests
 
 ```bash
