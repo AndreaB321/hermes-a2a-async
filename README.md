@@ -40,9 +40,36 @@ same host.
 | **Async fan-out** | `a2a_orchestrate` with `wait=false`, or when every matched peer is async, sends to all peers at once and delivers one combined result (modes `all`, `first`, `best`). Mode `first` cancels the others once one has succeeded. |
 | **Side question** | `a2a_ask` asks a busy agent about its running task without disturbing it. It uses the Hermes extension method `hermes/askTask`, built on core's `/btw` side-question engine, and the question carries the task's own request and progress. |
 | **Files (same host only)** | `a2a_call(files=[...])`. Files are copied into `<root>/a2a_exchange/<context>/` after a check of each path (regular file, last component not a symlink, at most 10 files of 100 MB); the receiver checks path, symlinks, size and sha256. A guard refuses protected files before anything is copied: credential stores (`.env`, `auth.json`, `config.yaml`, `~/.ssh`, `~/.netrc` and the like, in the user's home and in every Hermes home), system paths, files with more than one hard link, and everything inside a Hermes home except its work areas (`workspace/`, `home/`, `cache/`, `a2a_files/`, `a2a_exchange/` and the media cache folders), so `SOUL.md`, memories, skills, logs and config backups cannot be sent. The decision is made on the opened file, one protected file refuses the whole call, and every refusal is written to `a2a_audit.jsonl`. The guard cannot be switched off. The peer returns files with `[A2A_FILE] <path>` from the task's own context folder. They arrive in `<caller home>/a2a_files/<context>/`. File transfer with remote peers is refused. Exchange files are cleaned up after 7 days. |
+| **Live view** | An **A2A** page in the Hermes Webapp and Desktop app shows the calls between agents as they happen: a summary, a map of the agents, a live table and the detail of each call. Read-only, refreshed every 2 seconds. Installed with `scripts/a2a_override.sh install --monitor app`. See "Live view" below. |
 | **Safety** | Peer text injected into a session is framed as untrusted and its delimiters are neutralised, also in variant spellings. Peer-chosen states and ids are shown only as known states and safe labels. An async call made from a session that cannot be woken later runs blocking, and so does a fan-out made from inside an A2A task. Returned files can only come from the task's own folder. Remote peers can send no files. |
 
 Full design: `plugin/a2a/README.md` and `plugin/a2a/DESIGN.md`.
+
+## Live view
+
+The **A2A** page in the sidebar of the Hermes Webapp and of the Desktop app shows who is calling whom right
+now. The picture is the page with sample data.
+
+![The A2A page with sample data: summary, agent map, task table and the detail of one call](docs/a2a-page.png)
+
+- **Summary**: calls, problems, calls open now, refused files and the median duration in the chosen window.
+- **Agent map**: one circle per agent and one arrow per pair. An arrow is dashed and moving while a call on it
+  is open, and red when its last call was a problem. Clicking an agent filters the table.
+- **Tasks**: open calls first with their running time, then the finished ones, newest first. Filters for the
+  window (1 hour, 24 hours, 7 days), the agent, the state and "problems only". `*` marks a call resumed after a
+  gateway restart.
+- **Detail**: the events of the selected call in order, with the ids that join the caller's and the peer's
+  lines.
+
+The page only reads the audit logs and the async records; it changes nothing and cannot cancel a call. Install
+it on the Hermes host:
+
+```bash
+scripts/a2a_override.sh install --monitor app
+systemctl --user restart hermes-gateway.service    # the gateway loads the page's data only at start
+```
+
+Then reload the Webapp or the Desktop app. More under "Live view: details".
 
 ## How it works
 
@@ -92,7 +119,8 @@ flowchart LR
 ```
 
 Both gateways also write one line per event to `a2a_audit.jsonl` in their profile home; `scripts/a2a_tasks.py`
-reads those files and `a2a_pending/` of every profile to show all tasks in one table.
+reads those files and `a2a_pending/` of every profile to show all tasks in one table, and the live view shows
+the same data inside Hermes.
 
 The same call over time, with the optional second hop of a chained call:
 
@@ -182,7 +210,7 @@ over A2A.
 | `scripts/a2a_override.sh` | Installs, removes and reports on the override. |
 | `scripts/a2a_tasks.py` | The task view: one row per A2A task, read from the audit logs and records. |
 | `monitor/a2a-monitor/` | The live A2A view: the data package and the page for the Webapp and the Desktop app (plus a tab for the deprecated `hermes dashboard`). |
-| `docs/` | The chart used in this README. |
+| `docs/` | The chart and the screenshot used in this README. |
 
 ## Install
 
@@ -362,7 +390,7 @@ and the peer's lines are joined by identical text within 30 s (link `text+time`)
 (link `peer+time`), each only when unique; `replied`, `sent` and `-` then mark what those lines cannot tell.
 Tests: `python3 scripts/test_a2a_tasks.py`.
 
-### Live view
+### Live view: details
 
 `monitor/a2a-monitor/` is the live A2A view. It shows the same tasks as `scripts/a2a_tasks.py` and refreshes every 2 seconds while visible:
 
