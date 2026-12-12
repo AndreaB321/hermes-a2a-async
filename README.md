@@ -180,6 +180,8 @@ over A2A.
 | `patches/` | The same change as `git format-patch` commits against `BASE_COMMIT`, ready for an upstream PR. |
 | `BASE_COMMIT` | The hermes-agent commit the plugin was built and tested on. |
 | `scripts/a2a_override.sh` | Installs, removes and reports on the override. |
+| `scripts/a2a_tasks.py` | The task view: one row per A2A task, read from the audit logs and records. |
+| `monitor/a2a-monitor/` | The dashboard plugin with the live A2A tab. |
 | `docs/` | The chart used in this README. |
 
 ## Install
@@ -341,6 +343,27 @@ Lines written by older versions of the plugin carry none of these fields. For th
 and the peer's lines are joined by identical text within 30 s (link `text+time`) or a record by peer and time
 (link `peer+time`), each only when unique; `replied`, `sent` and `-` then mark what those lines cannot tell.
 Tests: `python3 scripts/test_a2a_tasks.py`.
+
+### Live view in the dashboard
+
+`monitor/a2a-monitor/` is a Hermes dashboard plugin that adds an **A2A** tab. It shows the same tasks as
+`scripts/a2a_tasks.py` and refreshes every 2 seconds while the tab is visible:
+
+- a summary strip: calls and problems in the chosen window, async tasks open now, refused files, median
+  duration;
+- an agent map: one node per profile, one arrow per caller and peer, animated while a task on it is open and
+  red when its last task was a problem; hovering an arrow shows its counts, clicking a node filters the table;
+- the task table: open tasks first with their elapsed time, then finished ones newest first, with filters for
+  agent, state, problems only and the window (1 hour, 24 hours, 7 days);
+- a detail panel for the selected task: its lines and records in order with their times, the full error and
+  the chain notes.
+
+The plugin is read-only: its API (`GET /api/plugins/a2a-monitor/tasks` and `/task`) reads the audit logs and
+async records under the Hermes root (`$HERMES_ROOT`, else the root of `$HERMES_HOME`, else `~/.hermes`),
+writes nothing and calls no gateway. The installer will set it up. By hand, the layout is: copy
+`monitor/a2a-monitor` to `~/.hermes/plugins/a2a-monitor`, copy `scripts/a2a_tasks.py` into its `dashboard/`,
+run `hermes plugins enable a2a-monitor` and restart the dashboard. Tests:
+`~/.hermes/hermes-agent/venv/bin/python -m pytest monitor/tests -q -p no:cacheprovider`.
 
 ## Tests
 
