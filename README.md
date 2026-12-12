@@ -181,7 +181,7 @@ over A2A.
 | `BASE_COMMIT` | The hermes-agent commit the plugin was built and tested on. |
 | `scripts/a2a_override.sh` | Installs, removes and reports on the override. |
 | `scripts/a2a_tasks.py` | The task view: one row per A2A task, read from the audit logs and records. |
-| `monitor/a2a-monitor/` | The dashboard plugin with the live A2A tab. |
+| `monitor/a2a-monitor/` | The live A2A view: the data package and the page for the Webapp and the Desktop app (plus a tab for the deprecated `hermes dashboard`). |
 | `docs/` | The chart used in this README. |
 
 ## Install
@@ -208,20 +208,20 @@ When `install` or `remove` edits a `config.yaml`, it keeps the previous file as
 safely is left unchanged, with a warning. `bash scripts/test_a2a_override.sh` tests the script against
 temporary roots.
 
-`install` can also set up the [live view](#live-view-in-the-dashboard), in the root home only:
+`install` can also set up the [live view](#live-view), in the root home only:
 
 ```bash
-scripts/a2a_override.sh install --monitor web       # dashboard tab: <root>/plugins/a2a-monitor, enabled in the root config
-scripts/a2a_override.sh install --monitor desktop   # Desktop app page: <root>/desktop-plugins/a2a-monitor
-scripts/a2a_override.sh install --monitor both      # the dashboard tab; the Desktop app on this machine takes its page from it
-scripts/a2a_override.sh install --monitor none      # no live view
+scripts/a2a_override.sh install --monitor app    # data package in <root>/plugins/a2a-monitor (enabled in the root config) and the page in <root>/desktop-plugins/a2a-monitor
+scripts/a2a_override.sh install --monitor page   # only the page, for a Desktop app on another computer
+scripts/a2a_override.sh install --monitor none   # no live view
 ```
 
 Without `--monitor`, `install` updates the monitor pieces it installed before. If there are none and it runs on
-a terminal, it asks once: `1) web dashboard tab`, `2) Desktop app page`, `3) both`, `4) none` (the default on
-an empty answer). Run without a terminal, it installs no monitor and prints the option to add it. With
-`--monitor web|desktop|both` and no override installed anywhere yet, the override is left out unless `--all`
-or `--profile` is also given, so the monitor can be installed on its own.
+a terminal, it asks once: `1) app: data and page for the Webapp and the Desktop app on this machine`,
+`2) page only: for a Desktop app on another computer`, `3) none` (the default on an empty answer). Run without
+a terminal, it installs no monitor and prints the option to add it. With `--monitor app|page` and no override
+installed anywhere yet, the override is left out unless `--all` or `--profile` is also given, so the monitor can
+be installed on its own.
 
 Once the override is installed somewhere, `install` only updates the homes that already have it. A profile
 created later is left alone and listed as `skipped`. To add it:
@@ -285,8 +285,8 @@ scripts/a2a_override.sh remove && systemctl --user restart hermes-gateway.servic
 ```
 
 `remove` deletes the installed copy and also removes `platforms/a2a` from `plugins.enabled` in that home's `config.yaml` (the original is kept as `config.yaml.a2a-override.bak`).
-It also removes the monitor pieces it installed and `a2a-monitor` from the root `plugins.enabled`; a desktop
-folder managed by the Desktop app is left alone.
+It also removes the monitor pieces it installed and `a2a-monitor` from the root `plugins.enabled`; a page folder
+that is not ours, including one managed by the Desktop app, is left alone.
 
 ## After every `hermes update`
 
@@ -362,10 +362,9 @@ and the peer's lines are joined by identical text within 30 s (link `text+time`)
 (link `peer+time`), each only when unique; `replied`, `sent` and `-` then mark what those lines cannot tell.
 Tests: `python3 scripts/test_a2a_tasks.py`.
 
-### Live view in the dashboard
+### Live view
 
-`monitor/a2a-monitor/` is a Hermes dashboard plugin that adds an **A2A** tab. It shows the same tasks as
-`scripts/a2a_tasks.py` and refreshes every 2 seconds while the tab is visible:
+`monitor/a2a-monitor/` is the live A2A view. It shows the same tasks as `scripts/a2a_tasks.py` and refreshes every 2 seconds while visible:
 
 - a summary strip: calls and problems in the chosen window, async tasks open now, refused files, median
   duration;
@@ -376,30 +375,31 @@ Tests: `python3 scripts/test_a2a_tasks.py`.
 - a detail panel for the selected task: its lines and records in order with their times, the full error and
   the chain notes.
 
-The plugin is read-only: its API (`GET /api/plugins/a2a-monitor/tasks` and `/task`) reads the audit logs and
+The monitor is read-only: its data routes (`GET /api/plugins/a2a-monitor/tasks` and `/task`) read the audit logs and
 async records under the Hermes root (`$HERMES_ROOT`, else the root of `$HERMES_HOME`, else `~/.hermes`),
-writes nothing and calls no gateway. Install it on the Hermes host and restart the dashboard:
+writes nothing and calls no gateway. The page (`monitor/a2a-monitor/desktop/plugin.js`) adds an **A2A** entry to
+the sidebar of the Webapp and of the native Desktop app, and polls those two routes every 2 seconds while it is
+on screen. Install both on the Hermes host, restart the gateway (it mounts data routes only at start), then
+reload the app:
 
 ```bash
-scripts/a2a_override.sh install --monitor web     # copies the package and scripts/a2a_tasks.py, enables a2a-monitor
-systemctl --user restart hermes-dashboard.service # or restart `hermes dashboard`
+scripts/a2a_override.sh install --monitor app     # package, scripts/a2a_tasks.py, a2a-monitor enabled, and the page
+systemctl --user restart hermes-gateway.service
 ```
 
-`status` shows the installed revision and whether `a2a-monitor` is enabled; `remove` deletes the copy and the
-entry. Tests: `~/.hermes/hermes-agent/venv/bin/python -m pytest monitor/tests -q -p no:cacheprovider`.
+The installer places the page itself, with no `.hermes-package.json`, because a page the Desktop app copies out of
+a package starts switched off in every browser, while a page placed by hand starts switched on. For the same
+reason the installed package has no `desktop/` folder, and a copy the app made from an older install of this
+package is replaced by ours; a folder the app manages for any other package is left alone. The package still
+carries a tab for the deprecated `hermes dashboard`, which shows there without further steps.
 
-The same package also carries the page for the native Hermes Desktop app: `monitor/a2a-monitor/desktop/plugin.js`
-adds an **A2A** entry to the sidebar with the same summary, agent map, task table, filters and detail panel,
-polling the same two read-only routes through `ctx.rest` every 2 seconds while the page is on screen, so the
-web package must be installed on the Hermes host the app connects to. When the app runs on that same machine,
-`install --monitor both` is enough: the app copies `desktop/plugin.js` into
-`~/.hermes/desktop-plugins/a2a-monitor/` by itself (on start, on an install or update through the app, or on
-**Rescan** in the Plugins page) and loads it; the installer never touches that app-managed folder. Like every
-desktop half it starts disabled: switch it on in the app's Plugins page.
+`status` prints `monitor data:` (path, revision, whether `a2a-monitor` is enabled) and `monitor page:` (ours with
+revision, managed by the Desktop app, or absent); `remove` deletes what the installer placed. Tests:
+`~/.hermes/hermes-agent/venv/bin/python -m pytest monitor/tests -q -p no:cacheprovider`.
 
-When the app runs on another computer against a remote backend, it cannot see the host's `~/.hermes/plugins`.
-Clone this repository on that computer and run `scripts/a2a_override.sh install --monitor desktop` there (again
-to update it); it places only the page and installs no override.
+When the Desktop app runs on another computer against a remote backend, clone this repository there and run
+`scripts/a2a_override.sh install --monitor page` (again to update it); it places only the page and installs no
+override. Its data comes from `install --monitor app` on the Hermes host it connects to.
 
 ## Tests
 

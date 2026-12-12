@@ -155,95 +155,122 @@ run remove --root "$r" >/dev/null; mkdir -p "$r/profiles/p/plugins/platforms/a2a
 run install --root "$r" --profile default >/dev/null
 check "--profile default: adds the root home" test -f "$r/plugins/platforms/a2a/.a2a-override-source"
 
-# monitor (monitor/a2a-monitor): web tab in the root home, desktop page in desktop-plugins
+# monitor (monitor/a2a-monitor): app = data package + page; page = page only
 MM=".a2a-monitor-source"
+PJS="$HERE/../monitor/a2a-monitor/desktop/plugin.js"
 has_mon() { enabled_list "$1" | grep -qx 'a2a-monitor'; }
 ask() { local a="$1"; shift; printf '%s' "$a" | A2A_OVERRIDE_ASK=1 bash "$SCRIPT" "$@" 2>&1; }
 
-r="$(mkroot monweb $'plugins:\n  enabled:\n    - foo\n')"
-out="$(run install --root "$r" --monitor web)"; rc=$?
-w="$r/plugins/a2a-monitor"
-check "--monitor web: package, a2a_tasks.py and marker present" bash -c "[[ $rc == 0 && -f '$w/plugin.yaml' && -f '$w/dashboard/plugin_api.py' && -f '$w/dashboard/dist/index.js' && -f '$w/dashboard/a2a_tasks.py' && -f '$w/$MM' ]]"
-check "--monitor web: a2a-monitor enabled in the root config, foo kept" bash -c "$(declare -f has_mon enabled_list); has_mon '$r/config.yaml' && enabled_list '$r/config.yaml' | grep -qx foo"
-check "--monitor web: backup kept as config.yaml.a2a-monitor.bak" bash -c "[[ -f '$r/config.yaml.a2a-monitor.bak' ]] && ! grep -q a2a-monitor '$r/config.yaml.a2a-monitor.bak'"
-check "--monitor web: says to restart the dashboard" grep -q 'systemctl --user restart hermes-dashboard.service' <<<"$out"
-check "--monitor web with no override yet: override left out" bash -c "[[ ! -e '$r/plugins/platforms' ]] && grep -q '^override: not installed under $r, left out because --monitor was given' <<<'$out' && ! grep -q 'restart hermes-gateway' <<<'$out'"
-check "--monitor web: no staging directory left" test -z "$(ls -A "$r/plugins" | grep -v '^a2a-monitor$')"
-check "--monitor web: no desktop copy placed" test ! -e "$r/desktop-plugins"
-rm "$w/dashboard/a2a_tasks.py"
+r="$(mkroot monapp $'plugins:\n  enabled:\n    - foo\n')"
+out="$(run install --root "$r" --monitor app)"; rc=$?
+w="$r/plugins/a2a-monitor"; d="$r/desktop-plugins/a2a-monitor"
+check "--monitor app: package, a2a_tasks.py and marker present" bash -c "[[ $rc == 0 && -f '$w/plugin.yaml' && -f '$w/dashboard/plugin_api.py' && -f '$w/dashboard/dist/index.js' && -f '$w/dashboard/a2a_tasks.py' && -f '$w/$MM' ]]"
+check "--monitor app: the installed package has no desktop/" test ! -e "$w/desktop"
+check "--monitor app: page placed, identical to the source, with our marker" bash -c "[[ -f '$d/$MM' ]] && cmp -s '$PJS' '$d/plugin.js'"
+check "--monitor app: no .hermes-package.json written anywhere" test -z "$(find "$r" -name .hermes-package.json)"
+check "--monitor app: a2a-monitor enabled in the root config, foo kept" bash -c "$(declare -f has_mon enabled_list); has_mon '$r/config.yaml' && enabled_list '$r/config.yaml' | grep -qx foo"
+check "--monitor app: backup kept as config.yaml.a2a-monitor.bak" bash -c "[[ -f '$r/config.yaml.a2a-monitor.bak' ]] && ! grep -q a2a-monitor '$r/config.yaml.a2a-monitor.bak'"
+check "--monitor app: says to restart the gateway and reload the app, no dashboard line" bash -c "grep -q 'systemctl --user restart hermes-gateway.service' <<<'$out' && grep -q 'reload the Webapp or the Desktop app' <<<'$out' && grep -q 'already switched on' <<<'$out' && ! grep -qi 'dashboard' <<<'$out'"
+check "--monitor app with no override yet: override left out" bash -c "[[ ! -e '$r/plugins/platforms' ]] && grep -q '^override: not installed under $r, left out because --monitor was given' <<<'$out'"
+check "--monitor app: no staging directory left" test -z "$(ls -A "$r/plugins" | grep -v '^a2a-monitor$')"
+rm "$w/dashboard/a2a_tasks.py"; echo stale > "$d/plugin.js"
 out="$(A2A_OVERRIDE_ASK=1 bash "$SCRIPT" install --root "$r" 2>&1 </dev/null)"
-check "plain install: updates the installed monitor without asking" bash -c "[[ -f '$w/dashboard/a2a_tasks.py' ]] && ! grep -q 'Choice' <<<'$out'"
+check "plain install: updates the installed monitor without asking" bash -c "[[ -f '$w/dashboard/a2a_tasks.py' ]] && cmp -s '$PJS' '$d/plugin.js' && ! grep -q 'Choice' <<<'$out'"
 check "plain install with the monitor: a first install of the override" test -f "$r/plugins/platforms/a2a/.a2a-override-source"
 out="$(run status --root "$r")"
-check "status: web revision and enabled" grep -qE "^monitor web: $w ([0-9a-f]+|unknown), enabled yes$" <<<"$out"
-check "status: desktop absent" grep -qx 'monitor desktop: absent' <<<"$out"
-out="$(run install --root "$r" --monitor web)"
-check "--monitor web with the override installed: override updated" grep -q "^installed .* -> $r/plugins/platforms/a2a$" <<<"$out"
+check "status: monitor data line, revision and enabled" grep -qE "^monitor data: $w ([0-9a-f]+|unknown), enabled yes$" <<<"$out"
+check "status: monitor page line, ours with revision" grep -qE "^monitor page: $d ([0-9a-f]+|unknown)$" <<<"$out"
+out="$(run install --root "$r" --monitor app)"
+check "--monitor app with the override installed: override updated" grep -q "^installed .* -> $r/plugins/platforms/a2a$" <<<"$out"
 out="$(run remove --root "$r")"
-check "remove: monitor package gone, a2a-monitor disabled, foo kept" bash -c "$(declare -f has_mon enabled_list); [[ ! -e '$w' ]] && ! has_mon '$r/config.yaml' && enabled_list '$r/config.yaml' | grep -qx foo"
-check "remove: says to restart the dashboard" grep -q 'Restart the dashboard to drop the A2A tab' <<<"$out"
+check "remove: package and page gone, a2a-monitor disabled, foo kept" bash -c "$(declare -f has_mon enabled_list); [[ ! -e '$w' && ! -e '$d' ]] && ! has_mon '$r/config.yaml' && enabled_list '$r/config.yaml' | grep -qx foo"
+check "remove: says to restart the gateway" grep -q 'Restart the gateway to drop the monitor data routes' <<<"$out"
+out="$(run status --root "$r")"
+check "status: data and page absent" bash -c "grep -qx 'monitor data: absent' <<<'$out' && grep -qx 'monitor page: absent' <<<'$out'"
+
+# an older install of ours that still has desktop/ in the package
+r="$(mkroot monold $'plugins:\n  enabled:\n    - foo\n')"
+run install --root "$r" --monitor app >/dev/null
+w="$r/plugins/a2a-monitor"; mkdir -p "$w/desktop"; echo old > "$w/desktop/plugin.js"
+run install --root "$r" >/dev/null
+check "plain install over an older install: desktop/ removed from the package" bash -c "[[ ! -e '$w/desktop' && -f '$w/plugin.yaml' && -f '$w/$MM' ]]"
 
 r="$T/laptop"; mkdir -p "$r"   # only the Desktop app: no Hermes home at all
-out="$(run install --root "$r" --monitor desktop)"; rc=$?
+out="$(run install --root "$r" --monitor page)"; rc=$?
 d="$r/desktop-plugins/a2a-monitor"
-check "--monitor desktop without Hermes: exit 0, page and marker placed" bash -c "[[ $rc == 0 && -f '$d/plugin.js' && -f '$d/$MM' && ! -e '$d/.hermes-package.json' ]] && cmp -s '$HERE/../monitor/a2a-monitor/desktop/plugin.js' '$d/plugin.js'"
-check "--monitor desktop without Hermes: no override, no config written" bash -c "[[ ! -e '$r/plugins' && ! -e '$r/config.yaml' ]]"
-check "--monitor desktop: says to switch it on and install the backend half" grep -q "Plugins page. .*install --monitor web" <<<"$out"
-check "status: desktop ours with revision" grep -qE "^monitor desktop: $d ([0-9a-f]+|unknown)$" <<<"$(run status --root "$r")"
+check "--monitor page without Hermes: exit 0, page and marker placed" bash -c "[[ $rc == 0 && -f '$d/plugin.js' && -f '$d/$MM' && ! -e '$d/.hermes-package.json' ]] && cmp -s '$PJS' '$d/plugin.js'"
+check "--monitor page without Hermes: no override, no package, no config written" bash -c "[[ ! -e '$r/plugins' && ! -e '$r/config.yaml' ]]"
+check "--monitor page: says to reload and to install --monitor app on the host" grep -q "Reload the Desktop app.*install --monitor app" <<<"$out"
+check "status: page ours with revision, data absent" bash -c "grep -qE '^monitor page: $d ([0-9a-f]+|unknown)$' <<<\"\$(bash '$SCRIPT' status --root '$r' 2>&1)\" && bash '$SCRIPT' status --root '$r' 2>&1 | grep -qx 'monitor data: absent'"
 echo stale > "$d/plugin.js"
-run install --root "$r" --monitor desktop >/dev/null
-check "--monitor desktop again: updates the desktop page it installed" cmp -s "$HERE/../monitor/a2a-monitor/desktop/plugin.js" "$d/plugin.js"
+run install --root "$r" --monitor page >/dev/null
+check "--monitor page again: updates the page it installed" cmp -s "$PJS" "$d/plugin.js"
 run remove --root "$r" >/dev/null
-check "remove: our desktop page gone" test ! -e "$d"
+check "remove: our page gone" test ! -e "$d"
 
-r="$T/appmanaged"; d="$r/desktop-plugins/a2a-monitor"; mkdir -p "$d"
-echo app > "$d/plugin.js"; echo '{}' > "$d/.hermes-package.json"
-out="$(run install --root "$r" --monitor desktop)"; rc=$?
-check "app-managed desktop folder is left alone" bash -c "[[ $rc == 0 ]] && grep -qx app '$d/plugin.js' && [[ ! -e '$d/$MM' ]] && grep -q '^left alone $d: managed by the Desktop app' <<<'$out'"
-check "status: desktop app-managed" grep -qx "monitor desktop: $d managed by the Desktop app" <<<"$(run status --root "$r")"
+# a copy the Desktop app made from this package is replaced; another package's is not
+r="$T/apphere"; d="$r/desktop-plugins/a2a-monitor"; mkdir -p "$d"
+echo app > "$d/plugin.js"; echo '{"package":"a2a-monitor","version":"1"}' > "$d/.hermes-package.json"
+out="$(run install --root "$r" --monitor page)"; rc=$?
+check "app copy of this package: replaced by ours, no .hermes-package.json" bash -c "[[ $rc == 0 && -f '$d/$MM' && ! -e '$d/.hermes-package.json' ]] && cmp -s '$PJS' '$d/plugin.js'"
+r="$T/appother"; d="$r/desktop-plugins/a2a-monitor"; mkdir -p "$d"
+echo app > "$d/plugin.js"; echo '{"package":"something-else"}' > "$d/.hermes-package.json"
+out="$(run install --root "$r" --monitor page)"; rc=$?
+check "app folder of another package is left alone" bash -c "[[ $rc == 0 ]] && grep -qx app '$d/plugin.js' && [[ ! -e '$d/$MM' && -f '$d/.hermes-package.json' ]] && grep -q '^left alone $d: managed by the Desktop app' <<<'$out'"
+check "status: page managed by the Desktop app" grep -qx "monitor page: $d managed by the Desktop app" <<<"$(run status --root "$r")"
 run remove --root "$r" >/dev/null
-check "remove: app-managed desktop folder untouched" bash -c "grep -qx app '$d/plugin.js' && [[ -f '$d/.hermes-package.json' ]]"
+check "remove: app-managed folder untouched" bash -c "grep -qx app '$d/plugin.js' && [[ -f '$d/.hermes-package.json' ]]"
+r="$T/appbad"; d="$r/desktop-plugins/a2a-monitor"; mkdir -p "$d"
+echo app > "$d/plugin.js"; echo 'not json' > "$d/.hermes-package.json"
+run install --root "$r" --monitor page >/dev/null
+check "app folder with an unreadable .hermes-package.json is left alone" bash -c "grep -qx app '$d/plugin.js' && [[ ! -e '$d/$MM' ]]"
 
 r="$(mkroot foreign $'plugins:\n  enabled:\n    - foo\n')"
 mkdir -p "$r/plugins/a2a-monitor" "$r/desktop-plugins/a2a-monitor"
 echo mine > "$r/plugins/a2a-monitor/keep"; echo mine > "$r/desktop-plugins/a2a-monitor/plugin.js"
-run install --root "$r" --monitor web >/dev/null; run install --root "$r" --monitor desktop >/dev/null
-check "a monitor folder not installed by this script is left alone (web)" bash -c "grep -qx mine '$r/plugins/a2a-monitor/keep' && [[ ! -e '$r/plugins/a2a-monitor/$MM' && ! -e '$r/plugins/a2a-monitor/dashboard' ]]"
-check "a monitor folder not installed by this script is left alone (desktop)" bash -c "grep -qx mine '$r/desktop-plugins/a2a-monitor/plugin.js' && [[ ! -e '$r/desktop-plugins/a2a-monitor/$MM' ]]"
+run install --root "$r" --monitor app >/dev/null
+check "a monitor folder not installed by this script is left alone (data)" bash -c "grep -qx mine '$r/plugins/a2a-monitor/keep' && [[ ! -e '$r/plugins/a2a-monitor/$MM' && ! -e '$r/plugins/a2a-monitor/dashboard' ]]"
+check "a monitor folder not installed by this script is left alone (page)" bash -c "grep -qx mine '$r/desktop-plugins/a2a-monitor/plugin.js' && [[ ! -e '$r/desktop-plugins/a2a-monitor/$MM' ]]"
 r="$(mkroot foreignfile $'plugins:\n  enabled:\n    - foo\n')"
 mkdir -p "$r/plugins" "$r/desktop-plugins"; echo mine > "$r/plugins/a2a-monitor"; ln -s /nonexistent-target "$r/desktop-plugins/a2a-monitor"
-run install --root "$r" --monitor web >/dev/null; run install --root "$r" --monitor desktop >/dev/null
+run install --root "$r" --monitor app >/dev/null
 check "a file or dangling link in the monitor's place is left alone" bash -c "[[ -f '$r/plugins/a2a-monitor' && -L '$r/desktop-plugins/a2a-monitor' ]] && grep -qx mine '$r/plugins/a2a-monitor'"
 
-r="$(mkroot monboth $'plugins:\n  enabled:\n    - foo\n')"
+r="$(mkroot monall $'plugins:\n  enabled:\n    - foo\n')"
 mkdir -p "$r/profiles/p1"; printf 'plugins:\n  enabled:\n    - bar\n' > "$r/profiles/p1/config.yaml"
-out="$(run install --root "$r" --all --monitor both)"
-check "--monitor both: web tab installed, override too (--all)" bash -c "$(declare -f has_mon enabled_list); [[ -f '$r/plugins/a2a-monitor/$MM' && -f '$r/profiles/p1/plugins/platforms/a2a/.a2a-override-source' ]] && has_mon '$r/config.yaml'"
-check "--monitor both: no standalone desktop copy, says how on another computer" bash -c "[[ ! -e '$r/desktop-plugins' ]] && grep -q 'copies it from the package by itself' <<<'$out' && grep -q 'install --monitor desktop' <<<'$out'"
+run install --root "$r" --all --monitor app >/dev/null
+check "--monitor app --all: monitor installed, override too" bash -c "$(declare -f has_mon enabled_list); [[ -f '$r/plugins/a2a-monitor/$MM' && -f '$r/desktop-plugins/a2a-monitor/$MM' && -f '$r/profiles/p1/plugins/platforms/a2a/.a2a-override-source' ]] && has_mon '$r/config.yaml'"
 check "a profile home never receives the monitor" bash -c "$(declare -f has_mon enabled_list); [[ ! -e '$r/profiles/p1/plugins/a2a-monitor' && ! -e '$r/profiles/p1/desktop-plugins' ]] && ! has_mon '$r/profiles/p1/config.yaml'"
 
 r="$(mkroot monnone $'plugins:\n  enabled:\n    - foo\n')"
 out="$(run install --root "$r")"
-check "plain install, never installed, not a terminal: no monitor, one hint" bash -c "[[ ! -e '$r/plugins/a2a-monitor' && ! -e '$r/desktop-plugins' ]] && grep -qx 'monitor: not installed (add the live view with: install --monitor web|desktop|both)' <<<'$out' && ! grep -q Choice <<<'$out'"
+check "plain install, never installed, not a terminal: no monitor, one hint" bash -c "[[ ! -e '$r/plugins/a2a-monitor' && ! -e '$r/desktop-plugins' ]] && grep -qx 'monitor: not installed (add the live view with: install --monitor app|page)' <<<'$out' && ! grep -q Choice <<<'$out'"
 out="$(run install --root "$r" --monitor none)"
 check "--monitor none: nothing installed, no hint" bash -c "[[ ! -e '$r/plugins/a2a-monitor' ]] && ! grep -q '^monitor:' <<<'$out'"
 
 r="$(mkroot ask1 $'plugins:\n  enabled:\n    - foo\n')"
 out="$(ask $'1\n' install --root "$r")"
-check "question, answer 1: asked, web tab and override installed" bash -c "grep -q '1) web dashboard tab' <<<'$out' && grep -q '4) none' <<<'$out' && [[ -f '$r/plugins/a2a-monitor/$MM' && -f '$r/plugins/platforms/a2a/.a2a-override-source' && ! -e '$r/desktop-plugins' ]]"
-r="$(mkroot ask3 $'plugins:\n  enabled:\n    - foo\n')"
-out="$(ask $'3\n' install --root "$r")"
-check "question, answer 3: web tab and the desktop note" bash -c "[[ -f '$r/plugins/a2a-monitor/$MM' && ! -e '$r/desktop-plugins' ]] && grep -q 'copies it from the package by itself' <<<'$out'"
+check "question, answer 1: asked, data, page and override installed" bash -c "grep -q '1) app: data and page for the Webapp and the Desktop app on this machine' <<<'$out' && grep -q '2) page only: for a Desktop app on another computer' <<<'$out' && grep -q '3) none' <<<'$out' && [[ -f '$r/plugins/a2a-monitor/$MM' && -f '$r/desktop-plugins/a2a-monitor/$MM' && -f '$r/plugins/platforms/a2a/.a2a-override-source' && ! -e '$r/plugins/a2a-monitor/desktop' ]]"
+r="$(mkroot ask2 $'plugins:\n  enabled:\n    - foo\n')"
+out="$(ask $'2\n' install --root "$r")"
+check "question, answer 2: page only, override installed" bash -c "[[ -f '$r/desktop-plugins/a2a-monitor/$MM' && ! -e '$r/plugins/a2a-monitor' && -f '$r/plugins/platforms/a2a/.a2a-override-source' ]]"
 r="$(mkroot askempty $'plugins:\n  enabled:\n    - foo\n')"
 out="$(ask $'\n' install --root "$r")"
-check "question, empty answer: no monitor" bash -c "grep -q 'Choice \[4\]' <<<'$out' && [[ ! -e '$r/plugins/a2a-monitor' && ! -e '$r/desktop-plugins' && -f '$r/plugins/platforms/a2a/.a2a-override-source' ]]"
+check "question, empty answer: no monitor" bash -c "grep -q 'Choice \[3\]' <<<'$out' && [[ ! -e '$r/plugins/a2a-monitor' && ! -e '$r/desktop-plugins' && -f '$r/plugins/platforms/a2a/.a2a-override-source' ]]"
+r="$(mkroot askother $'plugins:\n  enabled:\n    - foo\n')"
+out="$(ask $'9\n' install --root "$r")"
+check "question, other answer: says nothing was installed" grep -q "unrecognised answer '9': no monitor installed" <<<"$out"
+check "question, other answer: no monitor" bash -c "[[ ! -e '$r/plugins/a2a-monitor' && ! -e '$r/desktop-plugins' ]]"
 r="$(mkroot askeof $'plugins:\n  enabled:\n    - foo\n')"
 ask '' install --root "$r" >/dev/null; rc=$?
 check "question, EOF: no monitor, exit 0" bash -c "[[ $rc == 0 && ! -e '$r/plugins/a2a-monitor' ]]"
 
-run install --root "$T/x" --monitor all >/dev/null; rc=$?
-check "--monitor with an unknown value: exit 2" test "$rc" = 2
-run status --root "$T/x" --monitor web >/dev/null; rc=$?
+for v in all web both desktop; do
+  run install --root "$T/x" --monitor $v >/dev/null; rc=$?
+  check "--monitor $v is refused: exit 2" test "$rc" = 2
+done
+check "a refused --monitor value installs nothing" test ! -e "$T/x"
+run status --root "$T/x" --monitor app >/dev/null; rc=$?
 check "--monitor is refused outside install" test "$rc" = 2
 
 echo "$((n-fails))/$n passed"
