@@ -67,6 +67,7 @@ homes() {
 # The new text is built in memory and parsed before the file is touched; on
 # success the original is kept as config.yaml.<tag>.bak (a2a-override for the
 # override, a2a-monitor for the monitor, so neither edit overwrites the other's).
+# A symlinked config.yaml stays a link: its target is edited and backed up beside it.
 edit_enabled() {  # edit_enabled add|remove <home> [entry [tag]]
   python3 -I - "$1" "$2/config.yaml" "${3:-platforms/a2a}" "${4:-a2a-override}" <<'PY'
 import copy, os, re, shutil, sys, tempfile, yaml, pathlib
@@ -74,6 +75,8 @@ mode, p = sys.argv[1], pathlib.Path(sys.argv[2])
 ENTRY, TAG = sys.argv[3], sys.argv[4]
 if not p.exists():
     sys.exit(0)
+# A symlinked config.yaml stays a link: the file it points to is read, backed up and replaced.
+real = pathlib.Path(os.path.realpath(p))
 
 def warn(why):
     print(f"WARN {p}: could not edit safely; "
@@ -81,7 +84,7 @@ def warn(why):
           f"{'to' if mode == 'add' else 'from'} plugins.enabled by hand ({why})")
     sys.exit(0)
 
-with open(p, newline="") as f:
+with open(real, newline="") as f:
     text = f.read()
 try:
     cfg = yaml.safe_load(text)
@@ -175,14 +178,14 @@ except (KeyError, TypeError, AttributeError):
 if not ok:
     warn("result would not match the intended edit")
 
-st = os.stat(p)
-shutil.copy2(p, f"{p}.{TAG}.bak")
-fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".config.yaml.")
+st = os.stat(real)
+shutil.copy2(real, f"{real}.{TAG}.bak")
+fd, tmp = tempfile.mkstemp(dir=real.parent, prefix=".config.yaml.")
 try:
     with os.fdopen(fd, "w", newline="") as f:
         f.write(new)
     os.chmod(tmp, st.st_mode & 0o7777)
-    os.replace(tmp, p)
+    os.replace(tmp, real)
 except BaseException:
     if os.path.exists(tmp):
         os.unlink(tmp)
