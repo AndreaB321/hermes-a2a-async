@@ -274,7 +274,8 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
 - **Anti-loop:** per-context turn cap (`A2A_MAX_PINGPONG_TURNS`, default 5,
   hard max 20) rejects (v1.0 `TASK_STATE_REJECTED`) runaway agent↔agent
   ping-pong; `tasks/cancel` resets the counter for the task's context.
-- **Audit log:** append-only `~/.hermes/a2a_audit.jsonl` for every exchange.
+- **Audit log:** append-only `~/.hermes/a2a_audit.jsonl` for every exchange, rotated to
+  `a2a_audit.jsonl.1` by the clean-up past 10 MB.
 
 ## State placement
 Task store, turn tracker, and rate limiter are **adapter-instance** objects
@@ -356,12 +357,22 @@ Part `{url: file://..., filename, mediaType, metadata: {size, sha256}}`.
   file parts with the receiver's checks and copy them into `<profile home>/a2a_files/<context_id>/`.
 - **Clean-up**: files under the exchange root and `a2a_files/` whose later of mtime and ctime is
   older than 7 days, on adapter start
-  and every 6 h from the follower tick.
+  and every 6 h from the follower tick. The same pass (`follower.cleanup_files`, in the profile's
+  scope) removes delivered tombstones, inbound records and set-aside `*.failed` records older than
+  7 days and `*.tmp` leftovers in `a2a_pending/` and `a2a_inbound/` older than a day, and rotates
+  `a2a_audit.jsonl` to `.1` with `os.replace` past 10 MB (appenders open the file per line, so the
+  next line starts a new file and a line already open lands whole in `.1`).
 
 ## Persistence (survives compaction)
 A2A conversations are written to `~/.hermes/a2a_conversations/<context>.jsonl`,
 outside the context-compaction pipeline — compaction and restarts can't lose
 them (#11025 requirement). The `a2a_history` tool recalls them by context id.
+A log not written for 30 days is cut by the clean-up to its owner line, or removed when it has
+none: the owner line is what refuses another peer the context id (a gateway session may still
+serve it), so it stays; the messages, and with them the retry check `logged_input`, go. A context
+with an undelivered async call, a recorded inbound task or a task still running on a live adapter
+is skipped, and a log whose owner cannot be read is left as it is. Appends and the clean-up hold
+the log's `flock` (POSIX), and a writer that waited on a log the clean-up removed opens the new one.
 
 ## Requirements traced to the cluster
 

@@ -1,0 +1,133 @@
+From 05e743064792efa62be1321bb9e474813ef56897 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:49:19 +0000
+Subject: [PATCH 64/68] fix(a2a): a result claimed before its delivery is the
+ one both logged and injected
+
+When the expiry claimed a record (the lost note) while the follow thread already
+held the real result, the follow thread could deliver first: the conversation log
+got the real reply it was given while the caller was injected the lost note read
+from the record. _deliver_locked, and _deliver_member for fan-out members, now
+persist the claimed result, so the log and the injected message always agree.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/follower.py         |  6 +-
+ tests/plugins/test_a2a_follower_upkeep.py | 77 +++++++++++++++++++++++
+ 2 files changed, 82 insertions(+), 1 deletion(-)
+
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index 5fc964c45d..3bf2fd5aa1 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -967,6 +967,9 @@ class ResultFollower:
+             return False
+         if "result" not in rec:
+             rec["result"] = {"state": state, "text": text}
++        # A result already claimed (kept, or given up by ``_expire``) is the one delivered, whichever thread
++        # delivers it: what is persisted and what is injected (``format_result``) are the same outcome.
++        state, text = rec["result"]["state"], rec["result"].get("text") or ""
+         if not rec.get("persisted"):
+             protocol.persist_message(rec["context_id"], "agent", text or f"[{short_state(state)}]", tid)
+             protocol.metrics.inbound_total += 1
+@@ -1031,7 +1034,8 @@ class ResultFollower:
+             if self._stop.is_set() or self._stale(rec):
+                 return False
+             if "result" not in rec or not rec.get("persisted"):
+-                rec.setdefault("result", {"state": state, "text": text, "at": self.clock()})
++                result = rec.setdefault("result", {"state": state, "text": text, "at": self.clock()})
++                state, text = result["state"], result.get("text") or ""  # a claimed result is the one persisted
+                 if not rec.get("persisted"):
+                     protocol.persist_message(rec["context_id"], "agent", text or f"[{short_state(state)}]", rec["task_id"])
+                     protocol.metrics.inbound_total += 1
+diff --git a/tests/plugins/test_a2a_follower_upkeep.py b/tests/plugins/test_a2a_follower_upkeep.py
+index 466d5869b4..7ae04bcf0c 100644
+--- a/tests/plugins/test_a2a_follower_upkeep.py
++++ b/tests/plugins/test_a2a_follower_upkeep.py
+@@ -232,6 +232,83 @@ def test_real_result_arriving_while_the_record_expires_is_delivered_once(monkeyp
+     assert len(ctx.calls) == 1 and "CancelTask" not in peer.methods
+ 
+ 
++def _expiry_claims_first(fol: follower.ResultFollower, task_id: str) -> threading.Event:
++    """Order the race on ``task_id``: its real result (follow thread) waits, on its way to ``_deliver``,
++    until the expiry has claimed the record; the expiry's own ``_deliver`` then waits until the real one
++    is done. Returns the event set once the real result is waiting."""
++    real, arrived, claimed, done = fol._deliver, threading.Event(), threading.Event(), threading.Event()
++
++    def deliver(rec, state, text):
++        if rec["task_id"] != task_id:
++            return real(rec, state, text)
++        if state == follower._LOST:  # ``_expire``, after claiming the record
++            claimed.set()
++            done.wait(10)
++            return real(rec, state, text)
++        arrived.set()
++        claimed.wait(10)
++        try:
++            return real(rec, state, text)
++        finally:
++            done.set()
++
++    fol._deliver = deliver
++    return arrived
++
++
++def _logged(context_id: str) -> list[str]:
++    return [e["text"] for e in protocol.load_conversation(context_id) if e["role"] == "agent"]
++
++
++def test_expiry_claiming_before_a_real_result_delivers_once_and_logs_what_it_injects(monkeypatch, peer, release):
++    """The tick gives the record up while the stream's real result is on its way to delivery, and the
++    real result's thread delivers first: one message, and the conversation log holds the injected
++    outcome (lost), not the real reply."""
++    _config(monkeypatch, peer.url)
++    peer.on_stream = _keepalive(release)
++    rec = _record(peer)
++    now = [rec["created_at"] + follower.ASYNC_MAX_AGE - 1]
++    ctx = FakeCtx()
++    fol = _start(ctx, poll_interval=TICK, clock=lambda: now[0])
++    arrived = _expiry_claims_first(fol, rec["task_id"])
++    fol.add(rec)
++    wait_until(lambda: "SubscribeToTask" in peer.methods, what="the record's stream open")
++    peer.state = protocol.STATE_COMPLETED
++    release.set()
++    wait_until(arrived.is_set, what="the streamed result on its way to delivery")
++    now[0] += 1
++    fol.tick()
++    assert len(ctx.calls) == 1
++    head, body = ctx.calls[0]["content"].split("\n\n", 1)
++    assert head.endswith("state=lost") and body.startswith("lost: no result after waiting 24 h")
++    assert _logged("ctx-1") == [body]
++    fol.tick()
++    assert len(ctx.calls) == 1 and _logged("ctx-1") == [body]
++
++
++def test_expiry_claiming_a_member_before_its_real_result_logs_what_the_group_injects(monkeypatch, group_peers):
++    """The same race on a fan-out member: the combined message and the member's conversation log agree."""
++    a, b = group_peers("a", "b")
++    orch._config(monkeypatch, [a, b])
++    now = [time.time()]
++    ctx = FakeCtx()
++    fol = _start(ctx, poll_interval=TICK, clock=lambda: now[0])
++    arrived = _expiry_claims_first(fol, b.task_id)
++    orch._orch({})
++    a.state = protocol.STATE_COMPLETED
++    wait_until(lambda: orch._result_kept(a), what="member a's result kept in its record file")
++    now[0] = max(r["created_at"] for r in orch._files()) + follower.ASYNC_MAX_AGE
++    b.state = protocol.STATE_COMPLETED
++    wait_until(arrived.is_set, what="member b's real result on its way to delivery")
++    fol.tick()
++    assert len(ctx.calls) == 1
++    text = ctx.calls[0]["content"]
++    assert "--- peer=b task=task-b context=ctx-b state=lost ---\nlost: no result after waiting 24 h" in text
++    assert "REPLY OF B" not in text
++    logged = _logged("ctx-b")
++    assert len(logged) == 1 and logged[0].startswith("lost: no result after waiting 24 h") and logged[0] in text
++
++
+ @pytest.fixture
+ def group_peers():
+     made: list[orch.GroupPeer] = []
+-- 
+2.47.3
+

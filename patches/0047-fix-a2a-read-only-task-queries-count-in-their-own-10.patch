@@ -1,0 +1,191 @@
+From 9226ceff290b0a880e289e0e63ea01555fcb69f1 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:08:53 +0000
+Subject: [PATCH 47/68] fix(a2a): read-only task queries count in their own,
+ 10x larger rate-limit bucket
+
+A caller's GetTask polls and SubscribeToTask reconnects no longer use up the
+budget its SendMessage needs.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/README.md               |  2 +-
+ plugins/platforms/a2a/adapter.py              |  8 +-
+ plugins/platforms/a2a/protocol.py             | 10 +-
+ .../test_a2a_rate_limit_read_bucket.py        | 94 +++++++++++++++++++
+ 4 files changed, 108 insertions(+), 6 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_rate_limit_read_bucket.py
+
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 57ef4895f7..1cedcd964b 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -324,7 +324,7 @@ tool-progress lines and plugin or system messages never become progress.
+ | `A2A_PUBLIC_URL` | _(unset)_ | Routable URL advertised on the card (reverse proxies). |
+ | `A2A_TRUSTED_PEERS` | _(unset)_ | Allow-list of authenticated identities. Required for a non-loopback bind (with a token set) unless `A2A_ALLOW_ALL_USERS=true`; otherwise dispatch is refused. |
+ | `A2A_ALLOW_ALL_USERS` | `false` | Allow any authed peer (dev only). |
+-| `A2A_RATE_LIMIT` | `60` | Requests/minute per identity. |
++| `A2A_RATE_LIMIT` | `60` | Requests/minute per identity; read-only task queries (`GetTask`, `ListTasks`, `SubscribeToTask`, push-config get/list) count in a separate bucket with 10x this limit. |
+ | `A2A_MAX_PINGPONG_TURNS` | `5` | Anti-loop turn cap per context (max 20). |
+ | `A2A_REPLY_TIMEOUT` | `300` | Seconds to wait for the agent's reply; the orphan sweep never fails a task before this window (floor 300s) or while a request still waits on it. |
+ | `A2A_TRUSTED_SIGNERS` | _(unset)_ | JWKS (inline JSON or a path) of public keys that may sign a peer's Agent Card. When set, a card whose signature does not verify against one of these keys is refused. |
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 65d92ae47c..29599690b6 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -94,6 +94,11 @@ _METHOD_TABLE = (
+     # Hermes extension (not in the A2A spec): a side question about a running task (D8).
+     ("_rpc_ask_task", "hermes/askTask"),
+ )
++# Read-only task queries: a caller's automatic follow-up traffic (GetTask polls, SubscribeToTask reconnects).
++# They count in their own, larger rate-limit bucket so they cannot starve the caller's SendMessage.
++_READ_ONLY_HANDLERS = frozenset({"_rpc_tasks_get", "_rpc_tasks_list", "_rpc_tasks_subscribe",
++                                 "_rpc_push_config_get", "_rpc_push_config_list"})
++_READ_RATE_MULTIPLIER = 10
+ # JSON-RPC method -> (adapter handler name, is_v1)
+ _METHODS: dict[str, tuple[str, bool]] = {
+     m: (handler, i == 0) for handler, *methods in _METHOD_TABLE for i, m in enumerate(methods)
+@@ -360,13 +365,14 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
+         version = (self.headers.get("A2A-Version") or "").strip()
+         route = adapter._route_for_request(self.path, params) if isinstance(params, dict) else {}
+         handler_name, is_v1 = _METHODS.get(method, ("", False))
++        read_bucket = {"bucket": "read", "multiplier": _READ_RATE_MULTIPLIER} if handler_name in _READ_ONLY_HANDLERS else {}
+         # Ordered, lazily-evaluated checks -> (http status, error code, message); first failure wins
+         # (the rate limiter must not be consulted for requests rejected before it).
+         checks = (
+             (lambda: not isinstance(params, dict), 200, protocol.ERR_INVALID_PARAMS, "params must be an object"),
+             (lambda: version and version not in {"1.0", "1.0.0"}, 200, protocol.ERR_INVALID_PARAMS, f"unsupported A2A-Version: {version}"),
+             (lambda: route.get("error"), 400, protocol.ERR_INVALID_PARAMS, route.get("error")),
+-            (lambda: not adapter._rate_limiter.allow(identity), 429, protocol.ERR_RATE_LIMITED, "rate limit exceeded"),
++            (lambda: not adapter._rate_limiter.allow(identity, **read_bucket), 429, protocol.ERR_RATE_LIMITED, "rate limit exceeded"),
+             (lambda: not adapter._security_context.is_trusted_peer(identity), 403, protocol.ERR_UNTRUSTED_PEER, f"peer '{identity}' not trusted"),
+             (lambda: not handler_name, 200, protocol.ERR_METHOD_NOT_FOUND, f"method not found: {method}"),
+         )
+diff --git a/plugins/platforms/a2a/protocol.py b/plugins/platforms/a2a/protocol.py
+index b8e5658083..34dce161a8 100644
+--- a/plugins/platforms/a2a/protocol.py
++++ b/plugins/platforms/a2a/protocol.py
+@@ -278,14 +278,16 @@ class RateLimiter:
+     """Sliding-window request limiter, one bucket per authenticated identity."""
+ 
+     def __init__(self) -> None:
+-        self._buckets: dict[str, deque[float]] = defaultdict(deque)
++        self._buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+         self._lock = threading.Lock()
+ 
+-    def allow(self, identity: str) -> bool:
++    def allow(self, identity: str, *, bucket: str = "", multiplier: int = 1) -> bool:
++        """Count one request for ``identity``. A named ``bucket`` is counted apart from the default
++        one, with ``multiplier`` times the configured limit."""
+         with self._lock:
+-            limit = max(1, _env_int("A2A_RATE_LIMIT", _RATE_LIMIT_DEFAULT))
++            limit = max(1, _env_int("A2A_RATE_LIMIT", _RATE_LIMIT_DEFAULT)) * multiplier
+             now = time.time()
+-            bucket = self._buckets[identity]
++            bucket = self._buckets[(identity, bucket)]
+             while bucket and now - bucket[0] > _RATE_WINDOW:
+                 bucket.popleft()
+             if len(bucket) >= limit:
+diff --git a/tests/plugins/test_a2a_rate_limit_read_bucket.py b/tests/plugins/test_a2a_rate_limit_read_bucket.py
+new file mode 100644
+index 0000000000..af5274b24b
+--- /dev/null
++++ b/tests/plugins/test_a2a_rate_limit_read_bucket.py
+@@ -0,0 +1,94 @@
++"""Read-only task queries count in their own rate-limit bucket (10x the limit), apart from the
++caller's SendMessage traffic."""
++
++from __future__ import annotations
++
++import urllib.error
++
++import pytest
++
++from plugins.platforms.a2a import protocol
++
++from tests.plugins.test_a2a_phase23 import _make_live_adapter, _post_json, _send_body
++
++pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
++
++_READ = {"bucket": "read", "multiplier": 10}
++
++
++def _status(url, body) -> int:
++    try:
++        _post_json(url, body)
++        return 200
++    except urllib.error.HTTPError as e:
++        return e.code
++
++
++def _get_task_body():
++    return {"jsonrpc": "2.0", "id": "1", "method": "GetTask", "params": {"id": "no-such-task"}}
++
++
++def test_read_bucket_refuses_at_ten_times_the_limit_plus_one(monkeypatch):
++    monkeypatch.setenv("A2A_RATE_LIMIT", "2")
++    rl = protocol.RateLimiter()
++    assert all(rl.allow("peer", **_READ) for _ in range(20))
++    assert rl.allow("peer", **_READ) is False
++
++
++def test_exhausting_the_read_bucket_leaves_the_normal_one(monkeypatch):
++    monkeypatch.setenv("A2A_RATE_LIMIT", "2")
++    rl = protocol.RateLimiter()
++    while rl.allow("peer", **_READ):
++        pass
++    assert rl.allow("peer") is True
++    assert rl.allow("peer") is True
++    assert rl.allow("peer") is False
++
++
++def test_get_task_does_not_spend_the_send_message_budget(monkeypatch):
++    monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
++    monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
++    monkeypatch.setenv("A2A_RATE_LIMIT", "2")
++    adapter, base = _make_live_adapter(monkeypatch)
++
++    import asyncio
++
++    async def run():
++        assert await adapter.connect() is True
++
++        def _calls():
++            before = protocol.metrics.rate_limit_triggers
++            sends = [_status(base + "/", _send_body("hi")) for _ in range(3)]
++            assert sends[2] == 429
++            assert protocol.metrics.rate_limit_triggers == before + 1
++            # 20 GetTask pass the rate limiter (the unknown task id is a JSON-RPC error, never a 429)
++            assert 429 not in [_status(base + "/", _get_task_body()) for _ in range(20)]
++            assert _status(base + "/", _get_task_body()) == 429
++            assert protocol.metrics.rate_limit_triggers == before + 2
++
++        await asyncio.to_thread(_calls)
++        await adapter.disconnect()
++
++    asyncio.run(run())
++
++
++def test_exhausted_read_bucket_does_not_block_send_message(monkeypatch):
++    monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
++    monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
++    monkeypatch.setenv("A2A_RATE_LIMIT", "2")
++    adapter, base = _make_live_adapter(monkeypatch)
++
++    import asyncio
++
++    async def run():
++        assert await adapter.connect() is True
++
++        def _calls():
++            reads = [_status(base + "/", _get_task_body()) for _ in range(21)]
++            assert reads[-1] == 429 and 429 not in reads[:-1]
++            assert _status(base + "/", _send_body("hi")) == 200
++
++        await asyncio.to_thread(_calls)
++        await adapter.disconnect()
++
++    asyncio.run(run())
+-- 
+2.47.3
+

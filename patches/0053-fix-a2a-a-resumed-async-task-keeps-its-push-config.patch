@@ -1,0 +1,287 @@
+From 997fde1b92ae7ac36cd67fa53ae83f8a6c9f6d38 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:23:18 +0000
+Subject: [PATCH 53/68] fix(a2a): a resumed async task keeps its push config
+
+The inbound record of an async task did not hold its push config, so a peer
+that relied on push alone never heard of the resumed task's outcome. The
+record now keeps the callback URL and config id (inline, created later through
+CreateTaskPushNotificationConfig, removed on delete) and the restored task gets
+them back. A record without these fields still loads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py       |  8 ++-
+ plugins/platforms/a2a/protocol.py      |  8 ++-
+ plugins/platforms/a2a/resume.py        | 39 ++++++++++-
+ tests/plugins/test_a2a_push_outcome.py | 91 +++++++++++++++++++++++++-
+ 4 files changed, 137 insertions(+), 9 deletions(-)
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 9469919e63..717afa2dd7 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -1506,6 +1506,8 @@ class A2AAdapter(BasePlatformAdapter):
+         if not task_id or not url:
+             return _err(req_id, protocol.ERR_INVALID_PARAMS, "taskId and pushNotificationConfig.url required")
+         stored = self.tasks.set_push_config(task_id, url, *self._task_scope(agent, peer))
++        if stored is not None:
++            resume.save_push(self, task_id, url, stored["configId"])  # a resumed task still pushes
+         return _ok(req_id, stored) if stored is not None else _err(req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}")
+ 
+     def _push_config_op(self, req_id: Any, params: dict, agent: Optional[dict], peer: str, op, render) -> dict:
+@@ -1525,7 +1527,11 @@ class A2AAdapter(BasePlatformAdapter):
+                                     lambda found: {"configs": [c for c in found if c], "nextPageToken": ""})
+ 
+     def _rpc_push_config_delete(self, req_id: Any, params: dict, agent: Optional[dict] = None, peer: str = "") -> dict:
+-        return self._push_config_op(req_id, params, agent, peer, self.tasks.delete_push_config, lambda _: {"deleted": True})
++        def delete(task_id: str, *args) -> bool:
++            if deleted := self.tasks.delete_push_config(task_id, *args):
++                resume.save_push(self, task_id, "", "")
++            return deleted
++        return self._push_config_op(req_id, params, agent, peer, delete, lambda _: {"deleted": True})
+ 
+     def _send_push_notification(self, task_id: str, context_id: str, reply: str, state: str) -> None:
+         """POST a v1.0 StreamResponse payload to the task's registered callback (SSRF-checked URL)."""
+diff --git a/plugins/platforms/a2a/protocol.py b/plugins/platforms/a2a/protocol.py
+index ea7c72f559..c68e5410d9 100644
+--- a/plugins/platforms/a2a/protocol.py
++++ b/plugins/platforms/a2a/protocol.py
+@@ -422,12 +422,14 @@ class TaskStore:
+             if not listeners:
+                 self._listeners.pop(task_id, None)
+ 
+-    def set_push_config(self, task_id: str, url: str, agent_slug: str = "", tenant: str = "", owner: str = "") -> Optional[dict]:
+-        """Attach a push notification config; returns the stored config or None."""
++    def set_push_config(self, task_id: str, url: str, agent_slug: str = "", tenant: str = "", owner: str = "",
++                        config_id: str = "") -> Optional[dict]:
++        """Attach a push notification config; returns the stored config or None. ``config_id``: the id
++        it already had (a task restored after a restart), else a new one."""
+         with self._lock:
+             if not (rec := self._scoped(task_id, agent_slug, tenant, owner)):
+                 return None
+-            rec["push_url"], rec["push_config_id"] = url, "cfg-" + uuid.uuid4().hex[:12]
++            rec["push_url"], rec["push_config_id"] = url, config_id or "cfg-" + uuid.uuid4().hex[:12]
+             return self._push_config_view(rec)
+ 
+     def get_push_config(self, task_id: str, config_id: str = "", agent_slug: str = "", tenant: str = "", owner: str = "") -> Optional[dict]:
+diff --git a/plugins/platforms/a2a/resume.py b/plugins/platforms/a2a/resume.py
+index 3507077223..25aec88e00 100644
+--- a/plugins/platforms/a2a/resume.py
++++ b/plugins/platforms/a2a/resume.py
+@@ -3,7 +3,9 @@
+ An admitted async (``returnImmediately``) task is recorded in ``<profile home>/a2a_inbound/<task id>.json``
+ until it ends: the ids, its scope (peer, owner, agent slug, tenant), the framed request exactly as the
+ agent read it (already wrapped by ``security.wrap_inbound``, file notes included), its chain hop, when it
+-was created and ``resumes``. When the gateway stops, such a task is not failed: its streams end and it
++was created and ``resumes``, and its push notification config when it has one (``push_url``, the callback
++URL as the peer gave it, and ``push_config_id``; a config the peer creates or deletes later updates the
++record): the restored task gets it back and pushes its outcome. When the gateway stops, such a task is not failed: its streams end and it
+ stays WORKING. At the next ``connect()``, ``restore`` brings each record back into the task store with
+ the same ids: in WORKING with one new turn (``NOTICE`` + the stored request) dispatched through the
+ adapter's own dispatch path, or, when it was already resumed once, is older than ``RESUME_WINDOW``, or
+@@ -30,6 +32,7 @@ import logging
+ import os
+ import stat
+ import tempfile
++import threading
+ import time
+ from pathlib import Path
+ from typing import Any, Optional
+@@ -54,6 +57,7 @@ ABANDONED_AFTER = 120.0  # suspended this long while the runner no longer drains
+ _BUSY = "its session runs another turn"
+ _FIELDS = {"task_id": str, "context_id": str, "peer": str, "owner": str, "agent_slug": str, "tenant": str,
+            "text": str, "hop": int, "created": (int, float), "resumes": int}
++_PUSH_FIELDS = ("push_url", "push_config_id")  # optional: absent from a record without a push config
+ 
+ 
+ def _run(adapter: Any, fn, *args):
+@@ -69,6 +73,8 @@ def _folder(adapter: Any) -> Path:
+ _refused: set[str] = survive_reload("resume.refused", set)  # symlinked folders already logged
+ # Ended tasks whose record could neither be removed nor marked done.
+ _not_resumable: set[str] = survive_reload("resume.not_resumable", set)
++# A push config update and the removal of an ended task's record: the update never brings it back.
++_records_lock = survive_reload("resume.records_lock", threading.Lock)
+ 
+ 
+ def _usable(folder: Path) -> bool:
+@@ -120,14 +126,36 @@ def save_new(adapter: Any, rec: dict, framed: str, hop: int) -> None:
+     try:
+         if path is None or not enabled(adapter):
+             return
++        stored = adapter.tasks.peek(rec["task_id"]) or {}  # its inline push config is registered by now
++        push = {k: stored[k] for k in _PUSH_FIELDS} if stored.get("push_url") else {}
+         _write(adapter, path, {"task_id": rec["task_id"], "context_id": rec["context_id"], "peer": rec["peer"],
+                                "owner": rec.get("owner", ""), "agent_slug": rec.get("agent_slug", ""),
+                                "tenant": rec.get("tenant", ""), "text": framed, "hop": int(hop),
+-                               "created": time.time(), "resumes": 0})
++                               "created": time.time(), "resumes": 0, **push})
+     except Exception:
+         logger.warning("A2A: async task %s not recorded; a restart will fail it", rec["task_id"], exc_info=True)
+ 
+ 
++def save_push(adapter: Any, task_id: str, url: str, config_id: str) -> None:
++    """The push config of a recorded running task was created (``url``) or deleted (""): its record
++    follows. No record (a blocking task, resume disabled) or an ended task: nothing is written. Never raises."""
++    if (path := _path(adapter, task_id)) is None:
++        return
++    with _records_lock:
++        try:
++            known = adapter.tasks.peek(task_id)
++            if not path.is_file() or path.is_symlink() or not known or known["state"] in protocol.TERMINAL_STATES:
++                return
++            if (rec := _load(path)) is None:
++                return
++            for key in _PUSH_FIELDS:
++                rec.pop(key, None)
++            _write(adapter, path, {**rec, **({"push_url": url, "push_config_id": config_id} if url else {})})
++        except Exception:
++            logger.warning("A2A: push config of async task %s not recorded; a restart loses it", task_id,
++                           exc_info=True)
++
++
+ def persisted(adapter: Any, task_id: str) -> bool:
+     """Whether ``task_id`` is a recorded async task (the next start resumes or fails it)."""
+     path = _path(adapter, task_id)
+@@ -148,7 +176,8 @@ def discard(adapter: Any, task_id: str) -> None:
+     if (path := _path(adapter, task_id)) is None:
+         return
+     try:
+-        path.unlink(missing_ok=True)
++        with _records_lock:
++            path.unlink(missing_ok=True)
+         return
+     except OSError:
+         logger.warning("A2A: record of ended task %s not removed; marking it done", task_id, exc_info=True)
+@@ -168,6 +197,7 @@ def _load(path: Path) -> Optional[dict]:
+             rec = json.load(fh)
+         if (isinstance(rec, dict) and all(isinstance(rec.get(k), t) and not isinstance(rec.get(k), bool)
+                                           for k, t in _FIELDS.items())
++                and all(isinstance(rec.get(k, ""), str) for k in _PUSH_FIELDS)
+                 and rec["text"] and protocol.is_file_safe_context_id(rec["task_id"])
+                 and protocol.is_file_safe_context_id(rec["context_id"]) and path.name == f"{rec['task_id']}.json"):
+             return rec
+@@ -270,6 +300,9 @@ def _restore_one(adapter: Any, path: Path, allowed: bool) -> str:
+     try:
+         restored = adapter.tasks.create(task_id, context_id, rec["peer"], rec["agent_slug"], rec["tenant"],
+                                         owner=rec["owner"])
++        if rec.get("push_url"):  # its outcome, resumed or failed, is pushed as it would have been
++            adapter.tasks.set_push_config(task_id, rec["push_url"], rec["agent_slug"], rec["tenant"], rec["owner"],
++                                          config_id=rec.get("push_config_id", ""))
+         _, session_key = adapter._task_event(task_id, context_id, rec["peer"], "")
+         why = _why_not(adapter, rec, allowed, session_key)
+         if not why:
+diff --git a/tests/plugins/test_a2a_push_outcome.py b/tests/plugins/test_a2a_push_outcome.py
+index 96fb4b50b5..63ba2f6ed7 100644
+--- a/tests/plugins/test_a2a_push_outcome.py
++++ b/tests/plugins/test_a2a_push_outcome.py
+@@ -1,5 +1,7 @@
+ """A2A push notifications and terminal outcomes, server side: the push is sent off the thread that
+-writes the caller's reply, so a slow callback never holds that reply; it is still sent once."""
++writes the caller's reply, so a slow callback never holds that reply; it is still sent once. A
++recorded async task keeps its push config across a gateway restart (inline, or created later), so
++its resumed turn's outcome is pushed."""
+ 
+ from __future__ import annotations
+ 
+@@ -10,7 +12,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ 
+ import pytest
+ 
+-from plugins.platforms.a2a import protocol
++from plugins.platforms.a2a import protocol, resume
++from tests.plugins import test_a2a_background_wait as bw
++from tests.plugins import test_a2a_resume as rs
+ from tests.plugins.test_a2a_async import _adapter, _live, _no_tokens, _rpc
+ from tests.waiting import wait_until
+ 
+@@ -68,3 +72,86 @@ def test_a_slow_push_callback_does_not_hold_the_blocking_reply(monkeypatch, hook
+     assert elapsed < 1.0, elapsed
+     assert [_push_state(p) for p in hook.pushes] == [protocol.STATE_COMPLETED]
+     assert protocol.metrics.push_sent == sent + 1
++
++
++def _async_send(url: str, text: str, hook_url: str = "") -> dict:
++    cfg: dict = {"returnImmediately": True}
++    if hook_url:
++        cfg["taskPushNotificationConfig"] = {"url": hook_url}
++    params = {"message": protocol.text_message(protocol.ROLE_USER, text), "configuration": cfg}
++    return protocol.unwrap_send_message_response(_rpc(url, "SendMessage", params)["result"])
++
++
++def _life_stopped_mid_task(monkeypatch, hook_url: str, *, inline: bool) -> tuple[dict, int]:
++    """Gateway life 1: an async task with a push config (inline, or created after the send) is
++    running when the gateway stops -> (task, port)."""
++    adapter, port, url, seen = rs._gateway(monkeypatch)
++
++    def flow():
++        task = _async_send(url, "write the report", hook_url if inline else "")
++        wait_until(lambda: seen, what="the task's turn")
++        if not inline:
++            assert "error" not in _rpc(url, "CreateTaskPushNotificationConfig", {
++                "taskId": task["id"], "pushNotificationConfig": {"url": hook_url}})
++        adapter.gateway_runner = rs.SimpleNamespace(_draining=True)
++        return task
++
++    return bw._live(adapter, flow), port
++
++
++def _resumed_life(monkeypatch, port: int, task: dict, hook) -> dict:
++    """Gateway life 2: the task is resumed and its turn replies -> the terminal task (its push delivered)."""
++    adapter, _port, url, seen = rs._gateway(monkeypatch, port)
++
++    def flow():
++        wait_until(lambda: seen, what="the resumed turn")
++        bw._turn(adapter, seen[0], adapter._task_sessions[task["id"]], "REPORT DONE", reply_to=task["id"], running=False)
++        done = bw._wait_terminal(url, task["id"])
++        wait_until(lambda: hook.pushes, what="the resumed task's push")
++        return done
++
++    return bw._live(adapter, flow)
++
++
++@pytest.mark.usefixtures("a2a_follower_cleanup")
++@pytest.mark.parametrize("inline", [True, False], ids=["inline-config", "config-created-later"])
++def test_a_resumed_task_pushes_its_completion(monkeypatch, hook, inline):
++    """G2: the push config survives the restart; the resumed task's completion is pushed once."""
++    task, port = _life_stopped_mid_task(monkeypatch, hook.url, inline=inline)
++    rec = rs._record(task["id"])
++    assert rec["push_url"] == hook.url and rec["push_config_id"].startswith("cfg-")
++    done = _resumed_life(monkeypatch, port, task, hook)
++    assert done["status"]["state"] == protocol.STATE_COMPLETED
++    assert [(p["statusUpdate"]["taskId"], _push_state(p)) for p in hook.pushes] == [(task["id"], protocol.STATE_COMPLETED)]
++
++
++@pytest.mark.usefixtures("a2a_follower_cleanup")
++def test_a_deleted_push_config_leaves_the_record(monkeypatch, hook):
++    adapter, _port, url, seen = rs._gateway(monkeypatch)
++
++    def flow():
++        task = _async_send(url, "write the report", hook.url)
++        wait_until(lambda: seen, what="the task's turn")
++        before = rs._record(task["id"])
++        assert before["push_url"] == hook.url
++        cfg_id = before["push_config_id"]
++        assert "error" not in _rpc(url, "DeleteTaskPushNotificationConfig", {"taskId": task["id"], "id": cfg_id})
++        rec = rs._record(task["id"])
++        adapter.gateway_runner = rs.SimpleNamespace(_draining=True)
++        return rec
++
++    rec = bw._live(adapter, flow)
++    assert not set(resume._PUSH_FIELDS) & set(rec) and rec["resumes"] == 0
++
++
++@pytest.mark.usefixtures("a2a_follower_cleanup")
++def test_a_record_written_without_push_fields_still_restores(monkeypatch, hook):
++    """A record of the previous version (no push fields) is resumed as before; nothing is pushed."""
++    task, port = _life_stopped_mid_task(monkeypatch, hook.url, inline=True)
++    rec = rs._record(task["id"])
++    assert set(resume._PUSH_FIELDS) <= set(rec)  # this version wrote them: strip them as the previous one would
++    for key in resume._PUSH_FIELDS:
++        rec.pop(key)
++    (rs._folder() / f"{task['id']}.json").write_text(json.dumps(rec), encoding="utf-8")
++    states, seen = rs._restart(monkeypatch, port)
++    assert states[task["id"]][0] == protocol.STATE_WORKING and len(seen) == 1
+-- 
+2.47.3
+

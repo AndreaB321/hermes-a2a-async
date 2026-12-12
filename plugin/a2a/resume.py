@@ -3,7 +3,9 @@
 An admitted async (``returnImmediately``) task is recorded in ``<profile home>/a2a_inbound/<task id>.json``
 until it ends: the ids, its scope (peer, owner, agent slug, tenant), the framed request exactly as the
 agent read it (already wrapped by ``security.wrap_inbound``, file notes included), its chain hop, when it
-was created and ``resumes``. When the gateway stops, such a task is not failed: its streams end and it
+was created and ``resumes``, and its push notification config when it has one (``push_url``, the callback
+URL as the peer gave it, and ``push_config_id``; a config the peer creates or deletes later updates the
+record): the restored task gets it back and pushes its outcome. When the gateway stops, such a task is not failed: its streams end and it
 stays WORKING. At the next ``connect()``, ``restore`` brings each record back into the task store with
 the same ids: in WORKING with one new turn (``NOTICE`` + the stored request) dispatched through the
 adapter's own dispatch path, or, when it was already resumed once, is older than ``RESUME_WINDOW``, or
@@ -30,6 +32,7 @@ import logging
 import os
 import stat
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -37,6 +40,7 @@ from typing import Any, Optional
 from hermes_constants import get_hermes_home, mkdir_under_hermes_home
 
 from . import follower, protocol, security
+from .process_state import survive_reload
 
 logger = logging.getLogger(__name__)
 _PARKED = "_a2a_parked_at_startup"  # set on an event whose first, parked end was seen
@@ -53,6 +57,7 @@ ABANDONED_AFTER = 120.0  # suspended this long while the runner no longer drains
 _BUSY = "its session runs another turn"
 _FIELDS = {"task_id": str, "context_id": str, "peer": str, "owner": str, "agent_slug": str, "tenant": str,
            "text": str, "hop": int, "created": (int, float), "resumes": int}
+_PUSH_FIELDS = ("push_url", "push_config_id")  # optional: absent from a record without a push config
 
 
 def _run(adapter: Any, fn, *args):
@@ -64,8 +69,12 @@ def _folder(adapter: Any) -> Path:
     return Path(_run(adapter, get_hermes_home)) / INBOUND_DIR
 
 
-_refused: set[str] = set()  # symlinked folders already logged
-_not_resumable: set[str] = set()  # ended tasks whose record could neither be removed nor marked done
+# Shared with an earlier execution of this package (process_state.py).
+_refused: set[str] = survive_reload("resume.refused", set)  # symlinked folders already logged
+# Ended tasks whose record could neither be removed nor marked done.
+_not_resumable: set[str] = survive_reload("resume.not_resumable", set)
+# A push config update and the removal of an ended task's record: the update never brings it back.
+_records_lock = survive_reload("resume.records_lock", threading.Lock)
 
 
 def _usable(folder: Path) -> bool:
@@ -117,12 +126,34 @@ def save_new(adapter: Any, rec: dict, framed: str, hop: int) -> None:
     try:
         if path is None or not enabled(adapter):
             return
+        stored = adapter.tasks.peek(rec["task_id"]) or {}  # its inline push config is registered by now
+        push = {k: stored[k] for k in _PUSH_FIELDS} if stored.get("push_url") else {}
         _write(adapter, path, {"task_id": rec["task_id"], "context_id": rec["context_id"], "peer": rec["peer"],
                                "owner": rec.get("owner", ""), "agent_slug": rec.get("agent_slug", ""),
                                "tenant": rec.get("tenant", ""), "text": framed, "hop": int(hop),
-                               "created": time.time(), "resumes": 0})
+                               "created": time.time(), "resumes": 0, **push})
     except Exception:
         logger.warning("A2A: async task %s not recorded; a restart will fail it", rec["task_id"], exc_info=True)
+
+
+def save_push(adapter: Any, task_id: str, url: str, config_id: str) -> None:
+    """The push config of a recorded running task was created (``url``) or deleted (""): its record
+    follows. No record (a blocking task, resume disabled) or an ended task: nothing is written. Never raises."""
+    if (path := _path(adapter, task_id)) is None:
+        return
+    with _records_lock:
+        try:
+            known = adapter.tasks.peek(task_id)
+            if not path.is_file() or path.is_symlink() or not known or known["state"] in protocol.TERMINAL_STATES:
+                return
+            if (rec := _load(path)) is None:
+                return
+            for key in _PUSH_FIELDS:
+                rec.pop(key, None)
+            _write(adapter, path, {**rec, **({"push_url": url, "push_config_id": config_id} if url else {})})
+        except Exception:
+            logger.warning("A2A: push config of async task %s not recorded; a restart loses it", task_id,
+                           exc_info=True)
 
 
 def persisted(adapter: Any, task_id: str) -> bool:
@@ -145,7 +176,8 @@ def discard(adapter: Any, task_id: str) -> None:
     if (path := _path(adapter, task_id)) is None:
         return
     try:
-        path.unlink(missing_ok=True)
+        with _records_lock:
+            path.unlink(missing_ok=True)
         return
     except OSError:
         logger.warning("A2A: record of ended task %s not removed; marking it done", task_id, exc_info=True)
@@ -165,6 +197,7 @@ def _load(path: Path) -> Optional[dict]:
             rec = json.load(fh)
         if (isinstance(rec, dict) and all(isinstance(rec.get(k), t) and not isinstance(rec.get(k), bool)
                                           for k, t in _FIELDS.items())
+                and all(isinstance(rec.get(k, ""), str) for k in _PUSH_FIELDS)
                 and rec["text"] and protocol.is_file_safe_context_id(rec["task_id"])
                 and protocol.is_file_safe_context_id(rec["context_id"]) and path.name == f"{rec['task_id']}.json"):
             return rec
@@ -267,6 +300,9 @@ def _restore_one(adapter: Any, path: Path, allowed: bool) -> str:
     try:
         restored = adapter.tasks.create(task_id, context_id, rec["peer"], rec["agent_slug"], rec["tenant"],
                                         owner=rec["owner"])
+        if rec.get("push_url"):  # its outcome, resumed or failed, is pushed as it would have been
+            adapter.tasks.set_push_config(task_id, rec["push_url"], rec["agent_slug"], rec["tenant"], rec["owner"],
+                                          config_id=rec.get("push_config_id", ""))
         _, session_key = adapter._task_event(task_id, context_id, rec["peer"], "")
         why = _why_not(adapter, rec, allowed, session_key)
         if not why:

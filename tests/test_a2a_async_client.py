@@ -50,14 +50,17 @@ class FakeCtx:
 
 class FakePeer:
     """Loopback JSON-RPC peer: no Agent Card (404), task state in ``self.state``; ``on_get`` /
-    ``on_subscribe`` hooks run before the answer."""
+    ``on_subscribe`` hooks run before the answer, ``on_stream(wfile)`` once a stream's headers are sent
+    (it may write keepalives and hold the stream open); ``methods`` lists every JSON-RPC method asked."""
 
     def __init__(self, reply: str = "FULL REPLY TEXT"):
         self.reply, self.task_id, self.context_id = reply, "task-1", "ctx-1"
         self.state = protocol.STATE_WORKING
         self.not_found = False
         self.sends: list[dict] = []
+        self.methods: list[str] = []
         self.on_get = self.on_subscribe = lambda: None
+        self.on_stream = lambda wfile: None
         peer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -79,6 +82,7 @@ class FakePeer:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 method, params, rid = body["method"], body.get("params") or {}, body["id"]
+                peer.methods.append(method)
                 err = {"jsonrpc": "2.0", "id": rid, "error": {"code": protocol.ERR_TASK_NOT_FOUND,
                                                               "message": f"task not found: {peer.task_id}"}}
                 if method == "SendMessage":
@@ -101,6 +105,7 @@ class FakePeer:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
+                    peer.on_stream(self.wfile)
                     if peer.state == protocol.STATE_COMPLETED:
                         for ev in (protocol.artifact_update(peer.task_id, peer.context_id, peer.reply),
                                    protocol.status_update(peer.task_id, peer.context_id, protocol.STATE_COMPLETED)):

@@ -1,0 +1,138 @@
+From 0a4f320118cfa4dce1e3a5327183abc803ed73ab Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:21:51 +0000
+Subject: [PATCH 52/68] fix(a2a): a push notification is sent off the thread
+ that writes the caller's reply
+
+A slow or unreachable callback URL held a blocking SendMessage's reply, or a
+stream's terminal events, for up to the POST's 10 s timeout. The outcome now
+takes the callback URL from the store and posts it from a daemon thread in the
+adapter's profile scope; a failure is counted and logged as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py       | 19 +++++--
+ tests/plugins/test_a2a_push_outcome.py | 70 ++++++++++++++++++++++++++
+ 2 files changed, 85 insertions(+), 4 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_push_outcome.py
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index dd047a28fa..9469919e63 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -1167,7 +1167,16 @@ class A2AAdapter(BasePlatformAdapter):
+         else:
+             m.tasks_failed += 1
+         self.tasks.complete(task_id, state, reply, files=files)
+-        self._send_push_notification(task_id, context_id, reply, state)
++        if callback_url := self.tasks.pop_push_url(task_id):
++            # Off this thread: it writes the caller's reply or the stream's terminal events next, and a
++            # slow callback would hold them for the POST's timeout. In this profile's scope, as the waiter.
++            scope = self._scope_ctx.copy()
++            try:
++                _daemon_thread(lambda: scope.run(self._post_push, task_id, context_id, reply, state, callback_url),
++                               f"a2a-push-{task_id[:8]}")
++            except RuntimeError:
++                protocol.metrics.push_failed += 1
++                logger.exception("A2A: push notification for task %s not sent: no thread", task_id)
+         return reply, files
+ 
+     def _finalize_task(self, pending: dict, state: str, reply: str) -> tuple[str, str]:
+@@ -1520,13 +1529,15 @@ class A2AAdapter(BasePlatformAdapter):
+ 
+     def _send_push_notification(self, task_id: str, context_id: str, reply: str, state: str) -> None:
+         """POST a v1.0 StreamResponse payload to the task's registered callback (SSRF-checked URL)."""
++        if callback_url := self.tasks.pop_push_url(task_id):
++            self._post_push(task_id, context_id, reply, state, callback_url)
++
++    def _post_push(self, task_id: str, context_id: str, reply: str, state: str, callback_url: str) -> None:
++        """The push of ``_send_push_notification`` to ``callback_url``, already taken from the store."""
+         def fail(msg: str, *args) -> None:
+             protocol.metrics.push_failed += 1
+             logger.warning("A2A: push notification for task %s " + msg, task_id, *args)
+ 
+-        callback_url = self.tasks.pop_push_url(task_id)
+-        if not callback_url:
+-            return
+         scope, localhost_mode = self._scope_ctx.copy(), self._security_context.localhost_only()
+         if not scope.run(security.is_safe_callback_url, callback_url, localhost_mode=localhost_mode):
+             return fail("blocked — unsafe callback URL: %s", callback_url)
+diff --git a/tests/plugins/test_a2a_push_outcome.py b/tests/plugins/test_a2a_push_outcome.py
+new file mode 100644
+index 0000000000..96fb4b50b5
+--- /dev/null
++++ b/tests/plugins/test_a2a_push_outcome.py
+@@ -0,0 +1,70 @@
++"""A2A push notifications and terminal outcomes, server side: the push is sent off the thread that
++writes the caller's reply, so a slow callback never holds that reply; it is still sent once."""
++
++from __future__ import annotations
++
++import json
++import threading
++import time
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++import pytest
++
++from plugins.platforms.a2a import protocol
++from tests.plugins.test_a2a_async import _adapter, _live, _no_tokens, _rpc
++from tests.waiting import wait_until
++
++
++class _Hook(BaseHTTPRequestHandler):
++    def do_POST(self):
++        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
++        self.server.pushes.append(json.loads(body.decode()))
++        time.sleep(self.server.delay)  # the slow callback under test
++        self.send_response(200)
++        self.send_header("Content-Length", "0")
++        self.end_headers()
++
++    def log_message(self, *_args):
++        return
++
++
++@pytest.fixture
++def hook():
++    """A loopback push callback; ``hook.delay``: how long it takes to answer."""
++    server = ThreadingHTTPServer(("127.0.0.1", 0), _Hook)
++    server.pushes, server.delay = [], 0.0
++    server.url = f"http://127.0.0.1:{server.server_port}/hook"
++    threading.Thread(target=server.serve_forever, daemon=True).start()
++    yield server
++    server.shutdown()
++    server.server_close()
++
++
++def _push_state(push: dict) -> str:
++    return push["statusUpdate"]["status"]["state"]
++
++
++def _blocking_send(url: str, text: str, hook_url: str) -> dict:
++    params = {"message": protocol.text_message(protocol.ROLE_USER, text),
++              "configuration": {"taskPushNotificationConfig": {"url": hook_url}}}
++    return protocol.unwrap_send_message_response(_rpc(url, "SendMessage", params)["result"])
++
++
++def test_a_slow_push_callback_does_not_hold_the_blocking_reply(monkeypatch, hook):
++    """G1: the callback takes 3 s; the blocking caller has its reply at once, the push arrives once."""
++    hook.delay = 3.0
++    adapter, url, _seen = _adapter(monkeypatch)
++    sent = protocol.metrics.push_sent
++
++    def flow():
++        t0 = time.monotonic()
++        task = _blocking_send(url, "quick job", hook.url)
++        elapsed = time.monotonic() - t0
++        wait_until(lambda: protocol.metrics.push_sent > sent, what="the push to be delivered")
++        return task, elapsed
++
++    task, elapsed = _live(adapter, flow)
++    assert task["status"]["state"] == protocol.STATE_COMPLETED
++    assert elapsed < 1.0, elapsed
++    assert [_push_state(p) for p in hook.pushes] == [protocol.STATE_COMPLETED]
++    assert protocol.metrics.push_sent == sent + 1
+-- 
+2.47.3
+

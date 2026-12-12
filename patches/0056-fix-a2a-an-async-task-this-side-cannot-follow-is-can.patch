@@ -1,0 +1,328 @@
+From efe0127cf6bae4c8d57fd5796278a35ea86d94ba Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:25:21 +0000
+Subject: [PATCH 56/68] fix(a2a): an async task this side cannot follow is
+ cancelled, not left running
+
+A returnImmediately reply whose status is not an object raised AttributeError out of
+a2a_call and a2a_orchestrate, and an OSError writing the pending record escaped
+a2a_call: either way the peer kept working with no record and no CancelTask, and a
+retry duplicated the work. Such a reply is now read like the follower's _poll reads a
+malformed Task; when its task id is usable the task is sent CancelTask through
+ResultFollower.cancel_members (background threads, off the tool's path), the tool
+says the call was not accepted in a followable way and that no result will arrive,
+and the one outcome audit line carries the reason. The files path of
+_post_send_message no longer trips on the same shape.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/tools.py               |  78 ++++++++---
+ tests/plugins/test_a2a_unfollowable_reply.py | 128 +++++++++++++++++++
+ 2 files changed, 188 insertions(+), 18 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_unfollowable_reply.py
+
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 8dbfdd86a7..8cbb2d4a66 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -148,7 +148,8 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+         raise
+     if outcome:
+         _audit_outcome(agent_label, rpc_body["id"], mode, ctx, payload=payload)
+-    if staged and isinstance(payload, dict) and (payload.get("status") or {}).get("state") == protocol.STATE_REJECTED:
++    status = payload.get("status") if isinstance(payload, dict) else None
++    if staged and isinstance(status, dict) and status.get("state") == protocol.STATE_REJECTED:
+         exchange.remove_staged(staged, ctx)  # busy context, anti-loop...: the peer took no file
+     return payload, ctx, rpc_url, rpc_body["id"], tenant
+ 
+@@ -170,6 +171,8 @@ def _audit_outcome(agent_label: str, rpc_id: str, mode: str, ctx: str, payload:
+ 
+ 
+ UNUSABLE_TASK_ID = "peer returned an unusable task id"
++UNREADABLE_STATUS = "peer returned a task status that is not an object"
++RECORD_NOT_WRITTEN = "the pending record of the task could not be written"
+ 
+ 
+ def _usable_task_id(task_id: str) -> bool:
+@@ -179,10 +182,25 @@ def _usable_task_id(task_id: str) -> bool:
+         ord(c) < 32 or 127 <= ord(c) < 160 or "\ud800" <= c <= "\udfff" for c in task_id)
+ 
+ 
++def _reply_task(payload: Any) -> tuple[str, str, bool]:
++    """(task id, normalized state, readable) of a SendMessage reply. Not readable: a dict whose
++    ``status`` is not an object, the malformed Task the follower's ``_poll`` refuses too."""
++    from . import follower as _follower
++    if not isinstance(payload, dict):
++        return "", "", True
++    status = payload.get("status") or {}
++    task_id = str(payload.get("id") or "")
++    if not isinstance(status, dict):
++        return task_id, "", False
++    return task_id, _follower._norm_state(status.get("state")), True
++
++
+ def _outcome_verdict(text: str) -> dict[str, str]:
+     """The ``_audit_outcome`` arguments of a reply whose task id was refused with ``text`` (else none)."""
+     from . import follower as _follower
+-    return {"error": text} if text == UNUSABLE_TASK_ID else {"refused": text} if text == _follower.REUSED_TASK_ID else {}
++    if text == UNUSABLE_TASK_ID:
++        return {"error": text}
++    return {"refused": text} if text in (_follower.REUSED_TASK_ID, UNREADABLE_STATUS, RECORD_NOT_WRITTEN) else {}
+ 
+ 
+ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
+@@ -322,22 +340,35 @@ def a2a_call(args: dict, **_: Any) -> str:
+ 
+ def _follow_reply(fol: Any, caller: dict, agent: str, peer: dict, sent: tuple) -> tuple[str, str]:
+     """(tool text, refusal) of an async call's reply: the answer given at once, or its task followed;
+-    the refusal (``UNUSABLE_TASK_ID``, ``REUSED_TASK_ID``) when its task id cannot be followed."""
++    the refusal (``UNUSABLE_TASK_ID``, ``REUSED_TASK_ID``, ``UNREADABLE_STATUS``, ``RECORD_NOT_WRITTEN``)
++    when its task cannot be followed. A task the peer took on but this side cannot follow (its state
++    unreadable, its record not written) is sent CancelTask off the tool's path."""
+     from . import follower as _follower
+     payload, ctx, rpc_url, rpc_id, tenant = sent
+-    task_id = str(payload.get("id") or "") if isinstance(payload, dict) else ""
+-    state = _follower._norm_state(((payload.get("status") or {}) if isinstance(payload, dict) else {}).get("state"))
+-    if not task_id or not state or _follower.is_client_terminal(state):  # answered at once: no pending record
++    task_id, state, readable = _reply_task(payload)
++    if readable and (not task_id or not state or _follower.is_client_terminal(state)):  # answered at once
+         return _format_reply(agent, *_record_reply(payload, ctx, rpc_id),
+                              note=_BLOCKING_TERMINAL if task_id else ""), ""
+     if not _usable_task_id(task_id):  # no record, no CancelTask: this side cannot name the task safely
+         return (f"Error: peer '{agent}' returned an unusable task id (over 200 characters, or control "
+                 f"characters); its result cannot be followed, so none will arrive."), UNUSABLE_TASK_ID
++    if not readable and not task_id:
++        return (f"Error: peer '{agent}' returned a reply whose task status is not an object and that names no "
++                f"task; it cannot be followed, so no result will arrive."), UNREADABLE_STATUS
+     reply_ctx = str(payload.get("contextId") or ctx)
+     shown_task = security.safe_label(task_id)  # the peer chose both ids; the record keeps them raw
+     rec = _follower.new_record(peer=agent, rpc_url=rpc_url, task_id=task_id, context_id=reply_ctx,
+                                tenant=tenant, caller=caller, state=state, peer_url=str(peer.get("url") or ""))
+-    if not fol.add(rec):  # still pending for an older call, whose record would absorb this one
++    if not readable:
++        fol.cancel_members([rec])
++        return _not_followable(agent, shown_task, "its task status is not an object"), UNREADABLE_STATUS
++    try:
++        added = fol.add(rec)
++    except (OSError, ValueError) as e:
++        logger.warning("A2A: could not write the pending record of task %s from %s", shown_task, agent, exc_info=True)
++        fol.cancel_members([rec])
++        return _not_followable(agent, shown_task, f"its pending record could not be written ({e})"), RECORD_NOT_WRITTEN
++    if not added:  # still pending for an older call, whose record would absorb this one
+         return (f"Error: peer '{agent}' returned task id {shown_task}, which is still pending for an earlier "
+                 f"call; this call's result cannot be followed, so none will arrive. The earlier call is "
+                 f"unaffected."), _follower.REUSED_TASK_ID
+@@ -347,6 +378,11 @@ def _follow_reply(fol: Any, caller: dict, agent: str, peer: dict, sent: tuple) -
+             f"again for it; carry on with other work."), ""
+ 
+ 
++def _not_followable(agent: str, shown_task: str, why: str) -> str:
++    return (f"Error: peer '{agent}' took on task {shown_task}, but {why}, so the call was not accepted in a "
++            f"followable way. The peer was asked to cancel the task (CancelTask); no result will arrive.")
++
++
+ def _async_route(adding: int, chained: bool = False) -> tuple[Any, dict, str]:
+     """(follower, caller, "") when ``adding`` new async tasks can be followed and their results
+     delivered to this session; else (None, {}, the note saying why the call runs blocking).
+@@ -848,7 +884,8 @@ def _start_fanout(fol: Any, caller: dict, group: dict, matches: list[tuple[str,
+                   sent: list[tuple[str, Any]]) -> str:
+     """The pending members of a fan-out's sends go to the follower as one group (see _orchestrate_async)."""
+     from . import follower as _follower
+-    group["members"], records, lines = _fanout_members(sent, matches, caller)
++    group["members"], records, lines, unreadable = _fanout_members(sent, matches, caller)
++    fol.cancel_members(unreadable)
+     if _follower.group_outcome(group["mode"], _inline_view(group))[0]:
+         with fol._lock:  # a member whose task id is still pending belongs to an older call: never cancelled
+             cancel = fol.drop_reused(group, records)
+@@ -874,12 +911,14 @@ def _start_fanout(fol: Any, caller: dict, group: dict, matches: list[tuple[str,
+ 
+ 
+ def _fanout_members(sent: list[tuple[str, Any]], matches: list[tuple[str, dict]],
+-                    caller: dict) -> tuple[list[dict], list[dict], dict[str, str]]:
+-    """(group members, pending records, one line per peer) of a fan-out's sends."""
++                    caller: dict) -> tuple[list[dict], list[dict], dict[str, str], list[dict]]:
++    """(group members, pending records, one line per peer, records of the tasks to cancel) of a
++    fan-out's sends. A task whose state cannot be read is a failed member, and cancelled."""
+     from . import follower as _follower
+     urls = {name: str(entry.get("url") or "") for name, entry in matches}
+     members: list[dict] = []
+     records: list[dict] = []
++    unreadable: list[dict] = []
+     lines: dict[str, str] = {}
+     for name, out in sent:
+         if isinstance(out, str):
+@@ -887,26 +926,29 @@ def _fanout_members(sent: list[tuple[str, Any]], matches: list[tuple[str, dict]]
+             lines[name] = f"  - {name}: not sent: {out}"
+             continue
+         payload, ctx, rpc_url, rpc_id, tenant = out
+-        task_id = str(payload.get("id") or "") if isinstance(payload, dict) else ""
+-        state = _follower._norm_state(((payload.get("status") or {}) if isinstance(payload, dict) else {}).get("state"))
+-        if not task_id or not state or _follower.is_client_terminal(state):  # answered at once
++        task_id, state, readable = _reply_task(payload)
++        if readable and (not task_id or not state or _follower.is_client_terminal(state)):  # answered at once
+             reply, reply_ctx, reply_state = _record_reply(payload, ctx, rpc_id)
+             state = _follower._norm_state(reply_state) or protocol.STATE_COMPLETED
+             members.append({"peer": name, "context_id": str(reply_ctx or ""),
+                             "result": {"state": state, "text": reply, "at": 0}})
+             lines[name] = f"  - {name}: answered at once ({_follower.short_state(state)})"
+             continue
+-        if not _usable_task_id(task_id):  # like a send-time error: no record, no CancelTask
+-            members.append({"peer": name, "result": {"state": protocol.STATE_FAILED, "text": UNUSABLE_TASK_ID,
+-                                                     "not_sent": True}})
+-            lines[name] = f"  - {name}: not sent: {UNUSABLE_TASK_ID}"
++        if not _usable_task_id(task_id) or not readable:  # like a send-time error: no record
++            text = UNREADABLE_STATUS if _usable_task_id(task_id) else UNUSABLE_TASK_ID
++            members.append({"peer": name, "result": {"state": protocol.STATE_FAILED, "text": text, "not_sent": True}})
++            lines[name] = f"  - {name}: not sent: {text}"
++            if text == UNREADABLE_STATUS and task_id:  # the peer took it on: it must not run on unseen
++                unreadable.append(_follower.new_record(peer=name, rpc_url=rpc_url, task_id=task_id, context_id=ctx,
++                                                       tenant=tenant, caller=caller, peer_url=urls[name]))
++                lines[name] += f"; task {security.safe_label(task_id)} was sent CancelTask"
+             continue
+         reply_ctx = str(payload.get("contextId") or ctx)
+         records.append(_follower.new_record(peer=name, rpc_url=rpc_url, task_id=task_id, context_id=reply_ctx,
+                                             tenant=tenant, caller=caller, state=state, peer_url=urls[name]))
+         members.append({"peer": name, "rpc_url": rpc_url, "task_id": task_id})
+         lines[name] = f"  - {name}: task {security.safe_label(task_id)} accepted ({_follower.short_state(state)})"
+-    return members, records, lines
++    return members, records, lines, unreadable
+ 
+ 
+ def _inline_view(group: dict) -> list[dict]:
+diff --git a/tests/plugins/test_a2a_unfollowable_reply.py b/tests/plugins/test_a2a_unfollowable_reply.py
+new file mode 100644
+index 0000000000..641fac9c70
+--- /dev/null
++++ b/tests/plugins/test_a2a_unfollowable_reply.py
+@@ -0,0 +1,128 @@
++"""An async call whose task the peer took on but this side cannot follow: the reply's ``status`` is not an
++object, or the pending record cannot be written. The tool raises nothing, sends the task CancelTask,
++says no result will arrive, and writes exactly one outcome audit line per peer."""
++
++from __future__ import annotations
++
++import errno
++import json
++
++import pytest
++
++from plugins.platforms.a2a import follower, tools
++from tests.plugins.test_a2a_async_client import FakeCtx, _home, _start
++from tests.plugins.test_a2a_orchestrate_async import GroupPeer, _as_caller, _config, _orch
++from tests.waiting import wait_until
++
++pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
++
++
++@pytest.fixture
++def peers():
++    made: list[GroupPeer] = []
++
++    def make(*names: str) -> list[GroupPeer]:
++        made.extend(GroupPeer(name) for name in names)
++        return made[-len(names):]
++    yield make
++    for p in made:
++        p.close()
++
++
++def _malformed(monkeypatch, peer: GroupPeer, *, keep_id: bool = True) -> None:
++    """The SendMessage replies of ``peer`` carry ``"status": "working"`` (a string, not an object)."""
++    post = tools._http_post_json
++
++    def fake(url, body, headers, timeout):
++        resp = post(url, body, headers, timeout)
++        if body["method"] == "SendMessage" and url.rstrip("/") == peer.url.rstrip("/"):
++            task = resp["result"]["task"]
++            task["status"] = "working"
++            if not keep_id:
++                del task["id"]
++        return resp
++    monkeypatch.setattr(tools, "_http_post_json", fake)
++
++
++def _outcomes(peer: str) -> list[dict]:
++    lines = (_home() / "a2a_audit.jsonl").read_text(encoding="utf-8").splitlines()
++    return [r for r in map(json.loads, lines) if r["peer"] == peer and r.get("event") == "outcome"]
++
++
++def _pending_records() -> list:
++    pending = _home() / "a2a_pending"
++    return sorted(pending.glob("*.json")) if pending.exists() else []
++
++
++def _call(agent: str, **args) -> str:
++    return _as_caller(tools.a2a_call, {"agent": agent, "message": "go", "wait": False, **args})
++
++
++def test_unreadable_status_is_cancelled_and_reported(monkeypatch, peers):
++    (a,) = peers("a")
++    _config(monkeypatch, [a])
++    _start(FakeCtx())
++    _malformed(monkeypatch, a)
++    out = _call("a")
++    assert out.startswith("Error: peer 'a' took on task task-a, but its task status is not an object")
++    assert "not accepted in a followable way" in out and "CancelTask" in out and "no result will arrive" in out
++    wait_until(lambda: a.cancels == ["task-a"], what="CancelTask of the unreadable task")
++    assert not _pending_records()
++    (line,) = _outcomes("a")
++    assert line["state"] == "error" and line["task_id"] == "task-a"
++
++
++def test_unreadable_status_without_a_task_id_sends_no_cancel(monkeypatch, peers):
++    (a,) = peers("a")
++    _config(monkeypatch, [a])
++    _start(FakeCtx())
++    _malformed(monkeypatch, a, keep_id=False)
++    out = _call("a")
++    assert out.startswith("Error: peer 'a' returned a reply whose task status is not an object")
++    assert "no result will arrive" in out
++    assert not _pending_records() and not a.cancels
++    assert [r["state"] for r in _outcomes("a")] == ["error"]
++
++
++def test_unreadable_status_with_files_is_cancelled_too(monkeypatch, peers, tmp_path):
++    (a,) = peers("a")
++    _config(monkeypatch, [a])
++    _start(FakeCtx())
++    _malformed(monkeypatch, a)
++    src = tmp_path / "a.txt"
++    src.write_text("x")
++    out = _call("a", files=[str(src)])
++    assert "not accepted in a followable way" in out
++    wait_until(lambda: a.cancels == ["task-a"], what="CancelTask of the unreadable task")
++    assert len(_outcomes("a")) == 1
++
++
++def test_record_write_failure_is_cancelled_and_reported(monkeypatch, peers):
++    (a,) = peers("a")
++    _config(monkeypatch, [a])
++    _start(FakeCtx())
++
++    def disk_full(path, rec):
++        raise OSError(errno.ENOSPC, "No space left on device", str(path))
++    monkeypatch.setattr(follower, "_write_json", disk_full)
++    out = _call("a")
++    assert out.startswith("Error: peer 'a' took on task task-a, but its pending record could not be written")
++    assert "No space left on device" in out and "CancelTask" in out and "no result will arrive" in out
++    wait_until(lambda: a.cancels == ["task-a"], what="CancelTask of the task with no record")
++    (line,) = _outcomes("a")
++    assert line["state"] == "refused" and line["task_id"] == "task-a"
++    assert line["summary"] == tools.RECORD_NOT_WRITTEN
++
++
++def test_fanout_member_with_unreadable_status_is_cancelled(monkeypatch, peers):
++    a, b = peers("a", "b")
++    _config(monkeypatch, [a, b])
++    _start(FakeCtx())
++    _malformed(monkeypatch, a)
++    out = _orch({"mode": "all", "wait": False})
++    assert f"a: not sent: {tools.UNREADABLE_STATUS}; task task-a was sent CancelTask" in out
++    assert "b: task task-b accepted" in out
++    wait_until(lambda: a.cancels == ["task-a"], what="CancelTask of the unreadable member's task")
++    assert not b.cancels
++    assert [r["state"] for r in _outcomes("a")] == ["error"]
++    assert len(_outcomes("b")) == 1
+-- 
+2.47.3
+

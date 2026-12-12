@@ -1,0 +1,126 @@
+From 01953c4cf669a02baabc0be74b66efa15b90edde Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:50:17 +0000
+Subject: [PATCH 65/68] fix(a2a): an input-required outcome ends the outcome
+ claim
+
+Recording a reply claims the task's outcome (claim_outcome) and nothing
+released the claim. Input-required is not terminal, so after such an
+outcome every later complete() was refused: CancelTask answered "already
+ending", the orphan sweep could not fail the task, and a later outcome
+could not record it; GetTask said input-required for good. The claimant's
+complete() to a non-terminal state now ends the claim, as before the claim
+existed; a terminal outcome stays protected by its terminal state.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/protocol.py      |  5 +-
+ tests/plugins/test_a2a_push_outcome.py | 67 +++++++++++++++++++++++++-
+ 2 files changed, 70 insertions(+), 2 deletions(-)
+
+diff --git a/plugins/platforms/a2a/protocol.py b/plugins/platforms/a2a/protocol.py
+index 5b0a21d530..8820e9e79d 100644
+--- a/plugins/platforms/a2a/protocol.py
++++ b/plugins/platforms/a2a/protocol.py
+@@ -488,12 +488,15 @@ class TaskStore:
+                  claimed: bool = False) -> Optional[dict]:
+         """Transition a task to a terminal state. Idempotent. ``files``: its result file Parts.
+         None when the task is unknown, already terminal, or its outcome is claimed (``claim_outcome``)
+-        and this call is not the claimant's (``claimed``)."""
++        and this call is not the claimant's (``claimed``). The claimant's call to a state that is not
++        terminal (input-required) ends the claim: the task can be cancelled, failed, or claimed again."""
+         with self._lock:
+             rec = self._tasks.get(task_id)
+             if not rec or rec["state"] in TERMINAL_STATES or (rec.get("recorder") and not claimed):
+                 return None
+             rec.update(state=state, reply=reply, completed_at=time.time(), files=list(files or []))
++            if state not in TERMINAL_STATES:
++                rec.pop("recorder", None)
+             watchers = self._watchers.pop(task_id, [])
+             self._listeners.pop(task_id, None)
+             self._trim_locked()
+diff --git a/tests/plugins/test_a2a_push_outcome.py b/tests/plugins/test_a2a_push_outcome.py
+index cc205004db..0aef242e06 100644
+--- a/tests/plugins/test_a2a_push_outcome.py
++++ b/tests/plugins/test_a2a_push_outcome.py
+@@ -2,7 +2,9 @@
+ writes the caller's reply, so a slow callback never holds that reply; it is still sent once. A
+ recorded async task keeps its push config across a gateway restart (inline, or created later), so
+ its resumed turn's outcome is pushed. When CancelTask races the agent's final reply, whichever reaches
+-the task store first is the outcome the caller, GetTask, the push and the audit line all report."""
++the task store first is the outcome the caller, GetTask, the push and the audit line all report. A
++reply asking for input (input-required) does not end the task: CancelTask, the orphan sweep and a
++later outcome can still end it."""
+ 
+ from __future__ import annotations
+ 
+@@ -256,3 +258,66 @@ def test_an_export_that_raises_still_ends_the_task(monkeypatch):
+     assert task["status"]["state"] == protocol.STATE_COMPLETED
+     assert stored["status"]["state"] == protocol.STATE_COMPLETED
+     assert "could not be exported" in json.dumps(stored)
++
++
++def _turn(adapter, url: str, seen: list, text: str, ctx: str = "") -> dict:
++    """A blocking SendMessage (on ``ctx``) whose turn replies ``text`` -> the caller's task."""
++    answers, count = [], len(seen)
++    params = {"message": protocol.text_message(protocol.ROLE_USER, "job", context_id=ctx)}
++    sender = threading.Thread(target=lambda: answers.append(
++        protocol.unwrap_send_message_response(_rpc(url, "SendMessage", params)["result"])))
++    sender.start()
++    event = wait_until(lambda: len(seen) > count and seen[count], what="the task's turn")
++    _final(adapter, event.source.chat_id, text, reply_to=event.message_id)
++    sender.join(10)
++    return answers[0]
++
++
++def _asked(adapter, url: str, seen: list) -> dict:
++    asked = _turn(adapter, url, seen, f"{protocol.INPUT_REQUIRED_MARKER} which one?")
++    assert asked["status"]["state"] == protocol.STATE_INPUT_REQUIRED, asked
++    return asked
++
++
++def test_a_task_waiting_for_input_can_be_cancelled(monkeypatch):
++    """The recorded input-required outcome ends the outcome claim: after the peer's follow-up turn
++    (a task of its own on the same context), CancelTask of the waiting task succeeds."""
++    adapter, url, seen = _adapter(monkeypatch, reply=None)
++
++    def flow():
++        asked = _asked(adapter, url, seen)
++        follow_up = _turn(adapter, url, seen, "THE ANSWER", ctx=asked["contextId"])
++        cancel = _rpc(url, "CancelTask", {"id": asked["id"]})
++        return asked, follow_up, cancel, _rpc(url, "GetTask", {"id": asked["id"]})["result"]
++
++    asked, follow_up, cancel, got = _live(adapter, flow)
++    assert follow_up["status"]["state"] == protocol.STATE_COMPLETED and follow_up["contextId"] == asked["contextId"]
++    assert cancel.get("result", {}).get("status", {}).get("state") == protocol.STATE_CANCELED, cancel
++    assert got["status"]["state"] == protocol.STATE_CANCELED
++
++
++def test_a_task_waiting_for_input_is_completed_by_a_later_outcome(monkeypatch):
++    """A later outcome of the waiting task claims it again and is the one GetTask reports."""
++    adapter, url, seen = _adapter(monkeypatch, reply=None)
++
++    def flow():
++        asked = _asked(adapter, url, seen)
++        recorded = adapter._record_outcome(asked["id"], asked["contextId"], "peer", protocol.STATE_COMPLETED, "THE ANSWER")
++        return recorded, _rpc(url, "GetTask", {"id": asked["id"]})["result"]
++
++    recorded, got = _live(adapter, flow)
++    assert recorded[:2] == (protocol.STATE_COMPLETED, "THE ANSWER")
++    assert got["status"]["state"] == protocol.STATE_COMPLETED
++    assert protocol.extract_text(got["artifacts"][0]) == "THE ANSWER"
++
++
++def test_a_task_waiting_for_input_is_failed_by_the_orphan_sweep(monkeypatch):
++    monkeypatch.setattr(adapter_mod, "_orphan_timeout", lambda: -1.0)  # every task no request owns is stale
++    adapter, url, seen = _adapter(monkeypatch, reply=None)
++
++    def flow():
++        asked = _asked(adapter, url, seen)
++        adapter._fail_orphans_once()  # the watchdog's own sweep may have run first: the state says
++        return _rpc(url, "GetTask", {"id": asked["id"]})["result"]
++
++    assert _live(adapter, flow)["status"]["state"] == protocol.STATE_FAILED
+-- 
+2.47.3
+

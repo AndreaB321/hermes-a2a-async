@@ -42,6 +42,8 @@ def test_cancel_of_a_blocking_task_stops_its_turn(monkeypatch):
         thread, _ = _start_blocking(url, "long job")
         ctx = _wait_pending(adapter)
         task_id = adapter._pending_order[ctx][0]
+        # _dispatch records the turn's session a moment after the task becomes pending.
+        assert _until(lambda: task_id in adapter._task_sessions, 5)
         key = adapter._task_sessions[task_id]
         cancelled = _rpc(url, "CancelTask", {"id": task_id})["result"]
         assert _until(lambda: stopped, 5)

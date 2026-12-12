@@ -147,6 +147,11 @@ def _files(suffix: str = ".json") -> list[dict]:
     return recs
 
 
+def _cancels_landed() -> None:
+    """Every CancelTask under way (``ResultFollower.cancel_members`` threads) has returned."""
+    wait_until(lambda: not any(t.name == "a2a-cancel" for t in threading.enumerate()), what="the CancelTasks to land")
+
+
 def _result_kept(peer: GroupPeer) -> bool:
     return any(r["task_id"] == peer.task_id and isinstance(r.get("result"), dict) for r in _files())
 
@@ -225,6 +230,7 @@ def test_first_mode_delivers_at_first_success_and_cancels_the_rest(monkeypatch, 
     a.state = protocol.STATE_COMPLETED
     wait_until(lambda: ctx.calls, what="the combined injection")
     wait_until(lambda: c.cancels == ["task-c"], what="CancelTask of the member still running")
+    _cancels_landed()
     assert not a.cancels and not b.cancels
     c.state = protocol.STATE_COMPLETED  # a later result of a cancelled member
     c.reply = "LATE REPLY OF C"
@@ -250,6 +256,7 @@ def test_first_mode_all_failing_is_one_message_with_each_error(monkeypatch, peer
     text = ctx.calls[0]["content"]
     assert "All peers failed; no peer completed successfully" in text
     assert "state=failed ---\n" in text and "REPLY OF A" in text and "REPLY OF B" in text
+    _cancels_landed()
     assert not a.cancels and not b.cancels
 
 
@@ -441,6 +448,7 @@ def test_fanout_whose_peer_reuses_a_pending_task_id_refuses_that_member(monkeypa
     again = _orch({})  # every member reused: nothing to follow, the combined result at once
     assert again.startswith("[A2A result] group=g-") and "no async result will follow" in again
     assert again.count("state=failed (not sent)") == 3 and len(_files()) == 3
+    _cancels_landed()
     assert not a.cancels and not b.cancels and not c.cancels  # the ids belong to the older tasks
     a.state = b.state = c.state = protocol.STATE_COMPLETED
     wait_until(lambda: len(ctx.calls) == 2, what="both combined injections")
@@ -476,7 +484,7 @@ def test_fanout_whose_records_cannot_be_written_cancels_every_accepted_task(monk
     assert out.startswith("Error: fan-out 'research' was not started: its pending records could not be written "
                           "(disk full).")
     assert "  - a: task task-a accepted (working)" in out and "  - b: task task-b accepted (working)" in out
-    assert a.cancels == ["task-a"] and b.cancels == ["task-b"]
+    wait_until(lambda: a.cancels == ["task-a"] and b.cancels == ["task-b"], what="CancelTask of each accepted task")
     assert not _files() and not fol._records
     a.state = b.state = protocol.STATE_COMPLETED
     fol.tick()
@@ -493,7 +501,8 @@ def test_first_mode_with_a_peer_answering_at_once_returns_it_and_cancels_the_res
     assert out.startswith("[A2A result] group=g-") and "Selected reply of peer a: the first peer" in out
     assert "\nREPLY OF A\n" + END in out and "were sent CancelTask, so no async result will follow" in out
     assert "--- peer=b task=task-b state=not awaited (cancelled: mode first stops at the first success) ---" in out
-    assert b.cancels == ["task-b"] and not a.cancels and not _files() and not ctx.calls
+    wait_until(lambda: b.cancels == ["task-b"], what="CancelTask of the member still working")
+    assert not a.cancels and not _files() and not ctx.calls
 
 
 def test_combined_message_caps_each_members_text(monkeypatch, peers):
@@ -562,11 +571,14 @@ def test_first_mode_cancels_only_after_the_injection_is_accepted_and_the_tick_re
     _orch({"mode": "first"})
     b.state = protocol.STATE_COMPLETED
     wait_until(lambda: ctx.calls, what="the first (refused) combined injection")
+    _cancels_landed()
     assert not a.cancels
     fol.tick()
+    _cancels_landed()
     assert len(ctx.calls) == 2 and not a.cancels
     fol.tick()
-    assert len(ctx.calls) == 3 and a.cancels == ["task-a"]
+    assert len(ctx.calls) == 3
+    wait_until(lambda: a.cancels == ["task-a"], what="CancelTask once an injection is accepted")
     assert "Selected reply of peer b" in ctx.calls[2]["content"]
 
 
@@ -644,6 +656,7 @@ def test_first_mode_never_cancels_a_task_still_pending_for_an_earlier_call(monke
     out = _orch({"mode": "first"})  # a answers at once; b returns task-b, still pending for the earlier call
     assert "Selected reply of peer a" in out and "--- peer=b state=failed (not sent) ---" in out
     assert "(Not sent to b: peer returned a task id that is still pending" in out and "not awaited" not in out
+    _cancels_landed()
     assert not b.cancels
     b.state = protocol.STATE_COMPLETED
     wait_until(lambda: ctx.calls, what="the earlier call's result")
@@ -777,7 +790,8 @@ def test_record_that_cannot_be_removed_after_a_failed_fanout_write_is_never_foll
     monkeypatch.setattr(Path, "unlink", unlink_stuck)
     assert _orch({}).startswith("Error: fan-out 'research' was not started")
     stuck.clear()
-    assert not _files() and a.cancels == ["task-a"]
+    assert not _files()
+    wait_until(lambda: a.cancels == ["task-a"], what="CancelTask of the accepted task")
     follower.stop_follower(fol)
     a.state = protocol.STATE_COMPLETED
     restarted = _start(ctx, poll_interval=3600)

@@ -336,6 +336,8 @@ def test_refused_injection_is_retried_and_delivered_once(monkeypatch, peer):
         bw._turn(adapter, event, key, "asked C", reply_to=event.message_id, running=False)
         _finish(peer, "C SAYS 42")
         fol = adapter._follower
+        # The stream sees the result (the tick leaves a task with a live stream to it); the tick retries.
+        wait_until(lambda: ctx.calls, what="the first, refused injection")
         fol.tick()
         wait_until(lambda: ctx.injected.is_set(), what="the retried injection to be accepted")
         fol.tick()

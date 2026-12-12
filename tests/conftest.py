@@ -1,9 +1,26 @@
-"""Fixtures shared by the A2A plugin tests (``test_a2a_*.py``). Nothing here is autouse: a module opts
-in with ``pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")`` or by naming a fixture."""
+"""Fixtures shared by the A2A plugin tests (``test_a2a_*.py``). Only ``_a2a_card_cache_isolation`` is
+autouse; for the others a module opts in with ``pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")``
+or by naming a fixture."""
 
 from __future__ import annotations
 
+import sys
+
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _a2a_card_cache_isolation():
+    """The A2A tools keep fetched Agent Cards per base URL for minutes: a card one test served (or
+    failed to serve) must not answer for the same URL, or a reused loopback port, in the next. A no-op
+    for a test that never imported the tools."""
+    tools = sys.modules.get("plugins.platforms.a2a.tools")
+    if tools is not None:
+        tools._CARD_CACHE.clear()
+    yield
+    tools = sys.modules.get("plugins.platforms.a2a.tools")
+    if tools is not None:
+        tools._CARD_CACHE.clear()
 
 
 @pytest.fixture

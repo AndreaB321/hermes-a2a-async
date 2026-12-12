@@ -5,7 +5,8 @@ ids, the caller's session key / origin — never a token). The key hashes (peer 
 task ids are chosen by the peer, so two peers may return the same one. Records and tombstones written
 before that key existed are named ``<task>.json`` and are still followed and delivered where they lie. The follower of that profile, started by the
 A2A adapter's ``connect()`` in the adapter's profile scope, holds a ``SubscribeToTask`` stream per
-record, polls ``GetTask`` every tick as a safety net, and on a terminal state persists the reply to the
+record, polls ``GetTask`` every tick as a safety net (concurrently, and only for a record whose stream
+is silent or gone), and on a terminal state persists the reply to the
 conversation log and injects it into the caller's session with the profile's own ``PluginContext``.
 Once the injection is accepted the record becomes the tombstone ``<key>.delivered.json`` (result text
 and delivery time kept: "accepted" only means the turn was scheduled, so ``a2a_task_get`` can still
@@ -25,7 +26,8 @@ injected, and on acceptance every member becomes a tombstone: no state lives onl
 
 Registries are keyed by profile home (``hermes_home_key``): ``register(ctx)`` runs under the
 plugin manager's home scope, the adapter under its profile's runtime scope, and a tool call under
-its session's profile scope, so each finds its own profile's entries."""
+its session's profile scope, so each finds its own profile's entries. They outlive a force reload of the
+plugin (``process_state.py``): the running follower stays this profile's, with the newly registered context."""
 
 from __future__ import annotations
 
@@ -35,6 +37,7 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import threading
 import time
 import urllib.parse
@@ -45,15 +48,19 @@ from typing import Any, Optional
 from hermes_constants import get_hermes_home, hermes_home_key, mkdir_under_hermes_home
 
 from . import exchange, protocol, security
+from .process_state import survive_reload
 
 logger = logging.getLogger(__name__)
 
 PENDING_DIR = "a2a_pending"
 POLL_INTERVAL = 30.0  # seconds between GetTask safety-net polls / directory rescans / inject retries
 MAX_BACKOFF = 30.0  # cap of the resubscribe backoff
+_FIRST_BACKOFF = 1.0  # the resubscribe backoff after a stream that stayed open
 MAX_ATTEMPTS = 20  # refused injections before a record is set aside as .failed
 MAX_PENDING = 50  # undelivered records a follower tracks; a2a_call runs blocking beyond that
 _STREAM_READ_TIMEOUT = 90.0  # a Hermes peer sends a keepalive every 5 s
+_TICK_POLL_TIMEOUT = 10  # seconds of a tick's GetTask (the follow thread's own fallback poll allows 30)
+_TICK_WORKERS = 8  # GetTask polls one tick runs at once
 _LOST = "lost"
 _STATE_AUTH_REQUIRED = "TASK_STATE_AUTH_REQUIRED"  # v1.0; v0.3 spells it ``auth-required``
 _CLIENT_TERMINAL = protocol.TERMINAL_STATES | {protocol.STATE_INPUT_REQUIRED}
@@ -65,6 +72,7 @@ DELIVERED_LISTED = 24 * 3600.0  # a2a_task_list shows tombstones this recent
 DELIVERED_KEPT = 7 * 86400.0  # the clean-up removes older tombstones
 RESULT_TURN_TIMEOUT = 600.0  # a result turn whose end is not seen this long after its injection counts as ended
 UNREACHABLE_LIMIT = 24 * 3600.0  # GetTask failing this long (never "not found") gives the result up
+ASYNC_MAX_AGE = 86400.0  # seconds a call waits for its result, unless a2a_agents.<peer>.async_max_age is set
 _PEER_REMOVED = ("lost: peer '{peer}' is no longer configured (a2a_agents), so the result of this task "
                  "cannot be fetched. Send the request again if it is still needed.")
 _PEER_MOVED = ("lost: the endpoint of peer '{peer}' changed in the config (a2a_agents), so the result of this "
@@ -76,33 +84,109 @@ _INLINE_GONE = ("lost: its text was stored with a record that is gone (set aside
 _NOT_SENT = "not-sent"  # the frame label of a send-time error (no task id exists)
 REUSED_TASK_ID = "peer returned a task id that is still pending"  # a call or fan-out member refused by add / add_group
 GROUP_TEXT_CAP = 64 * 1024  # characters of one member's text in a combined fan-out message
+_EXPIRED = ("lost: no result after waiting {waited} (the limit for this peer is {limit}, set by "
+            "a2a_agents.<peer>.async_max_age), so the follower stopped waiting and asked the peer to cancel the task. "
+            "Send the request again if it is still needed.")
 _PEER_UNREACHABLE = ("lost: peer unreachable. GetTask has failed for {hours:g} h, so the result of this "
                      "task is given up. Send the request again if it is still needed.")
 
 
-def cleanup_files(now: Optional[float] = None) -> int:
-    """Delete exchange and received files, delivered-record tombstones and inbound task records
-    (resume.py), older than 7 days (this profile's scope). Never raises."""
-    removed = 0
-    try:
-        removed += exchange.cleanup(now=now)
-    except Exception:
-        logger.warning("A2A: file clean-up failed", exc_info=True)
+AUDIT_MAX_BYTES = 10 * 1024 * 1024  # the clean-up rotates a larger a2a_audit.jsonl to a2a_audit.jsonl.1
+CONVERSATION_KEPT = 30 * 86400.0  # a conversation log idle this long keeps only its owner line
+FAILED_KEPT = 7 * 86400.0  # the clean-up removes older set-aside records (*.failed)
+TMP_KEPT = 86400.0  # ... and older leftovers of interrupted atomic writes (*.tmp)
+
+
+def _contexts_in_use() -> set[str]:
+    """Context ids of this profile's undelivered async calls (a2a_pending), recorded inbound async
+    tasks (a2a_inbound) and tasks not yet ended on its live adapters: their logs are never pruned."""
     from . import resume
-    removed += resume.cleanup(get_hermes_home(), now)
-    cutoff = (now if now is not None else time.time()) - DELIVERED_KEPT
+    from .adapter import _live_adapters
+
+    home = get_hermes_home()
+    used: set[str] = set()
+    for folder, pattern in ((home / PENDING_DIR, "*.json"), (home / resume.INBOUND_DIR, "*.json")):
+        with contextlib.suppress(OSError):
+            for path in folder.glob(pattern):
+                if not path.name.endswith(DELIVERED_SUFFIX) and (rec := _read(path)):
+                    used.add(str(rec.get("context_id") or ""))
+    for adapter in list(_live_adapters):
+        if adapter._scope_ctx.copy().run(_home_key) == _home_key(home):
+            with adapter.tasks._lock:
+                used.update(r["context_id"] for r in adapter.tasks._tasks.values()
+                            if r["state"] not in protocol.TERMINAL_STATES)
+    return used
+
+
+def _remove_older(folder: Path, suffix: str, cutoff: float) -> int:
+    """Remove the regular files in ``folder`` (not a symlink) named ``*<suffix>`` whose mtime is
+    before ``cutoff`` -> how many."""
+    import stat
+
+    removed = 0
     with contextlib.suppress(OSError):
-        for path in (get_hermes_home() / PENDING_DIR).glob("*" + DELIVERED_SUFFIX):
-            rec = _read(path) or {}
-            with contextlib.suppress(OSError, TypeError, ValueError):
-                if float(rec.get("delivered_at") or path.stat().st_mtime) < cutoff:
+        for path in [] if folder.is_symlink() else folder.iterdir():
+            with contextlib.suppress(OSError):
+                if (path.name.endswith(suffix) and stat.S_ISREG((st := path.lstat()).st_mode)
+                        and st.st_mtime < cutoff):
                     path.unlink()
                     removed += 1
     return removed
 
-_registry_lock = threading.Lock()
-_contexts: dict[str, Any] = {}  # profile home key -> PluginContext
-_followers: dict[str, ResultFollower] = {}  # profile home key -> running follower
+
+def cleanup_files(now: Optional[float] = None) -> int:
+    """``_cleanup_files``, one run at a time per profile: the connect-time run and a tick's run together
+    could rotate the audit log twice and replace a full ``.1`` with a nearly empty one."""
+    with _cleanup_lock:
+        return _cleanup_files(now)
+
+
+def _cleanup_files(now: Optional[float] = None) -> int:
+    """This profile's clean-up (its scope) -> how many files it removed, cut or rotated. Deletes
+    exchange and received files, delivered-record tombstones, inbound task records (resume.py) and
+    set-aside records (``*.failed``) older than 7 days, and ``*.tmp`` leftovers in a2a_pending and
+    a2a_inbound older than a day; rotates an audit log over ``AUDIT_MAX_BYTES``; cuts a conversation
+    log idle for ``CONVERSATION_KEPT`` to its owner line (removed when it has none) unless its
+    context has a pending or running task. Never raises."""
+    from . import resume
+    now = now if now is not None else time.time()
+    home = get_hermes_home()
+    done: dict[str, int] = {}  # what -> how many, for the return value and the log line
+    try:
+        done["exchange and received files"] = exchange.cleanup(now=now)
+    except Exception:
+        logger.warning("A2A: file clean-up failed", exc_info=True)
+    done["inbound task records"] = resume.cleanup(home, now)
+    tombstones, cutoff = 0, now - DELIVERED_KEPT
+    with contextlib.suppress(OSError):
+        for path in (home / PENDING_DIR).glob("*" + DELIVERED_SUFFIX):
+            rec = _read(path) or {}
+            with contextlib.suppress(OSError, TypeError, ValueError):
+                if float(rec.get("delivered_at") or path.stat().st_mtime) < cutoff:
+                    path.unlink()
+                    tombstones += 1
+    done["delivered tombstones"] = tombstones
+    done["set-aside records"] = _remove_older(home / PENDING_DIR, ".failed", now - FAILED_KEPT)
+    done["temporary files"] = sum(_remove_older(home / folder, ".tmp", now - TMP_KEPT)
+                                  for folder in (PENDING_DIR, resume.INBOUND_DIR))
+    try:
+        done["audit logs rotated"] = int(security.rotate_audit(AUDIT_MAX_BYTES))
+    except OSError:
+        logger.warning("A2A: audit log rotation failed", exc_info=True)
+    try:
+        done["conversation logs removed"], done["conversation logs cut to their owner line"] = (
+            protocol.prune_conversations(now - CONVERSATION_KEPT, _contexts_in_use()))
+    except Exception:
+        logger.warning("A2A: conversation log clean-up failed", exc_info=True)
+    if any(done.values()):
+        logger.info("A2A: clean-up: %s", ", ".join(f"{count} {what}" for what, count in done.items() if count))
+    return sum(done.values())
+
+# Shared with the adapter and follower of an earlier execution of this package (process_state.py).
+_registry_lock = survive_reload("follower.registry_lock", threading.Lock)
+_cleanup_lock = survive_reload("follower.cleanup_lock", threading.Lock)
+_contexts: dict[str, Any] = survive_reload("follower.contexts", dict)  # profile home key -> PluginContext
+_followers: dict[str, ResultFollower] = survive_reload("follower.followers", dict)  # profile home key -> running follower
 
 
 def _home_key(home: Path | str | None = None) -> str:
@@ -110,9 +194,14 @@ def _home_key(home: Path | str | None = None) -> str:
 
 
 def register_context(ctx: Any) -> None:
-    """Remember the PluginContext of the profile whose plugin manager is calling ``register``."""
+    """Remember the PluginContext of the profile whose plugin manager is calling ``register``. After a
+    force reload the follower the adapter started keeps running (process_state.py) and delivers with
+    this new context, the one the plugin manager now holds for the plugin."""
+    key = _home_key()
     with _registry_lock:
-        _contexts[_home_key()] = ctx
+        _contexts[key] = ctx
+        if (running := _followers.get(key)) is not None:
+            running.ctx = ctx
     plugin_id = getattr(ctx, "plugin_id", "?")
     logger.info("A2A: plugin id %s; async a2a_call results need plugins.entries.%s.allow_gateway_injection: true",
                 plugin_id, plugin_id)
@@ -151,6 +240,13 @@ def stop_follower(follower: Optional[ResultFollower]) -> None:
         if _followers.get(follower.key) is follower:
             _followers.pop(follower.key, None)
     follower.stop()
+
+
+def _duration(seconds: float) -> str:
+    """``seconds`` as a note shows it: whole minutes below an hour, else hours (one decimal at most)."""
+    if seconds < 3600:
+        return f"{max(1, round(seconds / 60))} min"
+    return f"{round(seconds / 3600, 1):g} h"
 
 
 def short_state(state: str) -> str:
@@ -338,6 +434,7 @@ class ResultFollower:
         self._lock = threading.RLock()
         self._records: dict[str, dict] = {}  # _key -> pending record (the dict also written to disk)
         self._followed: set[str] = set()  # keys with a live subscription thread
+        self._activity: dict[str, float] = {}  # key -> when its stream last received bytes (``clock``)
         self._delivered: set[str] = set()  # keys whose injection was accepted (or set aside)
         self._in_flight: dict[str, float] = {}  # inbound task id -> injection time of its result turn not ended yet
         self._lapsed: set[str] = set()  # inbound task ids whose result turn's end was never seen (RESULT_TURN_TIMEOUT)
@@ -526,20 +623,17 @@ class ResultFollower:
             return False
         return error.get("code") == protocol.ERR_TASK_NOT_FOUND or "task not found" in str(error.get("message", "")).lower()
 
-    def _poll(self, rec: dict) -> Optional[tuple[str, str]]:
+    def _poll(self, rec: dict, timeout: float = 30) -> Optional[tuple[str, str]]:
         """GetTask -> (state, text) when terminal or lost, else None (still running / unreachable).
-        Lost also when the peer left the config, or GetTask has failed for ``UNREACHABLE_LIMIT``."""
+        Lost also when the peer left the config (``_config_lost``), or GetTask has failed for
+        ``UNREACHABLE_LIMIT``."""
         from . import tools
-        if rec.get("peer"):
-            peer = tools._resolve_peer(rec["peer"])
-            if peer is None:
-                return _LOST, _PEER_REMOVED.format(peer=rec["peer"])
-            if _endpoint_moved(rec, peer):
-                return _LOST, _PEER_MOVED.format(peer=rec["peer"])
+        if (lost := self._config_lost(rec)) is not None:
+            return lost
         headers, params = task_request(rec)
         body = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "GetTask", "params": params}
         try:
-            resp = tools._http_post_json(rec["rpc_url"], body, headers, 30)
+            resp = tools._http_post_json(rec["rpc_url"], body, headers, int(timeout))
         except Exception as e:  # a poll must never kill the follower thread
             logger.debug("A2A: GetTask %s at %s failed: %s", rec["task_id"], rec["rpc_url"], e, exc_info=True)
             return self._unreachable(rec)
@@ -554,6 +648,20 @@ class ResultFollower:
             return self._unreachable(rec)  # not a Task: counts as a failed GetTask
         state = _norm_state((task.get("status") or {}).get("state"))
         return (state, self._result_text(rec, task)) if is_client_terminal(state) else None
+
+    @staticmethod
+    def _config_lost(rec: dict) -> Optional[tuple[str, str]]:
+        """The lost outcome of ``rec`` when its peer is no longer configured or its endpoint moved in the
+        config, else None. Reads the config only: no network."""
+        from . import tools
+        if not rec.get("peer"):
+            return None
+        peer = tools._resolve_peer(rec["peer"])
+        if peer is None:
+            return _LOST, _PEER_REMOVED.format(peer=rec["peer"])
+        if _endpoint_moved(rec, peer):
+            return _LOST, _PEER_MOVED.format(peer=rec["peer"])
+        return None
 
     def _mark_unreachable(self, rec: dict, since: Optional[float]) -> None:
         """Set (``since``) or clear (None) the start of a GetTask failure run, on disk too."""
@@ -582,7 +690,8 @@ class ResultFollower:
 
     def _subscribe(self, rec: dict) -> Optional[tuple[str, str]]:
         """One SubscribeToTask stream -> (state, text) on a terminal event or "task not found", else
-        None when the stream ends (or fails) first."""
+        None when the stream ends (or fails) first. Each line received (event or keepalive) is noted in
+        ``_activity``: the tick does not GetTask a task whose stream is alive."""
         from hermes_cli.urllib_security import open_credentialed_url
 
         from . import tools
@@ -600,8 +709,9 @@ class ResultFollower:
                     payload = json.loads(resp.read().decode("utf-8") or "{}")
                     return (_LOST, "") if self._not_found(payload.get("error")) else None
                 for raw in resp:
-                    if self._stop.is_set():
+                    if self._stop.is_set() or "result" in rec:
                         return None
+                    self._activity[_key(rec)] = self.clock()
                     line = raw.decode("utf-8", "replace").strip()
                     if not line.startswith("data:"):
                         continue
@@ -652,11 +762,18 @@ class ResultFollower:
     # ── following ────────────────────────────────────────────────────────────
     def _follow(self, rec: dict) -> None:
         """Subscription thread: stream until terminal; a stream that ends early is checked with
-        GetTask and resubscribed with backoff (capped)."""
-        key, backoff = _key(rec), 1.0
+        GetTask and resubscribed with backoff (capped). Only streams that fail one after another back
+        off: one that stayed open (``_stayed_open``) starts the backoff again."""
+        key, backoff = _key(rec), _FIRST_BACKOFF
         try:
-            while not self._stop.is_set() and key not in self._delivered:
-                outcome = self._subscribe(rec) or self._poll(rec)
+            while not self._stop.is_set() and key not in self._delivered and "result" not in rec:
+                opened = self.clock()
+                outcome = self._subscribe(rec)
+                if self._stayed_open(key, opened):
+                    backoff = _FIRST_BACKOFF
+                if "result" in rec:  # kept meanwhile (a tick's GetTask, or given up: ``_expire``), delivered there
+                    return
+                outcome = outcome or self._poll(rec)
                 if outcome is not None:
                     self._deliver(rec, *outcome)
                     return
@@ -669,6 +786,14 @@ class ResultFollower:
         finally:
             with self._lock:
                 self._followed.discard(key)
+                self._activity.pop(key, None)
+
+    def _stayed_open(self, key: str, opened: float) -> bool:
+        """The stream opened at ``opened`` received bytes and lasted ``max_backoff``: a peer that answers
+        and drops the stream at once still backs off to one resubscribe per ``max_backoff``."""
+        with self._lock:
+            last = self._activity.get(key)
+        return last is not None and last >= opened and self.clock() - opened >= self.max_backoff
 
     def _tick_loop(self) -> None:
         while not self._stop.wait(self.poll_interval):
@@ -678,40 +803,135 @@ class ResultFollower:
                 logger.warning("A2A: async result follower tick failed", exc_info=True)
 
     def tick(self) -> None:
-        """Rescan the pending dir, retry refused injections, and GetTask every task still running;
-        every CLEANUP_INTERVAL also clear old transferred files."""
+        """Rescan the pending dir, retry refused injections, GetTask the running tasks whose stream is
+        silent or not followed (``_TICK_WORKERS`` at once), and check each fan-out group once; every
+        CLEANUP_INTERVAL also clear old transferred files."""
         if time.time() - self._last_cleanup >= CLEANUP_INTERVAL:
             self._last_cleanup = time.time()
             self._scope.copy().run(cleanup_files)
         self.scan()
         with self._lock:
             records = list(self._records.values())
-        groups: set[str] = set()  # fan-out groups already checked in this tick
+        checked: set[str] = set()  # fan-out groups already checked in this tick
+        polls: list[tuple[dict, Optional[str]]] = []  # (record, its note when given up, else None: GetTask it)
         for rec in records:
             if self._stop.is_set():
                 return
             try:
-                self._tick_one(rec, groups)
+                self._tick_one(rec, checked, polls)
             except Exception:  # one bad record must not stop the others
                 logger.warning("A2A: async result follower tick failed for task %s", rec.get("task_id"), exc_info=True)
+        self._poll_all(polls, checked)
+        for rec in records:  # the groups no kept result or outcome of this tick has checked
+            if self._stop.is_set():
+                return
+            if (gid := _group_id(rec)) is None or gid in checked:
+                continue
+            with self._lock:
+                if self._stale(rec):
+                    continue
+            checked.add(gid)
+            try:
+                self._deliver_group(rec)
+            except Exception:
+                logger.warning("A2A: checking fan-out group %s failed", gid, exc_info=True)
 
-    def _tick_one(self, rec: dict, groups: set[str]) -> None:
-        """Deliver a kept result, else GetTask. A fan-out group is checked (and a refused combined
-        injection retried) once per tick, by its first member in the tick."""
+    def _tick_one(self, rec: dict, checked: set[str], polls: list[tuple[dict, Optional[str]]]) -> None:
+        """Deliver a kept result (a fan-out group's by its first member that has one in this tick, which
+        checks the group), else queue the record's give-up once it is past its max age, or a GetTask
+        unless the task's stream is alive. A record whose stream is alive is still queued when its peer
+        left the config or moved (``_config_lost``): ``_poll`` then reports it lost without a GetTask."""
         with self._lock:
             if self._stale(rec):
                 return
+            streaming = self._streaming(rec)
         gid = _group_id(rec)
-        first = gid is not None and gid not in groups
-        if gid is not None:
-            groups.add(gid)
         if isinstance(result := rec.get("result"), dict):
-            if gid is None or first:
+            if gid is None or gid not in checked:
+                if gid is not None:
+                    checked.add(gid)
                 self._deliver(rec, result["state"], result.get("text", ""))
-        elif (outcome := self._poll(rec)) is not None:
+        elif (note := self._expiry(rec)) is not None or not streaming or self._config_lost(rec) is not None:
+            polls.append((rec, note))
+
+    def _expiry(self, rec: dict) -> Optional[str]:
+        """The lost note of ``rec`` once it has waited (since its ``created_at``) its peer's max age."""
+        created = rec.get("created_at")
+        if not isinstance(created, (int, float)) or isinstance(created, bool):
+            return None
+        limit, waited = self._max_age(rec), self.clock() - created
+        return _EXPIRED.format(waited=_duration(waited), limit=_duration(limit)) if waited >= limit else None
+
+    def _max_age(self, rec: dict) -> float:
+        """``a2a_agents.<peer>.async_max_age`` (seconds) of ``rec``'s peer, else ``ASYNC_MAX_AGE``."""
+        from . import tools
+        entry = tools._configured_peers().get(rec.get("peer") or "")
+        value = entry.get("async_max_age") if isinstance(entry, dict) else None
+        if value is None:
+            return ASYNC_MAX_AGE
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return float(value)
+        logger.warning("A2A: a2a_agents.%s.async_max_age is %r, not a positive number of seconds; using %g",
+                       rec.get("peer"), value, ASYNC_MAX_AGE)
+        return ASYNC_MAX_AGE
+
+    def _streaming(self, rec: dict) -> bool:
+        """Under the lock: ``rec``'s follow thread is alive and its stream received bytes within the last
+        two poll intervals (a Hermes peer sends a keepalive every 5 s)."""
+        key = _key(rec)
+        last = self._activity.get(key)
+        return key in self._followed and last is not None and self.clock() - last < 2 * self.poll_interval
+
+    def _poll_all(self, recs: list[tuple[dict, Optional[str]]], checked: set[str]) -> None:
+        """Give up or GetTask each of ``recs`` on at most ``_TICK_WORKERS`` threads in this profile's scope
+        and deliver the outcome; returns when every one has. A slow peer costs the tick one
+        ``_TICK_POLL_TIMEOUT``."""
+        work: queue.SimpleQueue = queue.SimpleQueue()
+        for job in recs:
+            work.put(job)
+
+        def worker() -> None:
+            while not self._stop.is_set():
+                try:
+                    rec, note = work.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    self._tick_poll(rec, note, checked)
+                except Exception:  # one bad record must not stop the others
+                    logger.warning("A2A: async result follower tick failed for task %s", rec.get("task_id"),
+                                   exc_info=True)
+
+        threads = [self._run_thread(worker, "a2a-tick-poll") for _ in range(min(_TICK_WORKERS, len(recs)))]
+        for thread in threads:
+            thread.join()
+
+    def _tick_poll(self, rec: dict, note: Optional[str], checked: set[str]) -> None:
+        with self._lock:
+            if self._stale(rec):
+                return
+        if note is not None:
+            self._expire(rec, note, checked)
+        elif (outcome := self._poll(rec, _TICK_POLL_TIMEOUT)) is not None:
+            if (gid := _group_id(rec)) is not None:
+                checked.add(gid)  # the member's delivery checks its group
             self._deliver(rec, *outcome)
-        elif first:
-            self._deliver_group(rec)
+
+    def _expire(self, rec: dict, note: str, checked: set[str]) -> None:
+        """Give ``rec`` up: deliver ``note`` as its lost result, once, through ``_deliver`` (a fan-out
+        member: its group then completes by its own rule), then send its task a best-effort CancelTask.
+        The result is claimed under the lock, so a real result arriving meanwhile is delivered either
+        instead (the record is stale here) or not at all (``_deliver`` keeps the claimed one)."""
+        with self._lock:
+            if self._stale(rec) or "result" in rec:
+                return
+            rec["result"] = {"state": _LOST, "text": note, "at": self.clock()}
+        logger.warning("A2A: no result of task %s from %s after %s; delivered as lost, sending CancelTask",
+                       rec["task_id"], rec["peer"], _duration(self.clock() - float(rec["created_at"])))
+        if (gid := _group_id(rec)) is not None:
+            checked.add(gid)  # the member's delivery checks its group
+        self._deliver(rec, _LOST, note)
+        self._cancel_member(dict(rec))
 
     # ── delivery ─────────────────────────────────────────────────────────────
     def _stale(self, rec: dict) -> bool:
@@ -755,6 +975,9 @@ class ResultFollower:
             return False
         if "result" not in rec:
             rec["result"] = {"state": state, "text": text}
+        # A result already claimed (kept, or given up by ``_expire``) is the one delivered, whichever thread
+        # delivers it: what is persisted and what is injected (``format_result``) are the same outcome.
+        state, text = rec["result"]["state"], rec["result"].get("text") or ""
         if not rec.get("persisted"):
             protocol.persist_message(rec["context_id"], "agent", text or f"[{short_state(state)}]", tid)
             protocol.metrics.inbound_total += 1
@@ -819,7 +1042,8 @@ class ResultFollower:
             if self._stop.is_set() or self._stale(rec):
                 return False
             if "result" not in rec or not rec.get("persisted"):
-                rec.setdefault("result", {"state": state, "text": text, "at": self.clock()})
+                result = rec.setdefault("result", {"state": state, "text": text, "at": self.clock()})
+                state, text = result["state"], result.get("text") or ""  # a claimed result is the one persisted
                 if not rec.get("persisted"):
                     protocol.persist_message(rec["context_id"], "agent", text or f"[{short_state(state)}]", rec["task_id"])
                     protocol.metrics.inbound_total += 1
@@ -831,7 +1055,8 @@ class ResultFollower:
         """Inject the ONE combined message of ``rec``'s group once it is complete; True when accepted.
         Under the delivery lock the group is read back from its member records, so stream, poll, tick
         and a restarted follower agree and only one of them injects; on acceptance every member becomes
-        a tombstone. Members still running then get a best-effort CancelTask, outside the lock."""
+        a tombstone. Members still running then get a best-effort CancelTask, outside the lock and in
+        the background (``cancel_members``)."""
         with self._lock:
             if self._stop.is_set() or self._stale(rec):
                 return False
@@ -848,8 +1073,7 @@ class ResultFollower:
                 cancel = self._retire(members)
                 logger.info("A2A: delivered the combined result of fan-out group %s (%d peers)", group["id"],
                             len(members))
-        for target in cancel:
-            self._cancel_member(target)
+        self.cancel_members(cancel)
         return not delivered
 
     def _holder_group(self, group: dict) -> dict:
@@ -934,6 +1158,12 @@ class ResultFollower:
         else:
             logger.warning("A2A: combined result of fan-out group %s not accepted for injection (attempt %d); "
                            "retrying next tick", gid, attempts)
+
+    def cancel_members(self, recs: list[dict]) -> None:
+        """Best-effort CancelTask of members no longer awaited, all at once and off the caller's path:
+        each on its own daemon thread in this profile's scope, ending when its RPC does."""
+        for rec in recs:
+            self._run_thread(lambda rec=rec: self._cancel_member(rec), "a2a-cancel")
 
     def _cancel_member(self, rec: dict) -> None:
         """Best-effort CancelTask of a member no longer awaited."""

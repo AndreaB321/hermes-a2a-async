@@ -1,0 +1,276 @@
+From 4b3ad8d1b6279d35c3e4f97b4879e43bd5ca9f98 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:25:15 +0000
+Subject: [PATCH 54/68] fix(a2a): one terminal state wins when CancelTask races
+ the final reply
+
+CancelTask wrote CANCELED to the store before resolving the caller's Future;
+a final reply in between resolved it COMPLETED, and the outcome was still
+persisted, audited, counted, exported and pushed as COMPLETED while GetTask
+said CANCELED. The task store now gives the outcome to whichever reaches it
+first: recording a reply claims the task before exporting its files, a cancel
+of a claimed task is refused as not cancelable, and an outcome that finds the
+task already cancelled records the cancellation instead of its own reply.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py       | 33 +++++++----
+ plugins/platforms/a2a/protocol.py      | 23 +++++++-
+ tests/plugins/test_a2a_file_guard.py   |  8 +--
+ tests/plugins/test_a2a_push_outcome.py | 82 +++++++++++++++++++++++++-
+ 4 files changed, 128 insertions(+), 18 deletions(-)
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 717afa2dd7..38bcea6b9f 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -1035,7 +1035,7 @@ class A2AAdapter(BasePlatformAdapter):
+             self._activate_task(task_id)
+             try:
+                 reply, state = self._forward_to_profile(agent, peer, context_id, framed, input_id=input_id or task_id)
+-                reply, files = self._record_outcome(task_id, context_id, peer, state, reply)
++                state, reply, files = self._record_outcome(task_id, context_id, peer, state, reply)
+                 return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"], files=files), None
+             finally:
+                 self._pop_pending(task_id)
+@@ -1145,14 +1145,21 @@ class A2AAdapter(BasePlatformAdapter):
+                 protocol.STATE_COMPLETED if completed else protocol.STATE_FAILED)
+ 
+     def _record_outcome(self, task_id: str, context_id: str, peer: str, state: str, reply: str,
+-                        started: Optional[float] = None) -> tuple[str, list[dict]]:
+-        """Persist + audit + count a finished task, mark it terminal, and fire its push callback.
+-        Returns (reply, result file Parts): the reply's ``[A2A_FILE]`` lines and the turn's
+-        attachments become files (refusals become notes in the reply)."""
++                        started: Optional[float] = None) -> tuple[str, str, list[dict]]:
++        """Persist + audit + count a finished task, mark it terminal, and fire its push callback, once.
++        One terminal state wins: when another path (CancelTask) reached the store first, its outcome is
++        the one recorded, and this one exports, persists, counts and pushes nothing of its own.
++        Returns (state, reply, result file Parts) of the recorded outcome: the reply's ``[A2A_FILE]``
++        lines and the turn's attachments become files (refusals become notes in the reply)."""
+         files: list[dict] = []
+         protected: list[tuple[str, str]] = []
+         attachments = self._task_files.pop(task_id, [])
+-        if state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
++        own, decided = self.tasks.claim_outcome(task_id)
++        if decided is not None:
++            state, reply, files = decided["state"], decided.get("reply", ""), list(decided.get("files") or [])
++            if not own:  # another caller records it
++                return state, reply, files
++        elif state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
+             reply, files, protected = self._scope_ctx.copy().run(_export_results, task_id, context_id, reply, attachments)
+         for real, category in protected:
+             security.audit("outbound", peer, task_id, f"file refused ({category}): {real}",
+@@ -1166,7 +1173,8 @@ class A2AAdapter(BasePlatformAdapter):
+                 m.record_latency(time.time() - started)
+         else:
+             m.tasks_failed += 1
+-        self.tasks.complete(task_id, state, reply, files=files)
++        if decided is None:
++            self.tasks.complete(task_id, state, reply, files=files, claimed=True)
+         if callback_url := self.tasks.pop_push_url(task_id):
+             # Off this thread: it writes the caller's reply or the stream's terminal events next, and a
+             # slow callback would hold them for the POST's timeout. In this profile's scope, as the waiter.
+@@ -1177,7 +1185,7 @@ class A2AAdapter(BasePlatformAdapter):
+             except RuntimeError:
+                 protocol.metrics.push_failed += 1
+                 logger.exception("A2A: push notification for task %s not sent: no thread", task_id)
+-        return reply, files
++        return state, reply, files
+ 
+     def _finalize_task(self, pending: dict, state: str, reply: str) -> tuple[str, str]:
+         """Record a dispatched task's outcome; returns (state, reply) after redaction and
+@@ -1188,7 +1196,8 @@ class A2AAdapter(BasePlatformAdapter):
+             stripped = reply.lstrip()
+             if state == protocol.STATE_COMPLETED and stripped.upper().startswith(protocol.INPUT_REQUIRED_MARKER):
+                 state, reply = protocol.STATE_INPUT_REQUIRED, stripped[len(protocol.INPUT_REQUIRED_MARKER):].strip()
+-            reply, pending["files"] = self._record_outcome(task_id, context_id, peer, state, reply, started=pending["started"])
++            state, reply, pending["files"] = self._record_outcome(task_id, context_id, peer, state, reply,
++                                                                  started=pending["started"])
+             return state, reply
+         finally:
+             self._pop_pending(task_id)
+@@ -1371,7 +1380,11 @@ class A2AAdapter(BasePlatformAdapter):
+             baseline = self._bg_baseline.get(task_id) if queued_behind is not None else None
+             owned = (sorted(self._scope_ctx.copy().run(_session_processes, session_key) - baseline)
+                      if baseline is not None else [])
+-        self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
++        if self.tasks.complete(task_id, protocol.STATE_CANCELED, "") is None:
++            # Its outcome reached the store first (it is being recorded): that outcome is the task's.
++            state = (self.tasks.peek(task_id) or rec)["state"]
++            return _err(req_id, protocol.ERR_TASK_NOT_CANCELABLE,
++                        f"task {task_id} already {state if state in protocol.TERMINAL_STATES else 'ending'}")
+         self._turns.reset(rec["context_id"])
+         self._resolve_task(task_id, protocol.STATE_CANCELED, "")
+         if queued_behind is not None:
+diff --git a/plugins/platforms/a2a/protocol.py b/plugins/platforms/a2a/protocol.py
+index c68e5410d9..f2c209d361 100644
+--- a/plugins/platforms/a2a/protocol.py
++++ b/plugins/platforms/a2a/protocol.py
+@@ -463,11 +463,28 @@ class TaskStore:
+         with self._lock:
+             return dict(rec) if (rec := self._scoped(task_id, agent_slug, tenant, owner)) else None
+ 
+-    def complete(self, task_id: str, state: str, reply: str = "", files: Optional[builtins.list[dict]] = None) -> Optional[dict]:
+-        """Transition a task to a terminal state. Idempotent. ``files``: its result file Parts."""
++    def claim_outcome(self, task_id: str) -> tuple[bool, Optional[dict]]:
++        """Make the caller the one recorder of the outcome of ``task_id`` -> (whether it is, the record
++        when the outcome is already decided). (True, None): the task runs (or is unknown) and its outcome
++        is the caller's: no other ``complete`` ends it before the caller's ``complete(..., claimed=True)``.
++        (True, rec): another path (CancelTask) ended it first and nobody recorded that outcome yet: the
++        caller records it. (False, rec): another caller records the outcome."""
++        with self._lock:
++            if (rec := self._tasks.get(task_id)) is None:
++                return True, None
++            if rec.get("recorder"):
++                return False, dict(rec)
++            rec["recorder"] = True
++            return True, dict(rec) if rec["state"] in TERMINAL_STATES else None
++
++    def complete(self, task_id: str, state: str, reply: str = "", files: Optional[builtins.list[dict]] = None,
++                 claimed: bool = False) -> Optional[dict]:
++        """Transition a task to a terminal state. Idempotent. ``files``: its result file Parts.
++        None when the task is unknown, already terminal, or its outcome is claimed (``claim_outcome``)
++        and this call is not the claimant's (``claimed``)."""
+         with self._lock:
+             rec = self._tasks.get(task_id)
+-            if not rec or rec["state"] in TERMINAL_STATES:
++            if not rec or rec["state"] in TERMINAL_STATES or (rec.get("recorder") and not claimed):
+                 return None
+             rec.update(state=state, reply=reply, completed_at=time.time(), files=list(files or []))
+             watchers = self._watchers.pop(task_id, [])
+diff --git a/tests/plugins/test_a2a_file_guard.py b/tests/plugins/test_a2a_file_guard.py
+index c49e76b7c3..9fd73e9e7c 100644
+--- a/tests/plugins/test_a2a_file_guard.py
++++ b/tests/plugins/test_a2a_file_guard.py
+@@ -487,8 +487,8 @@ def test_a_hard_link_to_a_credential_file_returned_from_the_context_folder_is_re
+     link = folder / "a"
+     os.link(_file(beta / ".env"), link)
+     adapter, _url, _seen = _adapter(monkeypatch)
+-    reply, files = adapter._record_outcome("task-ret", RET_CTX, "peer", protocol.STATE_COMPLETED,
+-                                           f"done\n[A2A_FILE] {link}")
++    _state, reply, files = adapter._record_outcome("task-ret", RET_CTX, "peer", protocol.STATE_COMPLETED,
++                                                   f"done\n[A2A_FILE] {link}")
+     assert files == []
+     assert reply == "done\n\n[file refused: a: protected Hermes or credential file (hard link)]"
+     out = folder / exchange.OUT_DIR
+@@ -519,8 +519,8 @@ def test_a_returned_file_behind_a_parent_swapped_for_a_symlink_is_refused(homes,
+         return original(p, *a, **k)
+     adapter, _url, _seen = _adapter(monkeypatch)
+     monkeypatch.setattr(os, "open", swap_then_open)
+-    reply, files = adapter._record_outcome("task-ret", RET_CTX, "peer", protocol.STATE_COMPLETED,
+-                                           f"done\n[A2A_FILE] {sub / 'SOUL.md'}")
++    _state, reply, files = adapter._record_outcome("task-ret", RET_CTX, "peer", protocol.STATE_COMPLETED,
++                                                   f"done\n[A2A_FILE] {sub / 'SOUL.md'}")
+     assert sub.is_symlink()
+     assert files == []
+     assert reply == f"done\n\n[file refused: SOUL.md: only files inside {folder} can be returned]"
+diff --git a/tests/plugins/test_a2a_push_outcome.py b/tests/plugins/test_a2a_push_outcome.py
+index 63ba2f6ed7..2dd91a215e 100644
+--- a/tests/plugins/test_a2a_push_outcome.py
++++ b/tests/plugins/test_a2a_push_outcome.py
+@@ -1,7 +1,8 @@
+ """A2A push notifications and terminal outcomes, server side: the push is sent off the thread that
+ writes the caller's reply, so a slow callback never holds that reply; it is still sent once. A
+ recorded async task keeps its push config across a gateway restart (inline, or created later), so
+-its resumed turn's outcome is pushed."""
++its resumed turn's outcome is pushed. When CancelTask races the agent's final reply, whichever reaches
++the task store first is the outcome the caller, GetTask, the push and the audit line all report."""
+ 
+ from __future__ import annotations
+ 
+@@ -12,9 +13,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ 
+ import pytest
+ 
++from hermes_constants import get_hermes_home
++from plugins.platforms.a2a import adapter as adapter_mod
+ from plugins.platforms.a2a import protocol, resume
+ from tests.plugins import test_a2a_background_wait as bw
+ from tests.plugins import test_a2a_resume as rs
++from tests.plugins.test_a2a_async_cancel import _final
+ from tests.plugins.test_a2a_async import _adapter, _live, _no_tokens, _rpc
+ from tests.waiting import wait_until
+ 
+@@ -155,3 +159,79 @@ def test_a_record_written_without_push_fields_still_restores(monkeypatch, hook):
+     (rs._folder() / f"{task['id']}.json").write_text(json.dumps(rec), encoding="utf-8")
+     states, seen = rs._restart(monkeypatch, port)
+     assert states[task["id"]][0] == protocol.STATE_WORKING and len(seen) == 1
++
++
++def _gated(reached: threading.Event, gate: threading.Event, fn):
++    def wrapper(*args, **kwargs):
++        reached.set()
++        assert gate.wait(10), "the test never opened the gate"
++        return fn(*args, **kwargs)
++    return wrapper
++
++
++def _race(monkeypatch, hook, cancel_first: bool):
++    """A blocking task with a push config; CancelTask and the agent's final reply race, in the order
++    forced by a gate -> (caller's task, cancel response, GetTask, task id)."""
++    adapter, url, seen = _adapter(monkeypatch, reply=None)
++    reached, gate, answers = threading.Event(), threading.Event(), []
++
++    def flow():
++        sender = threading.Thread(target=lambda: answers.append(_blocking_send(url, "job", hook.url)))
++        sender.start()
++        event = wait_until(lambda: seen and seen[0], what="the task's turn")
++        task_id, ctx = event.message_id, event.source.chat_id
++        cancels: list = []
++        if cancel_first:
++            # CancelTask has written CANCELED to the store and waits before resolving the caller's
++            # Future: the final reply resolves it COMPLETED in between.
++            monkeypatch.setattr(adapter._turns, "reset", _gated(reached, gate, adapter._turns.reset))
++            canceller = threading.Thread(target=lambda: cancels.append(_rpc(url, "CancelTask", {"id": task_id})))
++            canceller.start()
++            assert reached.wait(10)
++            _final(adapter, ctx, "THE ANSWER", reply_to=task_id)
++            sender.join(10)
++            gate.set()
++            canceller.join(10)
++        else:
++            # The final reply's outcome is being recorded (held while its files are exported) when
++            # CancelTask arrives.
++            monkeypatch.setattr(adapter_mod, "_export_results", _gated(reached, gate, adapter_mod._export_results))
++            _final(adapter, ctx, "THE ANSWER", reply_to=task_id)
++            assert reached.wait(10)
++            cancels.append(_rpc(url, "CancelTask", {"id": task_id}))
++            gate.set()
++            sender.join(10)
++        wait_until(lambda: hook.pushes, what="the push")
++        return answers[0], cancels[0], _rpc(url, "GetTask", {"id": task_id})["result"], task_id
++
++    return _live(adapter, flow)
++
++
++def _reply_audit(task_id: str) -> list[str]:
++    path = get_hermes_home() / "a2a_audit.jsonl"
++    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
++    return [a["state"] for a in lines if a.get("task_id") == task_id and a.get("event") == "reply"]
++
++
++def test_cancel_stored_before_the_final_reply_wins_everywhere(monkeypatch, hook):
++    """G3: CancelTask reached the store first: the caller, GetTask, the push and the audit say CANCELED,
++    and the late reply is neither returned nor persisted."""
++    answer, cancel, got, task_id = _race(monkeypatch, hook, cancel_first=True)
++    assert answer["status"]["state"] == protocol.STATE_CANCELED and "artifacts" not in answer, answer
++    assert cancel["result"]["status"]["state"] == protocol.STATE_CANCELED
++    assert got["status"]["state"] == protocol.STATE_CANCELED
++    assert [_push_state(p) for p in hook.pushes] == [protocol.STATE_CANCELED]
++    assert _reply_audit(task_id) == [protocol.STATE_CANCELED]
++    assert not [m for m in protocol.load_conversation(answer["contextId"]) if "THE ANSWER" in m.get("text", "")]
++
++
++def test_final_reply_recorded_before_the_cancel_wins_everywhere(monkeypatch, hook):
++    """G3: the final reply's outcome reached the store first: CancelTask is refused as not cancelable;
++    the caller, GetTask, the push and the audit say COMPLETED."""
++    answer, cancel, got, task_id = _race(monkeypatch, hook, cancel_first=False)
++    assert answer["status"]["state"] == protocol.STATE_COMPLETED
++    assert protocol.extract_text(answer["artifacts"][0]) == "THE ANSWER"
++    assert cancel["error"]["code"] == protocol.ERR_TASK_NOT_CANCELABLE
++    assert got["status"]["state"] == protocol.STATE_COMPLETED
++    assert [_push_state(p) for p in hook.pushes] == [protocol.STATE_COMPLETED]
++    assert _reply_audit(task_id) == [protocol.STATE_COMPLETED]
+-- 
+2.47.3
+

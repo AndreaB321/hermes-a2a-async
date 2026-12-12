@@ -4,13 +4,14 @@ Built on hermes-agent `8a257b680e`. Installed as an override in every Hermes hom
 
 ## Unit tests
 
-`scripts/run_tests.sh tests/plugins/test_a2a_*.py` gives 31 files and 612 tests, all passing, on the base commit,
-on hermes-agent `9c2fd4d5c0` and on `1ff481fcaa` (2026-12-12). The series is 45 patches.
+`scripts/run_tests.sh tests/plugins/test_a2a_*.py` gives 40 files and 682 tests, all passing, on the base commit
+and on hermes-agent `9c2fd4d5c0` (2026-12-12). The series is 68 patches.
 `python scripts/check`, the lint that hermes-agent's CI runs, passes on the patch series (25 checks). Two advisory
 notes remain, on the two places that start a plain thread (`ask.py`, `follower.py`).
-`bash scripts/test_a2a_override.sh` gives 93 checks, `python3 scripts/test_a2a_tasks.py` 33 tests and
-`python -m pytest monitor/tests` 15 tests, all passing. GitHub Actions runs these three suites on every pull
-request and every push to `main` (`.github/workflows/tests.yml`).
+`bash scripts/test_a2a_override.sh` gives 98 checks, `python3 scripts/test_a2a_tasks.py` 33 tests and
+`python -m pytest monitor/tests` 20 tests, all passing. GitHub Actions runs these three suites on every pull
+request and every push to `main`, and a second job that checks `patches/` against `plugin/a2a` and `tests/`
+(`scripts/check_patches_sync.sh`) and runs the plugin tests on `BASE_COMMIT` (`.github/workflows/tests.yml`).
 
 ## Live tests (2026-12-11, first version, before the review fixes below)
 
@@ -139,7 +140,46 @@ The `a2a-monitor` package (`monitor/a2a-monitor/`) shows the tasks of `scripts/a
 Measured on the operator's host: a full rebuild of 604 tasks from a 762 KB audit log takes 20 ms, a poll with
 no file changed 0.15 ms, and the payload for 24 hours is 13 KB. The data routes answer 401 without a login.
 
+## Review 3 (2026-12-12)
+
+A review with live measurements on the operator's host (about 150 real turns) led to these changes, each with
+tests that fail without it:
+
+- **Plugin reload.** A force reload of the plugins in a running gateway left every `a2a_call` of that profile
+  blocking until a restart: the tools ran in new module objects and found no follower. The registries both
+  module generations need now live outside the reloaded modules (`process_state.py`).
+- **Fan-out.** Blocking `a2a_orchestrate` in mode `first` waited for the slowest peer; it now returns at the
+  first success, discards late replies and cancels a late task that is still open. Group CancelTasks go out
+  together, off the caller's path. The blocking fan-out sends the peer's `tenant`.
+- **Follower.** A pending task expires after `async_max_age` (default 24 hours) and is delivered as lost. The
+  tick no longer sends GetTask for a task whose stream is alive, polls the others together with a 10 s timeout
+  and still checks every tick that the peer is configured. The resubscribe backoff starts again after a stream
+  that stayed open.
+- **Server.** Listen backlog 128 (it was 5: 300 simultaneous connections left 44 waiting over a second).
+  Status queries have their own rate-limit bucket. A push is sent off the reply's thread; a resumed task keeps
+  its push config; one terminal state wins when CancelTask races the final reply.
+- **Client.** The Agent Card is kept for 5 minutes (a failed fetch for 30 s), with the signature still checked
+  on every call. An accepted task that cannot be followed is cancelled and reported, not left running.
+- **Files and stores.** Returned `[A2A_FILE]` files pass the outbound guard. The clean-up rotates the audit log
+  at 10 MB, cuts conversation logs idle for 30 days to their owner line and removes old `*.failed` and `*.tmp`
+  files.
+- **Repository.** CI runs the plugin tests and checks that `patches/` matches `plugin/a2a`; the monitor reads
+  audit logs incrementally and keeps 8 days; the installer edits a symlinked `config.yaml` through its link.
+
+Measured before the changes: Agent Card, GetTask and ListTasks 0.2 to 0.3 ms; an async task accepted in 6 to
+17 ms; a full turn with no tool 1.1 to 2.0 s, of which the model 0.7 to 1.5 s; seven agents at once 3.5 to
+5.8 s per turn, because all profiles share one gateway process.
+
+Two independent reviews of the changes: the first found two regressions and two low-severity items, all
+fixed; the second passed with three low-severity items, two fixed and one listed below.
+
 ## Known limits
+
+- A plugin reload keeps the running follower and adapter; their code is replaced only by a gateway restart.
+- After the audit log is rotated, the task view and the live view no longer show lines that moved to
+  `a2a_audit.jsonl.1`.
+- A CancelTask that arrives just after an input-required outcome was recorded succeeds, and the peer can still
+  receive the input-required push afterwards.
 
 - Remote peers (another host): no file transfer, and calls default to blocking.
 - The file guard stops direct sending. An agent that has the terminal tool can still copy a secret to an allowed

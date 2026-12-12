@@ -371,6 +371,23 @@ def post_callback(url: str, body: bytes, headers: dict, *, localhost_mode: bool,
 
 
 _AUDIT_EXTRA = ("message_id", "mode", "state", "context_id", "agent", "rpc_id", "event")
+AUDIT_FILE = "a2a_audit.jsonl"  # in the profile home; the clean-up rotates it to ``<name>.1``
+
+
+def rotate_audit(max_bytes: int) -> bool:
+    """Rename this profile's audit log to ``a2a_audit.jsonl.1`` (replacing an older one) when it is
+    larger than ``max_bytes`` -> whether it did. ``audit`` opens the file for every line, so the next
+    line starts a new file, and a line whose writer opened the file before the rename lands whole in
+    ``.1``. Raises OSError."""
+    from hermes_constants import get_hermes_home
+    path = get_hermes_home() / AUDIT_FILE
+    try:
+        if path.stat().st_size <= max_bytes:
+            return False
+    except FileNotFoundError:
+        return False
+    os.replace(path, path.with_name(AUDIT_FILE + ".1"))
+    return True
 
 
 def audit(direction: str, peer: str, task_id: str, summary: str, **extra: Any) -> None:
@@ -383,7 +400,7 @@ def audit(direction: str, peer: str, task_id: str, summary: str, **extra: Any) -
         rec = {"ts": time.time(), "direction": direction, "peer": str(peer)[:200], "task_id": str(task_id)[:200],
                "summary": (summary or "")[:500]}
         rec.update({k: str(extra[k])[:200] for k in _AUDIT_EXTRA if extra.get(k) not in (None, "")})
-        with (mkdir_under_hermes_home(get_hermes_home()) / "a2a_audit.jsonl").open("a", encoding="utf-8") as fh:
+        with (mkdir_under_hermes_home(get_hermes_home()) / AUDIT_FILE).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
     except Exception:
         logger.debug("A2A: audit write failed", exc_info=True)
