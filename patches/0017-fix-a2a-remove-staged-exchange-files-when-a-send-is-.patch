@@ -1,7 +1,7 @@
 From 53d2a79917823eec666d66e2ac624453a5edd391 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:23:04 +0000
-Subject: [PATCH 17/44] fix(a2a): remove staged exchange files when a send is
+Subject: [PATCH 17/45] fix(a2a): remove staged exchange files when a send is
  refused; pin the file limits
 
 A send with files copies them into the exchange folder before the POST. When the

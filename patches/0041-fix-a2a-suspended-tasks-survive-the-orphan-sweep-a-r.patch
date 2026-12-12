@@ -1,7 +1,7 @@
 From 7b85fb6634a1cd5e068f49d8b0f2f78af41cc897 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 01:48:36 +0000
-Subject: [PATCH 41/44] fix(a2a): suspended tasks survive the orphan sweep; a
+Subject: [PATCH 41/45] fix(a2a): suspended tasks survive the orphan sweep; a
  record that cannot be removed is never resumed
 
 - The orphan sweep skips tasks the gateway stop suspended; a task still

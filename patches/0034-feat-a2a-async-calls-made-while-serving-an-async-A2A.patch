@@ -1,7 +1,7 @@
 From ddc72ade13774f79a72758d36603eda5b7d99175 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 00:01:35 +0000
-Subject: [PATCH 34/44] feat(a2a): async calls made while serving an async A2A
+Subject: [PATCH 34/45] feat(a2a): async calls made while serving an async A2A
  task (A -> B -> C)
 
 A turn serving an inbound async task may call another peer async when the

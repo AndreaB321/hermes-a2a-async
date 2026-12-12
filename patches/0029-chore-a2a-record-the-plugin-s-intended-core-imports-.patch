@@ -1,7 +1,7 @@
 From 6cc046945c791bab8c778d4f3f0407fea9e3dd08 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 22:41:30 +0000
-Subject: [PATCH 29/44] chore(a2a): record the plugin's intended core imports
+Subject: [PATCH 29/45] chore(a2a): record the plugin's intended core imports
  in the boundary-lint baseline
 
 adapter.py and ask.py import six core names that the published plugin API does not offer

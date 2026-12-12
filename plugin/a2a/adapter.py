@@ -1024,7 +1024,7 @@ class A2AAdapter(BasePlatformAdapter):
         return self._dispatch(rec, framed, async_mode, chain.read_hop(params))
 
     def _dispatch(self, rec: dict, framed: str, async_mode: bool, hop: int = 0,
-                  persist: bool = True) -> tuple[Optional[dict], Optional[dict]]:
+                  persist: bool = True, message_id: str = "") -> tuple[Optional[dict], Optional[dict]]:
         """Hand a recorded local task's turn (``framed``: the text the agent reads) to the gateway as
         ``_admit_task`` admits it, or as ``resume.py`` resumes it after a restart (``persist`` False:
         its record is already written) -> as ``_prepare_task``."""
@@ -1032,7 +1032,7 @@ class A2AAdapter(BasePlatformAdapter):
         if self._loop is None or self._message_handler is None:
             return self._end_task(rec, protocol.STATE_FAILED, "Agent gateway not ready to accept A2A tasks.")
         fut = self._add_pending(task_id, context_id)
-        event, session_key = self._task_event(task_id, context_id, peer, framed)
+        event, session_key = self._task_event(task_id, context_id, peer, framed, message_id)
         baseline = _session_processes(session_key)
         with self._pending_lock:
             self._task_sessions[task_id] = session_key
@@ -1066,10 +1066,12 @@ class A2AAdapter(BasePlatformAdapter):
             _daemon_thread(lambda: scope.run(self._finish_async, pending), f"a2a-async-{task_id[:8]}")
         return None, pending
 
-    def _task_event(self, task_id: str, context_id: str, peer: str, framed: str) -> tuple[MessageEvent, str]:
+    def _task_event(self, task_id: str, context_id: str, peer: str, framed: str,
+                    message_id: str = "") -> tuple[MessageEvent, str]:
         """The gateway event of a task's turn and its session key ("" when unknown: the orphan sweep
         then never fails the task); before dispatch, as handle_message canonicalizes the same event."""
-        event = MessageEvent(text=framed, message_type=MessageType.TEXT, message_id=task_id,
+        # ``message_id``: a resumed turn's own id (resume.turn_id); the gateway admits a message id once.
+        event = MessageEvent(text=framed, message_type=MessageType.TEXT, message_id=message_id or task_id,
                              source=self.build_source(chat_id=context_id, chat_name=f"a2a:{peer}", chat_type="dm", user_id=peer, user_name=peer))
         session_key = ""
         with contextlib.suppress(Exception):
@@ -1538,7 +1540,7 @@ class A2AAdapter(BasePlatformAdapter):
         notify send with no anchor keeps the oldest-task-of-the-context rule. While an async task
         waits for background work, any notify send on its context is its reply: the turn a process
         notice starts has its own event id."""
-        notify = bool((metadata or {}).get("notify"))
+        notify, reply_to = bool((metadata or {}).get("notify")), resume.task_of(reply_to)
         awaiting = self._awaiting_task_of(chat_id) if notify else ""
         if not notify:
             logger.debug("A2A: ignoring non-final send for context %s", chat_id)
@@ -1599,6 +1601,7 @@ class A2AAdapter(BasePlatformAdapter):
     def _collect_attachment(self, chat_id: str, path: str, reply_to: Optional[str]) -> SendResult:
         """An attachment of the running turn (sent with or after its final text) is a result file
         of that turn's task; it is checked when the task finishes (D9)."""
+        reply_to = resume.task_of(reply_to)
         task_id = str(reply_to) if reply_to and self._is_pending_in(str(reply_to), chat_id) else ""
         if not task_id:
             with self._pending_lock:
@@ -1653,7 +1656,7 @@ class A2AAdapter(BasePlatformAdapter):
         HTTP thread returns promptly."""
         if resume.parked_at_startup(self, event):
             return  # queued by the gateway's startup restore: the turn runs when the gateway replays it
-        task_id = str(getattr(event, "message_id", "") or "")
+        task_id = resume.task_of(str(getattr(event, "message_id", "") or ""))
         _streamed = getattr(event, "_streamed_final_response", "")
         _streamed = _streamed if isinstance(_streamed, str) else ""
         if awaiting := self._awaiting_task_of(str(getattr(getattr(event, "source", None), "chat_id", "") or "")):

@@ -1,7 +1,7 @@
 From 7b51f9ea240331cc4f73805a55809d40d841a647 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:35:37 +0000
-Subject: [PATCH 12/44] fix(a2a): async task waits for the agent's background
+Subject: [PATCH 12/45] fix(a2a): async task waits for the agent's background
  process instead of ending on its interim reply
 
 The terminal tool caps foreground commands, so an agent may move a long command to a background

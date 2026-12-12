@@ -1,7 +1,7 @@
 From 1f21fd4156679f11362155aba75daf358d39707c Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 00:47:44 +0000
-Subject: [PATCH 37/44] fix(a2a): cancel stops processes off the request thread
+Subject: [PATCH 37/45] fix(a2a): cancel stops processes off the request thread
  and covers queued tasks
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

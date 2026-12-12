@@ -1,7 +1,7 @@
 From 67205639df13872d041213842b09a023daac1ca9 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:35:27 +0000
-Subject: [PATCH 19/44] fix(a2a): CancelTask stops only the running task's
+Subject: [PATCH 19/45] fix(a2a): CancelTask stops only the running task's
  turn; atomic one-async-task-per-context claim
 
 Every task of a context shares its gateway session, so CancelTask of a blocking task queued behind

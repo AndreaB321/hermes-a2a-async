@@ -1,7 +1,7 @@
 From a79969ec7af9e9d419c82471f2feac0c8835eb36 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 23:35:04 +0000
-Subject: [PATCH 32/44] feat(a2a): a2a_orchestrate can run async and delivers
+Subject: [PATCH 32/45] feat(a2a): a2a_orchestrate can run async and delivers
  one combined result
 
 a2a_orchestrate takes the same `wait` argument as a2a_call and runs async

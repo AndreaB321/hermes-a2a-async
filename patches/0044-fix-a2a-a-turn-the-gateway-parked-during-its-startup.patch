@@ -1,7 +1,7 @@
 From d300d5c0facc1a9f7903147238c7ba31d35c10ae Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 02:12:29 +0000
-Subject: [PATCH 44/44] fix(a2a): a turn the gateway parked during its startup
+Subject: [PATCH 44/45] fix(a2a): a turn the gateway parked during its startup
  restore does not fail the task
 
 While the gateway's startup restore runs, an inbound message is queued and its

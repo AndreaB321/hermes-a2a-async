@@ -129,7 +129,7 @@ def test_running_task_is_resumed_with_its_id_and_completed_once_for_the_caller(m
     def flow():
         wait_until(lambda: seen, what="the resumed turn")
         event = seen[0]
-        assert event.message_id == task["id"] and event.source.chat_id == task["contextId"]
+        assert resume.task_of(event.message_id) == task["id"] and event.source.chat_id == task["contextId"]
         assert event.text.startswith(resume.NOTICE + "\n\n")
         assert "write the report" in event.text and event.text[len(resume.NOTICE) + 2:] == _record(task["id"])["text"]
         assert _record(task["id"])["resumes"] == 1
@@ -286,7 +286,7 @@ def test_untrusted_records_are_set_aside_and_the_others_still_resume(monkeypatch
 
     task, port = _first_life(monkeypatch, extra=plant)
     states, seen = _restart(monkeypatch, port)
-    assert [e.message_id for e in seen] == [task["id"]] and list(states) == [task["id"]]
+    assert [resume.task_of(e.message_id) for e in seen] == [task["id"]] and list(states) == [task["id"]]
     assert sorted(p.name for p in _folder().iterdir()) == sorted(
         ["task-broken.json.bad", "task-unsafe.json.bad", "task-renamed.json.bad", f"{task['id']}.json"])
 
@@ -331,7 +331,7 @@ def test_chain_calls_of_a_resumed_task_are_kept_and_delivered_others_retired(mon
 
     def resumed():
         event, key2 = ch._dispatched(adapter2, seen2)
-        assert key2 == key and event.message_id == task["id"]
+        assert key2 == key and resume.task_of(event.message_id) == task["id"]
         wait_until(lambda: cancels, what="CancelTask of the call whose task was not restored")
         assert [r["task_id"] for r in follower.list_records()] == [peer.task_id]
         # The follower loads its records in its own thread: the resumed task waits on the call once it has.
@@ -443,7 +443,7 @@ def test_a_chained_result_arriving_while_suspended_waits_for_the_resumed_task(mo
 
     def resumed():
         event, _key = ch._dispatched(adapter2, seen2)
-        assert event.message_id == task["id"]
+        assert resume.task_of(event.message_id) == task["id"]
         wait_until(lambda: chain.outstanding(adapter2, task["id"]), what="the follower to load the kept call")
         bw._turn(adapter2, event, key, "still waiting on C", reply_to=event.message_id, running=True)
         adapter2._follower.tick()
@@ -601,7 +601,8 @@ def test_the_orphan_sweep_leaves_a_suspended_task_to_the_next_start(monkeypatch)
 
     task, port = _first_life(monkeypatch, drain=True, extra=sweep)
     states, seen = _restart(monkeypatch, port)
-    assert states[task["id"]][0] == protocol.STATE_WORKING and [e.message_id for e in seen] == [task["id"]]
+    assert states[task["id"]][0] == protocol.STATE_WORKING
+    assert [resume.task_of(e.message_id) for e in seen] == [task["id"]]
 
 
 def _completed_with_a_stuck_record(monkeypatch, *, mark_fails: bool) -> tuple[dict, int]:
@@ -787,3 +788,24 @@ def test_the_gateway_startup_queue_names_still_exist():
     from gateway import run_startup
     source = inspect.getsource(run_startup)
     assert "self._startup_restore_queue" in source and "event._hermes_startup_restore_replay = True" in source
+
+
+def test_the_resumed_turn_has_its_own_message_id_and_its_reply_completes_the_task(monkeypatch):
+    """The gateway admits a message id once: the resumed turn must not reuse the task's id (its first
+    turn's), and its reply, anchored to the new id, is still the task's."""
+    task, port = _first_life(monkeypatch)
+    adapter, _port, url, seen = _gateway(monkeypatch, port)
+
+    def flow():
+        wait_until(lambda: seen, what="the resumed turn")
+        event = seen[0]
+        assert event.message_id != task["id"] and resume.task_of(event.message_id) == task["id"]
+        bw._on_loop(adapter, adapter.send(task["contextId"], "the report", reply_to=event.message_id,
+                                          metadata={"notify": True}))
+        bw._on_loop(adapter, adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS))
+        done = bw._get_task(url, task["id"])
+        return done["status"]["state"], "the report" in json.dumps(done)
+
+    assert bw._live(adapter, flow) == (protocol.STATE_COMPLETED, True)
+    assert resume.task_of("task-1") == "task-1" and resume.task_of(None) is None
+    assert resume.task_of("task-1.resumex") == "task-1.resumex"

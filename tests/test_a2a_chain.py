@@ -15,7 +15,7 @@ from gateway.config import GatewayConfig
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.run import GatewayRunner
 from gateway.session_identity import replace_source
-from plugins.platforms.a2a import chain, follower, protocol, tools
+from plugins.platforms.a2a import chain, follower, protocol, resume, tools
 from tests.plugins import test_a2a_background_wait as bw
 from tests.plugins.test_a2a_async_client import FakeCtx, FakePeer, _in_home, _start
 from tests.waiting import wait_until
@@ -68,9 +68,10 @@ def _dispatched(adapter, seen, n: int = 1):
     wait_until(lambda: len(seen) >= n, what="the task's turn to be dispatched")
     event = seen[n - 1]
     key = f"a2a-chain-session-{n}"
-    adapter._task_sessions[event.message_id] = key
-    ctx_id, _old, started = adapter._async_tasks[event.message_id]
-    adapter._async_tasks[event.message_id] = (ctx_id, key, started)
+    task_id = resume.task_of(event.message_id)  # a resumed turn has its own message id
+    adapter._task_sessions[task_id] = key
+    ctx_id, _old, started = adapter._async_tasks[task_id]
+    adapter._async_tasks[task_id] = (ctx_id, key, started)
     return event, key
 
 

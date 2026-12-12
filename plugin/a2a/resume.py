@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 _PARKED = "_a2a_parked_at_startup"  # set on an event whose first, parked end was seen
 
 INBOUND_DIR = "a2a_inbound"
+_TURN_SUFFIX = ".resume"
 SUSPENDED = "suspended"  # not an A2A state: resolves a task's Future when the stop leaves it to the next start
 NOTICE = ("[A2A task resumed: the gateway restarted while you were working on the request below. Your "
           "conversation history is intact. Check what you already did before repeating any action, then "
@@ -198,6 +199,20 @@ def _session_busy(adapter: Any, session_key: str) -> bool:
                                   or (callable(running) and running(session_key) is True))
 
 
+def turn_id(task_id: str, resumes: int) -> str:
+    """Message id of a resumed turn. The gateway admits a message id once: the resumed turn (the notice
+    and the request) under the task's own id would be refused as other content under an admitted id."""
+    return f"{task_id}{_TURN_SUFFIX}{resumes}"
+
+
+def task_of(message_id: Any) -> Any:
+    """The task id a turn's message id stands for (``turn_id``); any other value unchanged."""
+    if isinstance(message_id, str) and (cut := message_id.rfind(_TURN_SUFFIX)) > 0 \
+            and message_id[cut + len(_TURN_SUFFIX):].isdigit():
+        return message_id[:cut]
+    return message_id
+
+
 def parked_at_startup(adapter: Any, event: Any) -> bool:
     """The gateway parked ``event`` instead of running it: while its startup restore runs, an inbound
     message is queued and its processing ends at once with no reply; the gateway replays the same
@@ -268,7 +283,8 @@ def _restore_one(adapter: Any, path: Path, allowed: bool) -> str:
         logger.info("A2A: async task %s of context %s resumed after a gateway restart", task_id, context_id)
         _clear_gateway_resume(adapter, session_key)
         # The stored request is already the framed peer text (wrap_inbound): the notice stands outside it.
-        _, pending = adapter._dispatch(restored, NOTICE + "\n\n" + rec["text"], True, rec["hop"], persist=False)
+        _, pending = adapter._dispatch(restored, NOTICE + "\n\n" + rec["text"], True, rec["hop"], persist=False,
+                                       message_id=turn_id(task_id, rec["resumes"] + 1))
         if pending is None:
             path.unlink(missing_ok=True)
         return task_id if pending is not None else ""
