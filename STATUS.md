@@ -4,11 +4,11 @@ Built on hermes-agent `8a257b680e`. Installed as an override in every Hermes hom
 
 ## Unit tests
 
-`scripts/run_tests.sh tests/plugins/test_a2a_*.py` gives 26 files and 445 tests, all passing, on the base commit
-and on hermes-agent `28e99c8c` (2026-12-11).
+`scripts/run_tests.sh tests/plugins/test_a2a_*.py` gives 31 files and 612 tests, all passing, on the base commit,
+on hermes-agent `9c2fd4d5c0` and on `1ff481fcaa` (2026-12-12). The series is 45 patches.
 `python scripts/check`, the lint that hermes-agent's CI runs, passes on the patch series (25 checks). Two advisory
 notes remain, on the two places that start a plain thread (`ask.py`, `follower.py`).
-`bash scripts/test_a2a_override.sh` gives 45 checks, all passing.
+`bash scripts/test_a2a_override.sh` gives 45 checks and `python3 scripts/test_a2a_tasks.py` 30 tests, all passing.
 
 ## Live tests (2026-12-11, first version, before the review fixes below)
 
@@ -85,6 +85,43 @@ and a local agent profile as the peer.
 | The caller agent sends an allowed file | The peer received it and returned its sha256, which matched the local file. |
 | The caller agent sends the same file together with the root `.env` | The tool returned "is a protected Hermes or credential file (credential store) and cannot be sent to another agent; nothing was sent". No file was staged in `a2a_exchange/`, the peer received no request, and the caller's audit log has one line `file refused (credential store): <path>`. |
 
+## Agent management features (2026-12-12)
+
+- **Chained async calls.** An agent serving an async task may itself call a peer async (A calls B, B calls C).
+  B's task stays open until C's result has been delivered to B's session and B has answered; at most 3 hops,
+  deeper calls run blocking. The caller of B must be authorised for B's gateway (`A2A_ALLOWED_USERS` or
+  equivalent), otherwise the call runs blocking and says why.
+- **Resume after a gateway restart.** An async task interrupted by a gateway stop is recorded in
+  `a2a_inbound/` and run again once at the next start, with a notice that the gateway restarted. It fails as
+  interrupted when it was already resumed once, is older than 24 hours, or `resume_after_restart: false` is
+  set. Blocking tasks still fail at the stop.
+- **Cancel stops background processes.** `CancelTask` also stops the background processes the task's turns
+  started (not those of an earlier task of the same context).
+- **Async fan-out.** `a2a_orchestrate` with `wait=false` (or when every matched peer is async) sends to all
+  peers at once and delivers ONE combined result; mode `first` cancels the others once one has succeeded.
+- **Audit fields.** Audit lines carry the message id, the mode, the state, the context id and the event, so a
+  caller's line and the peer's lines of one task can be joined exactly. `scripts/a2a_tasks.py` uses them.
+
+Three review rounds; every finding that was reproduced has a test that fails without its fix.
+
+## Live tests of the agent management features (2026-12-12)
+
+Run on the operator's host after installing in the homes that already had the override. The requests were
+synthetic (arithmetic, `sleep`, a fixed word).
+
+| Test | Result |
+|---|---|
+| Chained async call: caller, a first agent, a second agent that runs `sleep 25` | The first agent's task stayed `working` while the second worked and completed with the second agent's answer 36 s after the request. |
+| Cancel with a background process | The task had started one background `sleep` and one in the foreground; after `CancelTask` the task was `canceled` and both processes were gone. |
+| Gateway restart during an async task | After the restart the task was resumed and completed with the right answer; no record was left in `a2a_inbound/`. |
+| Async fan-out (one peer matched the capability) | The call returned the group id at once; the combined result was injected into the caller's session when the peer finished. |
+| File guard regression | Sending the root `.env` was refused, nothing was sent, one `refused` audit line. |
+
+Bugs found live and fixed, each with a test: a successful chained task ended as failed on a gateway with a
+session authority (the result turn's reply was not recognised); a resumed turn was read as "ended without a
+reply" because the gateway queues inbound messages while it starts; the resumed turn reused the message id of
+the first turn, which the gateway refuses.
+
 ## Known limits
 
 - Remote peers (another host): no file transfer, and calls default to blocking.
@@ -92,8 +129,13 @@ and a local agent profile as the peer.
   place and send the copy; the content of a file is not scanned.
 - The file guard follows hermes-agent's own deny-lists, so every file under `~/.config` is refused, and a Hermes
   home placed under `/var/lib` or `/var/run` can send nothing.
-- An async call from inside an A2A task runs blocking; chained async calls are not supported.
-- Cancelling a task does not stop a background process the agent already started; the process's later reply is dropped.
+- A chained result turn that streams its reply, or ends with no reply, on a gateway with a session authority
+  is failed after 10 minutes.
+- A fan-out made from inside an A2A task runs blocking. The live fan-out test reached one peer only.
+- Cancelling a task does not stop processes handed to a subagent.
+- Resumed tasks are dispatched at start without pacing. A task received in the first seconds of a start is
+  held by the gateway until its startup restore ends; if the gateway drops it, the task fails as orphaned.
+- The installer needs a `python3` with PyYAML first on `PATH`; with another one it stops after the first home.
 - Cancelling a blocking task that is queued behind another one marks it cancelled, but its queued message may
   still run later; its reply is dropped.
 - The reply of a turn started by an older background process cannot be told apart from the reply of the running
