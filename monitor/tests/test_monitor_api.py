@@ -215,6 +215,29 @@ class MonitorApiTest(unittest.TestCase):
         self.assertEqual(second["rows"][0]["request"], "a new call")
         self.assertEqual(len(second["rows"]), 5)
 
+    def test_new_record_is_seen_on_the_next_request(self):
+        self.traffic()
+        before = self.get("/tasks")["summary"]["open"]
+        self.root.record("alpha", "fresh.json", {
+            "peer": "beta", "rpc_url": "http://127.0.0.1:1/", "task_id": "task-fresh", "context_id": "ctx-f",
+            "created_at": self.now - 2, "state": "TASK_STATE_WORKING"})
+        after = self.get("/tasks")["summary"]["open"]
+        self.assertEqual(len(after), len(before) + 1)
+
+    def test_a_long_delivered_answer_is_cut_in_the_events(self):
+        t = self.now - 300
+        self.root.audit("alpha", line(t, "outbound", "beta", "rpc-long", "long job"))
+        self.root.record("alpha", "long.delivered.json", {
+            "peer": "beta", "rpc_url": "http://127.0.0.1:1/", "task_id": "task-long", "context_id": "ctx-l",
+            "created_at": t + 0.1, "state": "TASK_STATE_WORKING", "delivered_at": t + 61,
+            "result": {"state": "TASK_STATE_COMPLETED", "text": "x" * 20000}})
+        rows = [r for r in self.get("/tasks")["rows"] if r["task_id"] == "task-long"]
+        self.assertEqual(len(rows), 1)
+        events = self.get("/task", key=rows[0]["key"])["events"]
+        delivered = [e for e in events if e["event"] == "delivered"]
+        self.assertEqual(len(delivered), 1)
+        self.assertLessEqual(len(delivered[0]["text"]), 520)
+
     def test_unchanged_files_are_not_parsed_again(self):
         self.traffic()
         self.get("/tasks")

@@ -190,7 +190,7 @@ mon_marker() { printf 'repo=%s\nrev=%s\ninstalled=%s\n' "$REPO" "$rev" "$(date -
 # with a2a_tasks.py next to the dashboard API that loads it.
 monitor_web() {
   local dst="$WEB_DST" tmp
-  if [[ -d "$dst" && ! -f "$dst/$MON_MARK" ]]; then
+  if [[ ( -e "$dst" || -L "$dst" ) && ! -f "$dst/$MON_MARK" ]]; then
     echo "SKIP $dst: exists and was not installed by this script" >&2; return 0
   fi
   # Called as `monitor_web || rc=1`, where set -e is off: check each step.
@@ -217,7 +217,7 @@ monitor_desktop() {
   if [[ -f "$dst/$APP_MARK" ]]; then
     echo "left alone $dst: managed by the Desktop app ($APP_MARK), which updates it from the package"; return 0
   fi
-  if [[ -d "$dst" && ! -f "$dst/$MON_MARK" ]]; then
+  if [[ ( -e "$dst" || -L "$dst" ) && ! -f "$dst/$MON_MARK" ]]; then
     echo "SKIP $dst: exists and was not installed by this script" >&2; return 0
   fi
   [[ -d "$dst" ]] || new=1

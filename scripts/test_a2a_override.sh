@@ -204,6 +204,17 @@ check "status: desktop app-managed" grep -qx "monitor desktop: $d managed by the
 run remove --root "$r" >/dev/null
 check "remove: app-managed desktop folder untouched" bash -c "grep -qx app '$d/plugin.js' && [[ -f '$d/.hermes-package.json' ]]"
 
+r="$(mkroot foreign $'plugins:\n  enabled:\n    - foo\n')"
+mkdir -p "$r/plugins/a2a-monitor" "$r/desktop-plugins/a2a-monitor"
+echo mine > "$r/plugins/a2a-monitor/keep"; echo mine > "$r/desktop-plugins/a2a-monitor/plugin.js"
+run install --root "$r" --monitor web >/dev/null; run install --root "$r" --monitor desktop >/dev/null
+check "a monitor folder not installed by this script is left alone (web)" bash -c "grep -qx mine '$r/plugins/a2a-monitor/keep' && [[ ! -e '$r/plugins/a2a-monitor/$MM' && ! -e '$r/plugins/a2a-monitor/dashboard' ]]"
+check "a monitor folder not installed by this script is left alone (desktop)" bash -c "grep -qx mine '$r/desktop-plugins/a2a-monitor/plugin.js' && [[ ! -e '$r/desktop-plugins/a2a-monitor/$MM' ]]"
+r="$(mkroot foreignfile $'plugins:\n  enabled:\n    - foo\n')"
+mkdir -p "$r/plugins" "$r/desktop-plugins"; echo mine > "$r/plugins/a2a-monitor"; ln -s /nonexistent-target "$r/desktop-plugins/a2a-monitor"
+run install --root "$r" --monitor web >/dev/null; run install --root "$r" --monitor desktop >/dev/null
+check "a file or dangling link in the monitor's place is left alone" bash -c "[[ -f '$r/plugins/a2a-monitor' && -L '$r/desktop-plugins/a2a-monitor' ]] && grep -qx mine '$r/plugins/a2a-monitor'"
+
 r="$(mkroot monboth $'plugins:\n  enabled:\n    - foo\n')"
 mkdir -p "$r/profiles/p1"; printf 'plugins:\n  enabled:\n    - bar\n' > "$r/profiles/p1/config.yaml"
 out="$(run install --root "$r" --all --monitor both)"

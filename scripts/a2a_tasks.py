@@ -637,6 +637,9 @@ def build_rows(data: Data, found: Optional[list] = None) -> list[dict]:
     return rows
 
 
+EVENT_TEXT_LIMIT = 500  # as the audit summaries: a delivered record holds the peer's whole answer
+
+
 def task_events(req: Optional[Request], s: Optional[Served], rec: Optional[Record], data: Data) -> list[dict]:
     """The lines and records a task is made of, oldest first: the caller's request (or refused file)
     and outcome, the peer's request (or refusal) and reply, its resume and chain lines, the caller's
@@ -648,7 +651,7 @@ def task_events(req: Optional[Request], s: Optional[Served], rec: Optional[Recor
         events.append({"ts": round(ts, 3),
                        "time": datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds"),
                        "event": event, "side": side, "profile": clean(profile, 64) if profile is not None else None,
-                       "state": state or None, "text": clean(text)})
+                       "state": state or None, "text": clean(text, EVENT_TEXT_LIMIT)})
 
     out = req.outcome if req else None
     if req is not None:
