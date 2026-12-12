@@ -365,6 +365,16 @@ writes nothing and calls no gateway. The installer will set it up. By hand, the 
 run `hermes plugins enable a2a-monitor` and restart the dashboard. Tests:
 `~/.hermes/hermes-agent/venv/bin/python -m pytest monitor/tests -q -p no:cacheprovider`.
 
+The same package also carries the page for the native Hermes Desktop app: `monitor/a2a-monitor/desktop/plugin.js`
+adds an **A2A** entry to the sidebar with the same summary, agent map, task table, filters and detail panel,
+polling the same two read-only routes through `ctx.rest` every 2 seconds while the page is on screen. Nothing
+extra has to be installed: when the package is in `~/.hermes/plugins/a2a-monitor/` on the machine where the
+desktop app runs, the app copies `desktop/plugin.js` into `~/.hermes/desktop-plugins/a2a-monitor/` by itself
+(on start, on an install or update through the app, or on **Rescan** in the Plugins page) and loads it. Like
+every desktop half it starts disabled: switch it on in the app's Plugins page. Against a remote backend the
+app cannot see that machine's `~/.hermes/plugins`; there, install the desktop half from Git with the Desktop
+target, as the app's Plugins page offers.
+
 ## Tests
 
 ```bash
