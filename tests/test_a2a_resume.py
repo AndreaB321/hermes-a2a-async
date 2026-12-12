@@ -759,3 +759,31 @@ def test_the_private_gateway_names_resume_relies_on_still_exist():
     assert callable(getattr(GatewayRunner, "_is_session_running", None))
     assert "self.session_store = SessionStore(" in inspect.getsource(GatewayRunner._init_session_store)
     assert callable(getattr(SessionStore, "clear_resume_pending", None))
+
+
+def test_a_turn_the_gateway_parked_at_startup_does_not_fail_the_task(monkeypatch):
+    """While its startup restore runs, the gateway queues an inbound message: its processing ends at
+    once with no reply and the same event is replayed later. Only the replayed turn's end counts."""
+    adapter, _port, url, seen = _gateway(monkeypatch)
+
+    def flow():
+        task = bw._send(url, "write the report")
+        wait_until(lambda: seen, what="the task's turn")
+        event = seen[0]
+        adapter.gateway_runner = SimpleNamespace(_startup_restore_queue=[event], _draining=False)
+        bw._on_loop(adapter, adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS))
+        parked = bw._get_task(url, task["id"])["status"]["state"]
+        adapter.gateway_runner._startup_restore_queue.clear()
+        event._hermes_startup_restore_replay = True  # as _drain_startup_restore_queue marks it
+        bw._on_loop(adapter, adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS))
+        return parked, bw._get_task(url, task["id"])["status"]["state"]
+
+    assert bw._live(adapter, flow) == (protocol.STATE_WORKING, protocol.STATE_FAILED)
+
+
+def test_the_gateway_startup_queue_names_still_exist():
+    """``resume.parked_at_startup`` reads these through ``getattr``; a rename would fail every task
+    resumed or received while the gateway starts."""
+    from gateway import run_startup
+    source = inspect.getsource(run_startup)
+    assert "self._startup_restore_queue" in source and "event._hermes_startup_restore_replay = True" in source

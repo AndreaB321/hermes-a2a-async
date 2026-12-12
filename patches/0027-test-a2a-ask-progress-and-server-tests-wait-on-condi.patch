@@ -1,7 +1,7 @@
 From 0bece55dc891ec63c519f2d0f27b0113d7992dc0 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 22:18:37 +0000
-Subject: [PATCH 27/43] test(a2a): ask, progress and server tests wait on
+Subject: [PATCH 27/44] test(a2a): ask, progress and server tests wait on
  conditions; plugin test file back under the length cap
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

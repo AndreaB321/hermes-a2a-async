@@ -1,7 +1,7 @@
 From 807ee3017a2a4f6ede8745d5054daaf8f32737a5 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 01:46:49 +0000
-Subject: [PATCH 43/43] fix(a2a): a chained result's turn is recognised on the
+Subject: [PATCH 43/44] fix(a2a): a chained result's turn is recognised on the
  session-authority lane, so its reply completes the task
 
 Under a session authority (every production gateway) an injected result's turn

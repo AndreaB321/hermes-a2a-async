@@ -1651,6 +1651,8 @@ class A2AAdapter(BasePlatformAdapter):
         """Resolve the task future when processing ends without a reply send (failures,
         cancellations, empty runs, or a reply the gateway already streamed to the user) so the
         HTTP thread returns promptly."""
+        if resume.parked_at_startup(self, event):
+            return  # queued by the gateway's startup restore: the turn runs when the gateway replays it
         task_id = str(getattr(event, "message_id", "") or "")
         _streamed = getattr(event, "_streamed_final_response", "")
         _streamed = _streamed if isinstance(_streamed, str) else ""

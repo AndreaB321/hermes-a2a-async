@@ -1,7 +1,7 @@
 From 9a812fb8389a36cf1fb40f8b9d55a6b686a470e7 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:03:05 +0000
-Subject: [PATCH 09/43] fix(a2a): keep delivered async results, frame peer
+Subject: [PATCH 09/44] fix(a2a): keep delivered async results, frame peer
  text, give up on lost peers
 
 - An accepted injection only means the turn was scheduled: the pending

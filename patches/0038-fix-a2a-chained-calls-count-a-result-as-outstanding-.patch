@@ -1,7 +1,7 @@
 From 0c388b88f89d0dacb06fa6b48e7ea01d905eface Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 00:52:46 +0000
-Subject: [PATCH 38/43] fix(a2a): chained calls count a result as outstanding
+Subject: [PATCH 38/44] fix(a2a): chained calls count a result as outstanding
  until its turn ends; failed result turns fail the task
 
 - A result injected into the inbound task's session stays outstanding until

@@ -39,6 +39,7 @@ from hermes_constants import get_hermes_home, mkdir_under_hermes_home
 from . import follower, protocol, security
 
 logger = logging.getLogger(__name__)
+_PARKED = "_a2a_parked_at_startup"  # set on an event whose first, parked end was seen
 
 INBOUND_DIR = "a2a_inbound"
 SUSPENDED = "suspended"  # not an A2A state: resolves a task's Future when the stop leaves it to the next start
@@ -195,6 +196,21 @@ def _session_busy(adapter: Any, session_key: str) -> bool:
     running = getattr(getattr(adapter, "gateway_runner", None), "_is_session_running", None)
     return bool(session_key) and (adapter._session_running(session_key)
                                   or (callable(running) and running(session_key) is True))
+
+
+def parked_at_startup(adapter: Any, event: Any) -> bool:
+    """The gateway parked ``event`` instead of running it: while its startup restore runs, an inbound
+    message is queued and its processing ends at once with no reply; the gateway replays the same
+    event later. That first end is not the end of the task's turn. True once per event."""
+    queue = getattr(getattr(adapter, "gateway_runner", None), "_startup_restore_queue", None)
+    queued = isinstance(queue, list) and any(e is event for e in queue)
+    if not (queued or getattr(event, "_hermes_startup_restore_replay", False)) or getattr(event, _PARKED, False):
+        return False
+    try:
+        setattr(event, _PARKED, True)
+    except AttributeError:
+        return False
+    return True
 
 
 def _clear_gateway_resume(adapter: Any, session_key: str) -> None:

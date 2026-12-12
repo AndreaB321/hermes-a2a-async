@@ -1,7 +1,7 @@
 From aa431e84bda4b09423d4d7e04d13e1cbf9fcddc9 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:06:10 +0000
-Subject: [PATCH 10/43] fix(a2a): cancel stops blocking turns, async refused
+Subject: [PATCH 10/44] fix(a2a): cancel stops blocking turns, async refused
  beside blocking, no files for remote callers, progress per profile
 
 - cancel of a blocking task stops its turn via _task_sessions (_stop_turn takes context_id, session_key)

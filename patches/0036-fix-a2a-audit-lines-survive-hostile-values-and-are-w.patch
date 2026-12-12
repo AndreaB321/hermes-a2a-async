@@ -1,7 +1,7 @@
 From dd5928bdea08698cf7dda274b69e4f1d2ac87716 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 00:44:20 +0000
-Subject: [PATCH 36/43] fix(a2a): audit lines survive hostile values and are
+Subject: [PATCH 36/44] fix(a2a): audit lines survive hostile values and are
  written once per call on every path
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

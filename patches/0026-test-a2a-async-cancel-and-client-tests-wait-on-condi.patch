@@ -1,7 +1,7 @@
 From e6183dea4121573d952c1570a0ec6395c74de2a9 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 22:17:48 +0000
-Subject: [PATCH 26/43] test(a2a): async, cancel and client tests wait on
+Subject: [PATCH 26/44] test(a2a): async, cancel and client tests wait on
  conditions instead of the clock
 
 The fake agent of test_a2a_async._adapter replies when the test sets a
