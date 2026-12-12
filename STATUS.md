@@ -4,8 +4,8 @@ Built on hermes-agent `8a257b680e`. Installed as an override in every Hermes hom
 
 ## Unit tests
 
-`scripts/run_tests.sh tests/plugins/test_a2a_*.py` gives 40 files and 682 tests, all passing, on the base commit
-and on hermes-agent `9c2fd4d5c0` (2026-12-12). The series is 68 patches.
+`scripts/run_tests.sh tests/plugins/test_a2a_*.py` gives 40 files and 683 tests, all passing, on the base commit
+and on hermes-agent `9c2fd4d5c0` (2026-12-12). The series is 69 patches.
 `python scripts/check`, the lint that hermes-agent's CI runs, passes on the patch series (25 checks). Two advisory
 notes remain, on the two places that start a plain thread (`ask.py`, `follower.py`).
 `bash scripts/test_a2a_override.sh` gives 98 checks, `python3 scripts/test_a2a_tasks.py` 33 tests and
@@ -154,7 +154,8 @@ tests that fail without it:
 - **Follower.** A pending task expires after `async_max_age` (default 24 hours) and is delivered as lost. The
   tick no longer sends GetTask for a task whose stream is alive, polls the others together with a 10 s timeout
   and still checks every tick that the peer is configured. The resubscribe backoff starts again after a stream
-  that stayed open.
+  that stayed open. A chained result that arrives while the caller's turn still runs is retried after
+  0.25 s (doubling), not at the next 30 s tick: measured live, a chained async call took 20 to 24 s before this.
 - **Server.** Listen backlog 128 (it was 5: 300 simultaneous connections left 44 waiting over a second).
   Status queries have their own rate-limit bucket. A push is sent off the reply's thread; a resumed task keeps
   its push config; one terminal state wins when CancelTask races the final reply.

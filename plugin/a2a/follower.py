@@ -60,6 +60,7 @@ MAX_ATTEMPTS = 20  # refused injections before a record is set aside as .failed
 MAX_PENDING = 50  # undelivered records a follower tracks; a2a_call runs blocking beyond that
 _STREAM_READ_TIMEOUT = 90.0  # a Hermes peer sends a keepalive every 5 s
 _TICK_POLL_TIMEOUT = 10  # seconds of a tick's GetTask (the follow thread's own fallback poll allows 30)
+_BUSY_RETRY = 0.25  # first prompt retry of a result held back by a running turn; doubles up to the tick interval
 _TICK_WORKERS = 8  # GetTask polls one tick runs at once
 _LOST = "lost"
 _STATE_AUTH_REQUIRED = "TASK_STATE_AUTH_REQUIRED"  # v1.0; v0.3 spells it ``auth-required``
@@ -438,6 +439,8 @@ class ResultFollower:
         self._delivered: set[str] = set()  # keys whose injection was accepted (or set aside)
         self._in_flight: dict[str, float] = {}  # inbound task id -> injection time of its result turn not ended yet
         self._lapsed: set[str] = set()  # inbound task ids whose result turn's end was never seen (RESULT_TURN_TIMEOUT)
+        self._busy_retry: set[str] = set()  # keys with a live prompt-retry thread (``_retry_busy``)
+        self._busy_hit: set[str] = set()  # keys whose last delivery was held back by a running turn
         self._stop = threading.Event()
         self.running = False
         self._last_cleanup = time.time()  # the adapter's connect() ran one
@@ -998,7 +1001,8 @@ class ResultFollower:
             if (gate := chain.delivery_gate(self, rec, allowed)) != chain.OPEN:
                 if gate != chain.BUSY:
                     return gate
-                self._write(rec)  # the inbound session runs (or is about to run) a turn: the next tick retries
+                self._write(rec)  # the inbound session runs (or is about to run) a turn: retried soon, then by the tick
+                self._retry_busy(rec)
                 return False
         if self._inject(rec, format_result(rec)):
             # Accepted only means scheduled: keep the result as a tombstone, never re-delivered. The
@@ -1033,6 +1037,40 @@ class ResultFollower:
                            tid, rec["attempts"])
             self._write(rec)
         return False
+
+    def _retry_busy(self, rec: dict) -> None:
+        """Under the lock: the result of ``rec`` is kept but its inbound session runs a turn. Without this
+        it would wait for the next tick (up to ``poll_interval``) although that turn usually ends within
+        a second or two: one thread per record retries after ``_BUSY_RETRY``, doubling, and leaves the
+        record to the tick once the delay reaches the tick interval."""
+        key = _key(rec)
+        self._busy_hit.add(key)
+        if not self.running or key in self._busy_retry:
+            return
+        self._busy_retry.add(key)
+        self._run_thread(lambda: self._busy_loop(rec), "a2a-busy-retry")
+
+    def _busy_loop(self, rec: dict) -> None:
+        key, delay = _key(rec), _BUSY_RETRY
+        try:
+            while delay < self.poll_interval and not self._stop.wait(delay):
+                with self._lock:
+                    if self._stale(rec) or not isinstance(result := rec.get("result"), dict):
+                        return
+                    self._busy_hit.discard(key)
+                if self._deliver(rec, result["state"], result.get("text", "")):
+                    return
+                with self._lock:
+                    if key not in self._busy_hit:  # retired, or refused for another reason: the tick's to retry
+                        return
+                delay *= 2
+        except Exception:
+            logger.warning("A2A: prompt retry of task %s failed; the tick retries it", rec.get("task_id"),
+                           exc_info=True)
+        finally:
+            with self._lock:
+                self._busy_retry.discard(key)
+                self._busy_hit.discard(key)
 
     # ── fan-out groups ───────────────────────────────────────────────────────
     def _deliver_member(self, rec: dict, state: str, text: str) -> bool:

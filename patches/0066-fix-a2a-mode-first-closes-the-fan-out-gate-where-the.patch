@@ -1,7 +1,7 @@
 From d64182c2270a0a1be5b5fc0c6c3dbe5b0c3786fc Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:51:38 +0000
-Subject: [PATCH 66/68] fix(a2a): mode first closes the fan-out gate where the
+Subject: [PATCH 66/69] fix(a2a): mode first closes the fan-out gate where the
  first success is recorded
 
 In a blocking a2a_orchestrate in mode first, the tool's thread closed the

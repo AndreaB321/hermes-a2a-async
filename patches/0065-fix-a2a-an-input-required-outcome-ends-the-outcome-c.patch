@@ -1,7 +1,7 @@
 From 01953c4cf669a02baabc0be74b66efa15b90edde Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:50:17 +0000
-Subject: [PATCH 65/68] fix(a2a): an input-required outcome ends the outcome
+Subject: [PATCH 65/69] fix(a2a): an input-required outcome ends the outcome
  claim
 
 Recording a reply claims the task's outcome (claim_outcome) and nothing

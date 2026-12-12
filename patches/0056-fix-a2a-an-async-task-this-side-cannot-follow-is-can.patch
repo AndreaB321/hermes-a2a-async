@@ -1,7 +1,7 @@
 From efe0127cf6bae4c8d57fd5796278a35ea86d94ba Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:25:21 +0000
-Subject: [PATCH 56/68] fix(a2a): an async task this side cannot follow is
+Subject: [PATCH 56/69] fix(a2a): an async task this side cannot follow is
  cancelled, not left running
 
 A returnImmediately reply whose status is not an object raised AttributeError out of

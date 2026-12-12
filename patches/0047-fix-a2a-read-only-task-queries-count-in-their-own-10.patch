@@ -1,7 +1,7 @@
 From 9226ceff290b0a880e289e0e63ea01555fcb69f1 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:08:53 +0000
-Subject: [PATCH 47/68] fix(a2a): read-only task queries count in their own,
+Subject: [PATCH 47/69] fix(a2a): read-only task queries count in their own,
  10x larger rate-limit bucket
 
 A caller's GetTask polls and SubscribeToTask reconnects no longer use up the

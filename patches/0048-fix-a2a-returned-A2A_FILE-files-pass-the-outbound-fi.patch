@@ -1,7 +1,7 @@
 From 7dd44efe697eea76a39342915a2d712a9e3ba140 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:14:38 +0000
-Subject: [PATCH 48/68] fix(a2a): returned [A2A_FILE] files pass the outbound
+Subject: [PATCH 48/69] fix(a2a): returned [A2A_FILE] files pass the outbound
  file guard
 
 A peer agent could hard-link a credential file (a profile's .env) into

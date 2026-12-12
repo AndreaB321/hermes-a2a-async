@@ -1,7 +1,7 @@
 From 0b08016f5f34792eca40c0f2ae4e4580d01585d1 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:30:25 +0000
-Subject: [PATCH 58/68] fix(a2a): abandoned mode-first fan-out calls run on
+Subject: [PATCH 58/69] fix(a2a): abandoned mode-first fan-out calls run on
  daemon threads
 
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>

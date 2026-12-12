@@ -1,7 +1,7 @@
 From 41cb64f935715d29544c73b3efaeab855c62f97b Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:15:05 +0000
-Subject: [PATCH 49/68] fix(a2a): a force reload of the plugin keeps async
+Subject: [PATCH 49/69] fix(a2a): a force reload of the plugin keeps async
  calls on the running follower
 
 The gateway's reload-plugins evicts the plugin's modules and executes them again, so

@@ -1,7 +1,7 @@
 From 3682178e2bf93bc740fffb56de5772295cb91081 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 21:06:25 +0000
-Subject: [PATCH 68/68] fix(a2a): readers of a conversation log hold a shared
+Subject: [PATCH 68/69] fix(a2a): readers of a conversation log hold a shared
  lock; one clean-up at a time per profile
 
 The clean-up cuts an idle log in place under the exclusive lock. A
