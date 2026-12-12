@@ -44,6 +44,94 @@ same host.
 
 Full design: `plugin/a2a/README.md` and `plugin/a2a/DESIGN.md`.
 
+## How it works
+
+The parts involved in an async call between two agents on the same host. Solid arrows are requests, dotted
+arrows are what comes back.
+
+```mermaid
+flowchart LR
+    user([User])
+
+    subgraph caller["Gateway of the calling agent (A)"]
+        direction TB
+        chat["Chat session of A"]
+        tools["Tools: a2a_call, a2a_orchestrate,<br/>a2a_task_get / list / cancel, a2a_ask"]
+        guard["File guard"]
+        pending[("a2a_pending/<br/>tasks waiting for a result")]
+        follower["Result follower"]
+    end
+
+    exchange[("a2a_exchange/<br/>files in transit, same host only")]
+
+    subgraph peer["Gateway of the peer agent (B)"]
+        direction TB
+        adapter["A2A adapter (HTTP endpoint)"]
+        store[("Task store")]
+        inbound[("a2a_inbound/<br/>tasks to resume after a restart")]
+        session["Session of B: the agent's turns"]
+        procs["Background processes of the task"]
+    end
+
+    user --> chat
+    chat --> tools
+    tools -- "SendMessage, returnImmediately" --> adapter
+    tools --> guard
+    guard -- "copies allowed files" --> exchange
+    exchange --> adapter
+    tools -- "saves the task id" --> pending
+    adapter --> store
+    adapter --> inbound
+    adapter -- "request as a message" --> session
+    session --> procs
+    session -. "final reply" .-> adapter
+    follower -- "SubscribeToTask stream,<br/>GetTask every 30 s" --> adapter
+    adapter -. "state, progress, result" .-> follower
+    pending --- follower
+    follower -. "injects [A2A result]<br/>as a new message" .-> chat
+```
+
+Both gateways also write one line per event to `a2a_audit.jsonl` in their profile home; `scripts/a2a_tasks.py`
+reads those files and `a2a_pending/` of every profile to show all tasks in one table.
+
+The same call over time, with the optional second hop of a chained call:
+
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant A as Agent A (caller)
+    participant F as Result follower of A
+    participant B as Agent B (peer)
+    participant C as Agent C (optional)
+
+    U->>A: request
+    A->>B: SendMessage (returnImmediately)
+    B-->>A: task id, state WORKING
+    A-->>U: "in progress", the turn ends
+    Note over U,A: the chat with A is free again
+    F->>B: SubscribeToTask (stream), GetTask every 30 s
+
+    opt chained call, at most 3 hops
+        B->>C: SendMessage (returnImmediately)
+        Note over B: the task of B stays open
+        C-->>B: result, injected into the session of B
+    end
+
+    B-->>F: state COMPLETED and the result
+    F->>A: injects "[A2A result]" as a new message
+    A-->>U: reports the result
+```
+
+What changes this path:
+
+- **Cancel.** `a2a_task_cancel` from A stops the running turn of B and the background processes that task
+  started. The task ends as canceled.
+- **Gateway restart on B.** The task was recorded in `a2a_inbound/` when it started, so B runs it again once
+  at the next start. The follower of A reads `a2a_pending/` again after its own restart and keeps waiting.
+- **Fan-out.** `a2a_orchestrate` does the first steps towards several peers at once and the follower
+  delivers one combined result.
+- **Blocking call.** With `wait=true` there is no follower: A waits for the reply of B inside the same turn.
+
 ## Kanban and A2A compared
 
 The same kind of request (a read-only status check, delegated by a caller agent to a peer agent on the same
