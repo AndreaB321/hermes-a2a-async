@@ -8,7 +8,7 @@ Built on hermes-agent `8a257b680e`. Installed as an override in every Hermes hom
 and on hermes-agent `28e99c8c` (2026-12-11).
 `python scripts/check`, the lint that hermes-agent's CI runs, passes on the patch series (25 checks). Two advisory
 notes remain, on the two places that start a plain thread (`ask.py`, `follower.py`).
-`bash scripts/test_a2a_override.sh` gives 35 checks, all passing.
+`bash scripts/test_a2a_override.sh` gives 45 checks, all passing.
 
 ## Live tests (2026-12-11, first version, before the review fixes below)
 
