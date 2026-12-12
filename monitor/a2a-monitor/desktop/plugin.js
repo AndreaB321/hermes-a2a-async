@@ -620,7 +620,7 @@ export function A2AMonitorPage(props) {
       h(
         'div',
         { style: S.muted },
-        data ? 'Profiles under ' + data.root + ' · updated ' + fmtTime(data.generated_ts) : 'Calls between the agent profiles of this host'
+        data ? data.root + ' ·\u00a0' + fmtTime(data.generated_ts) : 'Calls between the agent profiles of this host'
       )
     ),
     data
