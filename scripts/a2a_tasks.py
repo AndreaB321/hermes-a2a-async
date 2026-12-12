@@ -50,48 +50,73 @@ OK_STATES = frozenset({"completed", "working", "submitted", "open", "replied", "
 
 EPILOG = """\
 How the rows are built:
-  The caller's audit line of a request (direction outbound, its JSON-RPC id) and the
-  peer's audit lines of the task it served (inbound + outbound reply, the peer's task id)
-  carry different ids. They are joined only when the request text is identical and the
-  peer's line follows the caller's within 30 s, with exactly one candidate on each side
-  (link "text+time"). A pending or delivered record carries the peer's task id and is
-  joined to the peer's lines by that id (link "task_id"), or else to the caller's request
-  to the same peer written up to 30 s before it, again only when unique (link "peer+time").
-  Lines that cannot be joined stay separate rows.
+  The plugin's audit lines name their event (request, outcome, reply, refused, resume,
+  chain) and carry the ids that join them exactly:
+  - the caller's request line and the peer's request line of the same message carry the
+    same A2A message id (link "message_id"); when two lines of the peer share it, the one
+    whose logged caller is the calling profile is taken;
+  - the caller's outcome line names its request's JSON-RPC id (link "rpc_id") and the
+    peer's task id, which joins the peer's lines and the caller's pending or delivered
+    record (link "task_id");
+  - the peer's reply, resume and chain lines carry the peer's task id.
+  Lines written by older versions of the plugin carry none of these fields. For those
+  only, a caller's request and a peer's inbound line are joined when the request text is
+  identical and the peer's line follows within 30 s, with exactly one candidate on each
+  side (link "text+time"), and a record is joined to the caller's request to the same peer
+  written up to 30 s before it, again only when unique (link "peer+time"). A record is
+  joined to the peer's lines by the peer's task id in every case (link "task_id").
+  Lines that cannot be joined stay separate rows. Chain lines never make a row.
 
 Columns:
   CALLER  the profile that sent the request; when only the serving side is on record,
           the name the serving gateway logged for its caller.
   PEER    the peer name the caller used; when only the serving side is on record, the
-          profile whose audit log holds the line (a gateway serving several agents logs
-          all their tasks in its own home: the line does not name the agent addressed).
-  MODE    async when a pending or delivered record exists; "-" otherwise (the audit
-          lines do not say whether a call was blocking).
-  DURATION  request to the peer's reply line, or, for an async task seen only by its
-          caller, to the delivery of its result.
+          agent the request addressed (logged by newer versions), else the profile whose
+          audit log holds the line.
+  MODE    async or blocking as the request line logged it; for older lines, async when a
+          pending or delivered record exists, "-" otherwise.
+  STATE   see below; "*" marks a task resumed after a gateway restart.
+  DURATION  request to the peer's reply line; for an async task seen only by its caller,
+          to the delivery of its result; for a call whose end only the caller's outcome
+          line records (a blocking call to a peer on another host, an error), to that line.
+  Under a row: "error:" the reply, error or reason of a state that is not ok; "note:" a
+  chain line of the task that failed or canceled it.
 
-States (plugin names where a record gives them, derived otherwise):
+States (plugin names where a line or record gives them, derived otherwise), first match:
+  completed, failed, canceled, rejected, input-required, ...
+                 the final state on the peer's reply line.
+  rejected       the peer refused the message before a task ran (its reason is the error).
+  failed         the task was not resumed after a gateway restart and no reply was logged.
   open           the caller's a2a_pending/ record exists, the result is not delivered yet.
   completed, failed, canceled, rejected, input-required, lost, unknown, ...
                  the state stored in a delivered record (*.delivered.json).
   undelivered    a record set aside after its result was refused for injection (*.json.failed).
-  failed         also: the peer's reply line is one of the plugin's own failure texts.
+  failed         the caller's outcome line is an error (the error text is shown).
+  refused        the caller's outcome line refused the reply's task id (the reason is shown).
+  working, completed, ...  the peer's state as the caller's outcome line returned it.
+  unknown        a state string the script does not know.
+  Only for lines without a state, written by older versions:
+  failed         the peer's reply line is one of the plugin's own failure texts.
   replied        the peer logged a reply; the audit line does not record the final state.
   no-reply       the peer logged the request but no reply line (still running, or ended
                  without one, for instance by a restart).
-  sent           only the caller's request line exists: the caller side logs no outcome,
-                 and no line of the peer on this host matches it.
-  refused        the caller's file guard refused a file; nothing was sent.
+  sent           only the caller's request line exists, and no line of the peer on this
+                 host matches it.
+  refused        also: the caller's file guard refused a file; nothing was sent.
   --problems selects every state except completed, working, submitted, open, replied, sent.
 
 The open list in the footer shows every a2a_pending/ record of the selected callers and
 peers, whatever --since, --state and --limit say. Peer-controlled text is shown without
 control characters or terminal escape sequences."""
 
+MODES = ("async", "blocking")
+KNOWN_EVENTS = frozenset({"request", "outcome", "reply", "refused", "resume", "chain"})
+
 
 @dataclass(eq=False)
 class Served:
-    """The serving side of a task: the inbound line and, if any, its reply line (same home, task id)."""
+    """The serving side of a task: the inbound line and, if any, its reply line (same home, task id).
+    ``new``: the inbound line names its event (written by a version that logs the join fields)."""
     home: str
     caller: str
     task_id: str
@@ -101,6 +126,26 @@ class Served:
     reply: str = ""
     request: Optional["Request"] = None
     record: Optional["Record"] = None
+    new: bool = False
+    message_id: str = ""
+    mode: str = ""
+    context_id: str = ""
+    agent: str = ""
+    reply_state: str = ""
+    rejected: bool = False  # the message was refused before a task ran: ``text`` is the reason
+
+
+@dataclass(eq=False)
+class Outcome:
+    """A caller's outcome line: the peer's task id and state, or ``error`` / ``refused``."""
+    home: str
+    rpc_id: str
+    task_id: str
+    ts: float
+    state: str
+    text: str
+    mode: str
+    context_id: str
 
 
 @dataclass(eq=False)
@@ -114,6 +159,11 @@ class Request:
     served: Optional[Served] = None
     record: Optional["Record"] = None
     link: list = field(default_factory=list)
+    new: bool = False
+    message_id: str = ""
+    mode: str = ""
+    context_id: str = ""
+    outcome: Optional[Outcome] = None
 
 
 @dataclass(eq=False)
@@ -183,6 +233,9 @@ class Data:
         self.requests: list[Request] = []
         self.refused: list[tuple[str, str, float, str]] = []  # home, peer, ts, text
         self.records: list[Record] = []
+        # The peer's task id -> (ts, state, summary) of its resume lines and of its chain lines.
+        self.resumes: dict[str, list[tuple[float, str, str]]] = defaultdict(list)
+        self.chains: dict[str, list[tuple[float, str, str]]] = defaultdict(list)
         self.skipped: Counter = Counter()
         self.homes = 0
 
@@ -208,11 +261,21 @@ def homes_of(root: Path, data: Data) -> list[tuple[str, Path]]:
     return homes
 
 
+def _str(rec: dict, key: str) -> str:
+    """An optional field of an audit line: its value when a string, else empty."""
+    value = rec.get(key)
+    return value if isinstance(value, str) else ""
+
+
 def read_audit(home: str, path: Path, data: Data) -> None:
-    """One pass over a home's audit log. An outbound line whose task id an inbound line of the same
-    home carries is that task's reply; any other outbound line with a task id is a request."""
+    """One pass over a home's audit log. A line naming its ``event`` is placed by it. For a line
+    without one (older versions): an outbound line whose task id an inbound line of the same home
+    carries is that task's reply; any other outbound line with a task id is a request."""
     inbound: dict[str, Served] = {}
     outbound: list[tuple[float, str, str, str]] = []
+    replies: list[tuple[float, str, str, str]] = []
+    requests: list[Request] = []
+    outcomes: dict[str, Outcome] = {}
     try:
         with path.open(encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -229,7 +292,38 @@ def read_audit(home: str, path: Path, data: Data) -> None:
                     data.skipped["malformed line"] += 1
                     continue
                 direction, peer, tid, summary = rec["direction"], rec["peer"], rec["task_id"], rec.get("summary", "")
-                if direction == "inbound" and tid:
+                event = _str(rec, "event")
+                if event and direction in ("inbound", "outbound"):
+                    key = (event, direction)
+                    if key == ("request", "outbound") and tid:
+                        requests.append(Request(home, peer, tid, ts, summary, new=True,
+                                                message_id=_str(rec, "message_id"), mode=_str(rec, "mode"),
+                                                context_id=_str(rec, "context_id")))
+                    elif key == ("outcome", "outbound") and _str(rec, "rpc_id"):
+                        rpc_id = _str(rec, "rpc_id")
+                        if rpc_id in outcomes:
+                            data.skipped["duplicate line"] += 1
+                            continue
+                        outcomes[rpc_id] = Outcome(home, rpc_id, tid, ts, _str(rec, "state"), summary,
+                                                   _str(rec, "mode"), _str(rec, "context_id"))
+                    elif key in (("request", "inbound"), ("refused", "inbound")) and tid:
+                        if tid in inbound:
+                            data.skipped["duplicate line"] += 1
+                            continue
+                        inbound[tid] = Served(home, peer, tid, ts, summary, new=True,
+                                              message_id=_str(rec, "message_id"), mode=_str(rec, "mode"),
+                                              context_id=_str(rec, "context_id"), agent=_str(rec, "agent"),
+                                              rejected=event == "refused")
+                    elif key == ("reply", "outbound") and tid:
+                        replies.append((ts, tid, summary, _str(rec, "state")))
+                    elif key == ("refused", "outbound"):
+                        data.refused.append((home, peer, ts, summary))
+                    elif event in ("resume", "chain") and tid:
+                        (data.resumes if event == "resume" else data.chains)[tid].append(
+                            (ts, _str(rec, "state"), summary))
+                    else:
+                        data.skipped["malformed line" if event in KNOWN_EVENTS else "unknown event"] += 1
+                elif direction == "inbound" and tid:
                     if tid in inbound:
                         data.skipped["duplicate line"] += 1
                         continue
@@ -245,6 +339,14 @@ def read_audit(home: str, path: Path, data: Data) -> None:
         return
     except OSError:
         data.skipped["unreadable file"] += 1
+    for ts, tid, summary, state in replies:
+        served = inbound.get(tid)
+        if served is None:
+            data.skipped["unmatched line"] += 1
+        elif served.reply_ts is None:
+            served.reply_ts, served.reply, served.reply_state = ts, summary, state
+        else:
+            data.skipped["duplicate line"] += 1
     for ts, peer, tid, summary in outbound:
         served = inbound.get(tid)
         if served is None:
@@ -253,6 +355,11 @@ def read_audit(home: str, path: Path, data: Data) -> None:
             served.reply_ts, served.reply = ts, summary
         else:
             data.skipped["duplicate line"] += 1
+    for req in requests:
+        req.outcome = outcomes.pop(req.rpc_id, None)
+    data.requests.extend(requests)
+    if outcomes:  # an outcome line without its request line
+        data.skipped["unmatched line"] += len(outcomes)
     data.served.extend(inbound.values())
 
 
@@ -329,22 +436,61 @@ def _unique_pairs(lefts, rights, key_l, key_r, ts_l, ts_r, window):
     return [(left, right) for left, right in single if hits[id(right)] == 1]
 
 
+def _pair(req: Request, s: Served, label: str) -> None:
+    req.served, s.request = s, req
+    req.link.append(label)
+    if s.record is not None and s.record.request is None and req.record is None:
+        req.record, s.record.request = s.record, req
+
+
 def join(data: Data) -> None:
     by_task: dict[str, list[Served]] = defaultdict(list)
     for s in data.served:
         by_task[s.task_id].append(s)
+    records_by_task: dict[str, list[Record]] = defaultdict(list)
     for rec in data.records:  # the record holds the peer's own task id
+        records_by_task[rec.task_id].append(rec)
         found = by_task.get(rec.task_id, [])
         if len(found) == 1 and found[0].record is None:
             rec.served, found[0].record = found[0], rec
             rec.link.append("task_id")
-    for req, s in _unique_pairs([r for r in data.requests if r.text], [s for s in data.served if s.text],
+    # Exact: the same message id on the caller's and the peer's request line.
+    by_message: dict[str, list[Served]] = defaultdict(list)
+    for s in data.served:
+        if s.message_id:
+            by_message[s.message_id].append(s)
+    sent = Counter(r.message_id for r in data.requests if r.message_id)
+    for req in data.requests:
+        if not req.message_id or sent[req.message_id] != 1:
+            continue
+        found = [s for s in by_message.get(req.message_id, []) if s.request is None]
+        if len(found) > 1:
+            found = [s for s in found if s.caller == req.home]
+        if len(found) == 1:
+            _pair(req, found[0], "message_id")
+    # Exact: the outcome line of the request (by its rpc id) names the peer's task id.
+    for req in data.requests:
+        out = req.outcome
+        if out is None:
+            continue
+        req.link.append("rpc_id")
+        if not out.task_id:
+            continue
+        if req.served is None:
+            found = [s for s in by_task.get(out.task_id, []) if s.request is None]
+            if len(found) == 1:
+                _pair(req, found[0], "task_id")
+        if req.record is None:
+            found = [rec for rec in records_by_task.get(out.task_id, []) if rec.request is None]
+            if len(found) == 1:
+                req.record, found[0].request = found[0], req
+                req.link.append("task_id")
+    # Heuristics, only for lines written by older versions (no event, hence no ids to join by).
+    for req, s in _unique_pairs([r for r in data.requests if not r.new and r.text],
+                                [s for s in data.served if not s.new and s.text and s.request is None],
                                 lambda r: r.text, lambda s: s.text, lambda r: r.ts, lambda s: s.ts, TEXT_WINDOW):
-        req.served, s.request = s, req
-        req.link.append("text+time")
-        if s.record is not None:
-            req.record, s.record.request = s.record, req
-    lefts = [r for r in data.requests if r.served is None and r.record is None]
+        _pair(req, s, "text+time")
+    lefts = [r for r in data.requests if not r.new and r.served is None and r.record is None]
     rights = [rec for rec in data.records if rec.request is None and (rec.served is None or rec.served.request is None)]
     for req, rec in _unique_pairs(lefts, rights, lambda r: (r.home, r.peer), lambda c: (c.home, c.peer),
                                   lambda r: r.ts, lambda c: c.created_at, RECORD_WINDOW):
@@ -353,47 +499,86 @@ def join(data: Data) -> None:
 
 
 # ── rows ──────────────────────────────────────────────────────────────────────
-def _state(req: Optional[Request], s: Optional[Served], rec: Optional[Record]) -> str:
+_NOT_ENDED = frozenset({"submitted", "working", "input-required", "auth-required", "unknown"})
+
+
+def _state(req: Optional[Request], s: Optional[Served], rec: Optional[Record],
+           resume: Optional[tuple[float, str, str]]) -> tuple[str, str, Optional[float]]:
+    """(state, the text shown as error when the state is not ok, the end time it gives or None)."""
+    out = req.outcome if req else None
+    replied = s is not None and s.reply_ts is not None
+    if replied and s.reply_state:
+        return short_state(s.reply_state), s.reply, s.reply_ts
+    if s is not None and s.rejected:
+        return "rejected", s.text, None
+    if resume is not None and short_state(resume[1]) == "failed" and not replied:
+        return "failed", resume[2], resume[0]
+    old_error = (s.reply if replied else "") or (rec.result_text if rec else "")
     if rec is not None:
         if rec.kind == "pending":
-            return "open"
-        return "undelivered" if rec.kind == "undelivered" else short_state(rec.result_state)
+            return "open", old_error, None
+        if rec.kind == "undelivered":
+            return "undelivered", old_error, None
+        return short_state(rec.result_state), old_error, None
+    if out is not None and out.state:
+        if out.state in ("error", "refused"):
+            return ("failed" if out.state == "error" else "refused"), out.text, out.ts
+        state = short_state(out.state)
+        return state, out.text or old_error, None if state in _NOT_ENDED else out.ts
     if s is not None:
-        if s.reply_ts is None:
-            return "no-reply"
-        return "failed" if s.reply.startswith(FAILURE_MARKERS) else "replied"
-    return "sent"
+        if not replied:
+            return "no-reply", "", None
+        return ("failed" if s.reply.startswith(FAILURE_MARKERS) else "replied"), s.reply, None
+    return "sent", "", None
 
 
-def _row(req: Optional[Request], s: Optional[Served], rec: Optional[Record]) -> dict:
+def _mode(req: Optional[Request], s: Optional[Served], rec: Optional[Record]) -> str:
+    for mode in (req.mode if req else "", req.outcome.mode if req and req.outcome else "", s.mode if s else ""):
+        if mode in MODES:
+            return mode
+    return "async" if rec else "-"
+
+
+def _row(req: Optional[Request], s: Optional[Served], rec: Optional[Record], data: Data) -> dict:
+    out = req.outcome if req else None
     start = req.ts if req else s.ts if s else rec.created_at
     if req:
         caller, peer = req.home, req.peer
     elif rec:
         caller, peer = rec.home, rec.peer
     else:
-        caller, peer = s.caller, s.home
-    state = _state(req, s, rec)
-    end = s.reply_ts if s and s.reply_ts is not None else rec.delivered_at if rec else None
-    error = ""
-    if state not in OK_STATES:
-        error = (s.reply if s and s.reply_ts is not None else "") or (rec.result_text if rec else "")
+        caller, peer = s.caller, s.agent or s.home
+    task_id = s.task_id if s else rec.task_id if rec else out.task_id if out else ""
+    resumes = sorted(data.resumes.get(task_id, ())) if task_id else []
+    state, error, end = _state(req, s, rec, resumes[-1] if resumes else None)
+    if s and s.reply_ts is not None:
+        end = s.reply_ts
+    elif rec and rec.delivered_at is not None:
+        end = rec.delivered_at
+    notes = [f"{short_state(st)}: {clean(text, 200)}" for _ts, st, text in sorted(data.chains.get(task_id, ()))
+             if task_id and short_state(st) in ("failed", "canceled")]
     sources = ([{"kind": "request", "profile": clean(req.home)}] if req else []) \
         + ([{"kind": "served", "profile": clean(s.home)}] if s else []) \
         + ([{"kind": rec.kind, "profile": clean(rec.home)}] if rec else [])
     links = (req.link if req else []) + (rec.link if rec else [])
+    context_id = (rec.context_id if rec else "") or (req.context_id if req else "") or (s.context_id if s else "") \
+        or (out.context_id if out else "")
+    request = req.text if req else "" if s is None or s.rejected else s.text
     return {
         "start": datetime.fromtimestamp(start).astimezone().isoformat(timespec="seconds"),
         "start_ts": round(start, 3),
         "caller": clean(caller, 64), "peer": clean(peer, 64),
-        "mode": "async" if rec else "-",
+        "mode": _mode(req, s, rec),
         "state": state,
         "duration_s": round(end - start, 3) if end is not None and end >= start else None,
-        "request": clean(req.text if req else s.text if s else ""),
-        "error": clean(error, 300) or None,
-        "task_id": clean(s.task_id if s else rec.task_id if rec else "", 128) or None,
+        "request": clean(request),
+        "error": (clean(error, 300) or None) if state not in OK_STATES else None,
+        "task_id": clean(task_id, 128) or None,
         "rpc_id": clean(req.rpc_id, 128) if req else None,
-        "context_id": clean(rec.context_id, 128) if rec and rec.context_id else None,
+        "context_id": clean(context_id, 128) or None,
+        "message_id": clean((req.message_id if req else "") or (s.message_id if s else ""), 128) or None,
+        "resumed": bool(resumes),
+        "notes": notes,
         "link": sorted(set(links)),
         "sources": sources,
     }
@@ -406,15 +591,15 @@ def build_rows(data: Data) -> list[dict]:
         rec = req.record or (s.record if s else None)
         used_served.add(id(s))
         used_records.add(id(rec))
-        rows.append(_row(req, s, rec))
+        rows.append(_row(req, s, rec, data))
     for s in data.served:
         if id(s) not in used_served:
             used_records.add(id(s.record))
-            rows.append(_row(None, s, s.record))
-    rows.extend(_row(None, None, rec) for rec in data.records if id(rec) not in used_records)
+            rows.append(_row(None, s, s.record, data))
+    rows.extend(_row(None, None, rec, data) for rec in data.records if id(rec) not in used_records)
     for home, peer, ts, text in data.refused:
-        row = _row(Request(home, peer, "", ts, text), None, None)
-        row.update(state="refused", rpc_id=None)
+        row = _row(Request(home, peer, "", ts, text), None, None, data)
+        row.update(state="refused", rpc_id=None, error=None)
         rows.append(row)
     rows.sort(key=lambda r: r["start_ts"], reverse=True)
     return rows
@@ -515,18 +700,22 @@ def _local(ts: float) -> str:
 def print_table(rows: list[dict], summary: dict, root: Path, args, out) -> None:
     w_caller = min(18, max([6] + [len(r["caller"]) for r in rows]))
     w_peer = min(18, max([4] + [len(r["peer"]) for r in rows]))
-    w_state = max([5] + [len(r["state"]) for r in rows])
+    w_mode = max([5] + [len(r["mode"]) for r in rows])
+    w_state = max([5] + [len(r["state"]) + r["resumed"] for r in rows])
 
     def cut(text: str, width: int) -> str:
         return text if len(text) <= width else text[:width - 1] + "…"
 
-    line = f"{{:19}}  {{:{w_caller}}}  {{:{w_peer}}}  {{:5}}  {{:{w_state}}}  {{:>8}}  {{}}"
+    line = f"{{:19}}  {{:{w_caller}}}  {{:{w_peer}}}  {{:{w_mode}}}  {{:{w_state}}}  {{:>8}}  {{}}"
     print(line.format("START", "CALLER", "PEER", "MODE", "STATE", "DURATION", "REQUEST"), file=out)
     for r in rows:
         print(line.format(_local(r["start_ts"]), cut(r["caller"], w_caller), cut(r["peer"], w_peer), r["mode"],
-                          r["state"], fmt_duration(r["duration_s"]), cut(r["request"], 70) or "-"), file=out)
+                          r["state"] + ("*" if r["resumed"] else ""), fmt_duration(r["duration_s"]),
+                          cut(r["request"], 70) or "-"), file=out)
         if r["error"]:
             print(f"{'':19}  error: {cut(r['error'], 100)}", file=out)
+        for note in r["notes"]:
+            print(f"{'':19}  note: {cut(note, 100)}", file=out)
     since = f", since {_local(args.since)}" if args.since is not None else ""
     print("", file=out)
     print(f"{summary['shown']} tasks shown of {summary['matching']} matching{since} "
@@ -535,6 +724,8 @@ def print_table(rows: list[dict], summary: dict, root: Path, args, out) -> None:
         print("States: " + ", ".join(f"{k} {v}" for k, v in summary["states"].items())
               + f"; problems {summary['problems']}; duration median {fmt_duration(summary['median_duration_s'])}, "
               f"max {fmt_duration(summary['max_duration_s'])}", file=out)
+    if resumed := sum(r["resumed"] for r in rows):
+        print(f"Resumed after a gateway restart (state marked *): {resumed} of the rows shown", file=out)
     if summary["pairs"]:
         print("Caller -> peer: tasks, problems, median, max duration", file=out)
         for p in summary["pairs"]:

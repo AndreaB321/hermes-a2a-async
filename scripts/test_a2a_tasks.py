@@ -15,7 +15,7 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "a2a_tasks.py"
 ROW_FIELDS = {"start", "start_ts", "caller", "peer", "mode", "state", "duration_s", "request", "error",
-              "task_id", "rpc_id", "context_id", "link", "sources"}
+              "task_id", "rpc_id", "context_id", "message_id", "resumed", "notes", "link", "sources"}
 SUMMARY_FIELDS = {"shown", "matching", "states", "problems", "median_duration_s", "max_duration_s", "pairs",
                   "open", "homes_read", "skipped", "skipped_by_reason"}
 
@@ -61,6 +61,11 @@ class Root:
 
 def line(ts, direction, peer, task_id, summary):
     return {"ts": ts, "direction": direction, "peer": peer, "task_id": task_id, "summary": summary}
+
+
+def ev(ts, direction, peer, task_id, summary, event, **fields):
+    """An audit line as the plugin writes it now: the event and its optional join fields."""
+    return dict(line(ts, direction, peer, task_id, summary), event=event, **fields)
 
 
 class A2aTasksTest(unittest.TestCase):
@@ -181,6 +186,218 @@ class A2aTasksTest(unittest.TestCase):
         self.assertEqual((rows["t5"]["state"], rows["t5"]["error"]), ("lost", "lost: peer unreachable."))
         self.assertAlmostEqual(rows["t5"]["duration_s"], 10, delta=0.01)
         self.assertEqual(rows["t6"]["state"], "undelivered")
+
+    # ── audit lines with event and join fields ───────────────────────────
+    def test_identical_requests_join_exactly_by_message_id(self):
+        t = self.now - 100
+        self.root.audit("alpha", ev(t, "outbound", "beta", "rpc-1", "status?", "request", message_id="m-1",
+                                    mode="blocking", context_id="c-1"),
+                        ev(t + 0.5, "outbound", "beta", "rpc-2", "status?", "request", message_id="m-2",
+                           mode="blocking", context_id="c-2"))
+        self.root.audit("beta", ev(t + 0.6, "inbound", "alpha", "task-2", "status?", "request", message_id="m-2",
+                                   mode="blocking", context_id="c-2"),
+                        ev(t + 0.7, "inbound", "alpha", "task-1", "status?", "request", message_id="m-1",
+                           mode="blocking", context_id="c-1"),
+                        ev(t + 3, "outbound", "alpha", "task-1", "one", "reply", state="TASK_STATE_COMPLETED"),
+                        ev(t + 4, "outbound", "alpha", "task-2", "two", "reply", state="TASK_STATE_COMPLETED"))
+        rows = {r["rpc_id"]: r for r in self.root.json()["rows"]}
+        self.assertEqual(len(rows), 2, rows)
+        self.assertEqual({k: (r["task_id"], r["message_id"], r["context_id"], r["link"]) for k, r in rows.items()},
+                         {"rpc-1": ("task-1", "m-1", "c-1", ["message_id"]),
+                          "rpc-2": ("task-2", "m-2", "c-2", ["message_id"])})
+        self.assertAlmostEqual(rows["rpc-1"]["duration_s"], 3.0, places=2)
+        self.assertEqual({(r["state"], r["mode"]) for r in rows.values()}, {("completed", "blocking")})
+
+    def test_join_through_rpc_id_to_peer_task_id(self):
+        t = self.now - 900
+        self.root.audit("alpha", ev(t, "outbound", "beta", "rpc-9", "async job", "request", message_id="m-9",
+                                    mode="async", context_id="c-9"),
+                        ev(t + 1, "outbound", "beta", "task-9", "", "outcome", rpc_id="rpc-9",
+                           state="TASK_STATE_WORKING", mode="async", context_id="c-9"),
+                        ev(t + 2, "outbound", "far-peer", "rpc-10", "far job", "request", message_id="m-10",
+                           mode="async"),
+                        ev(t + 3, "outbound", "far-peer", "t-far", "", "outcome", rpc_id="rpc-10",
+                           state="TASK_STATE_SUBMITTED", mode="async"))
+        self.root.audit("beta", ev(t + 0.5, "inbound", "alpha", "task-9", "async job", "request",
+                                   message_id="other", mode="async", context_id="c-9"),
+                        ev(t + 60, "outbound", "alpha", "task-9", "job result", "reply",
+                           state="TASK_STATE_COMPLETED", context_id="c-9"))
+        self.root.record("alpha", "k9.delivered.json", {
+            "peer": "beta", "task_id": "task-9", "context_id": "c-9", "created_at": t + 1, "delivered_at": t + 61,
+            "result": {"state": "TASK_STATE_COMPLETED", "text": "job result"}})
+        self.root.record("alpha", "kfar.json", {"peer": "far-peer", "task_id": "t-far", "context_id": "c-far",
+                                                "created_at": t + 200, "state": "TASK_STATE_WORKING"})
+        rows = {r["rpc_id"]: r for r in self.root.json()["rows"]}
+        self.assertEqual(len(rows), 2, rows)
+        row = rows["rpc-9"]
+        self.assertEqual((row["task_id"], row["state"], row["mode"], row["link"]),
+                         ("task-9", "completed", "async", ["rpc_id", "task_id"]))
+        self.assertEqual([s["kind"] for s in row["sources"]], ["request", "served", "delivered"])
+        self.assertAlmostEqual(row["duration_s"], 60.0, places=2)
+        far = rows["rpc-10"]
+        self.assertEqual((far["task_id"], far["state"], far["link"], far["context_id"]),
+                         ("t-far", "open", ["rpc_id", "task_id"], "c-far"))
+
+    def test_mode_comes_from_the_field(self):
+        t = self.now - 100
+        self.root.audit("alpha", ev(t, "outbound", "far-peer", "rpc-b", "blocking job", "request", mode="blocking"),
+                        ev(t + 7, "outbound", "far-peer", "t-b", "", "outcome", rpc_id="rpc-b",
+                           state="TASK_STATE_COMPLETED", mode="blocking"),
+                        ev(t + 10, "outbound", "far-peer", "rpc-a", "async job", "request", mode="async"),
+                        ev(t + 11, "outbound", "far-peer", "t-a", "", "outcome", rpc_id="rpc-a",
+                           state="TASK_STATE_WORKING", mode="async"),
+                        line(t + 20, "outbound", "far-peer", "rpc-old", "old line"))
+        rows = {r["rpc_id"]: r for r in self.root.json()["rows"]}
+        self.assertEqual({k: (r["mode"], r["state"]) for k, r in rows.items()},
+                         {"rpc-b": ("blocking", "completed"), "rpc-a": ("async", "working"),
+                          "rpc-old": ("-", "sent")})
+        self.assertAlmostEqual(rows["rpc-b"]["duration_s"], 7.0, places=2)
+        self.assertIsNone(rows["rpc-a"]["duration_s"])
+        out = self.root.run().stdout
+        self.assertIn("  blocking  completed", out)
+
+    def test_state_comes_from_the_reply_field(self):
+        t = self.now - 100
+        self.root.audit("beta", ev(t, "inbound", "alpha", "t-1", "first", "request", mode="blocking"),
+                        ev(t + 1, "outbound", "alpha", "t-1", "done", "reply", state="TASK_STATE_COMPLETED"),
+                        ev(t + 2, "inbound", "alpha", "t-2", "second", "request", mode="blocking"),
+                        ev(t + 3, "outbound", "alpha", "t-2", "stopped by the operator", "reply",
+                           state="TASK_STATE_CANCELED"),
+                        ev(t + 4, "inbound", "alpha", "t-3", "third", "request", mode="async"),
+                        ev(t + 5, "outbound", "alpha", "t-3", "which file?", "reply",
+                           state="TASK_STATE_INPUT_REQUIRED"))
+        rows = {r["task_id"]: r for r in self.root.json()["rows"]}
+        self.assertEqual({k: (r["state"], r["error"]) for k, r in rows.items()},
+                         {"t-1": ("completed", None), "t-2": ("canceled", "stopped by the operator"),
+                          "t-3": ("input-required", "which file?")})
+        self.assertEqual(self.root.json("--state", "replied")["rows"], [])
+
+    def test_outcome_error_and_refused(self):
+        t = self.now - 100
+        self.root.audit("alpha", ev(t, "outbound", "beta", "rpc-e", "will fail", "request", mode="blocking"),
+                        ev(t + 2, "outbound", "beta", "", "connection refused", "outcome", rpc_id="rpc-e",
+                           state="error", mode="blocking"),
+                        ev(t + 10, "outbound", "beta", "rpc-r", "odd reply", "request", mode="async"),
+                        ev(t + 11, "outbound", "beta", "t-dup", "peer returned a task id that is still pending",
+                           "outcome", rpc_id="rpc-r", state="refused", mode="async"))
+        rows = {r["rpc_id"]: r for r in self.root.json()["rows"]}
+        self.assertEqual(len(rows), 2, rows)
+        self.assertEqual((rows["rpc-e"]["state"], rows["rpc-e"]["error"]), ("failed", "connection refused"))
+        self.assertAlmostEqual(rows["rpc-e"]["duration_s"], 2.0, places=2)
+        self.assertEqual((rows["rpc-r"]["state"], rows["rpc-r"]["error"]),
+                         ("refused", "peer returned a task id that is still pending"))
+        out = self.root.run().stdout
+        self.assertIn("error: connection refused", out)
+        self.assertEqual([r["rpc_id"] for r in self.root.json("--problems")["rows"]], ["rpc-r", "rpc-e"])
+
+    def test_resumed_flag_and_failed_not_resumed(self):
+        t = self.now - 100
+        self.root.audit("beta", ev(t, "inbound", "alpha", "t-r1", "long job", "request", mode="async"),
+                        ev(t + 10, "inbound", "alpha", "t-r1", "resumed after a gateway restart", "resume",
+                           state="TASK_STATE_WORKING"),
+                        ev(t + 20, "outbound", "alpha", "t-r1", "done", "reply", state="TASK_STATE_COMPLETED"),
+                        ev(t + 30, "inbound", "alpha", "t-r2", "other job", "request", mode="async"),
+                        ev(t + 40, "inbound", "alpha", "t-r2", "not resumed (busy): failed as interrupted",
+                           "resume", state="TASK_STATE_FAILED"),
+                        ev(t + 50, "inbound", "alpha", "t-r3", "plain job", "request", mode="async"))
+        rows = {r["task_id"]: r for r in self.root.json()["rows"]}
+        self.assertEqual(len(rows), 3, rows)
+        self.assertEqual({k: (r["state"], r["resumed"], r["error"]) for k, r in rows.items()},
+                         {"t-r1": ("completed", True, None),
+                          "t-r2": ("failed", True, "not resumed (busy): failed as interrupted"),
+                          "t-r3": ("no-reply", False, None)})
+        out = self.root.run().stdout
+        self.assertIn(" completed* ", out)
+        self.assertIn(" failed* ", out)
+        self.assertIn("Resumed after a gateway restart (state marked *): 2 of the rows shown", out)
+
+    def test_chain_lines_are_notes_not_rows(self):
+        t = self.now - 100
+        self.root.audit("alpha", ev(t, "outbound", "beta", "rpc-c", "chained job", "request", mode="async"),
+                        ev(t + 1, "outbound", "beta", "t-c", "", "outcome", rpc_id="rpc-c",
+                           state="TASK_STATE_WORKING", mode="async"),
+                        ev(t + 5, "outbound", "beta", "t-c", "the waiting turn ended", "chain", state="canceled"),
+                        ev(t + 6, "outbound", "beta", "t-other", "no row for this", "chain", state="canceled"),
+                        ev(t + 7, "outbound", "beta", "t-c", "bookkeeping", "chain", state="TASK_STATE_WORKING"))
+        self.root.record("alpha", "kc.json", {"peer": "beta", "task_id": "t-c", "created_at": t + 1,
+                                              "state": "TASK_STATE_WORKING"})
+        rows = self.root.json()["rows"]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual((rows[0]["task_id"], rows[0]["state"], rows[0]["notes"]),
+                         ("t-c", "open", ["canceled: the waiting turn ended"]))
+        self.assertIn("note: canceled: the waiting turn ended", self.root.run().stdout)
+
+    def test_agent_field_names_the_peer_of_a_serving_side_row(self):
+        t = self.now - 100
+        self.root.audit("beta", ev(t, "inbound", "remote", "t-g", "for gamma", "request", agent="gamma"),
+                        ev(t + 1, "inbound", "remote", "t-b", "for beta", "request"))
+        rows = {r["task_id"]: r for r in self.root.json()["rows"]}
+        self.assertEqual({k: (r["caller"], r["peer"]) for k, r in rows.items()},
+                         {"t-g": ("remote", "gamma"), "t-b": ("remote", "beta")})
+        self.assertEqual([r["task_id"] for r in self.root.json("--peer", "gamma")["rows"]], ["t-g"])
+
+    def test_old_and_new_lines_in_one_log(self):
+        t = self.now - 100
+        self.root.audit("alpha", line(t, "outbound", "beta", "rpc-old", "same text"),
+                        ev(t + 40, "outbound", "beta", "rpc-new", "same text", "request", message_id="m-n",
+                           mode="blocking"))
+        self.root.audit("beta", line(t + 0.1, "inbound", "alpha", "t-old", "same text"),
+                        line(t + 2, "outbound", "alpha", "t-old", "old reply"),
+                        ev(t + 40.1, "inbound", "alpha", "t-new", "same text", "request", message_id="m-n"),
+                        ev(t + 41, "outbound", "alpha", "t-new", "new reply", "reply", state="TASK_STATE_COMPLETED"),
+                        line(t + 50, "inbound", "alpha", "t-lone", "same text"),
+                        ev(t + 60, "inbound", "alpha", "t-rej", "Empty task — nothing to do.", "refused",
+                           state="rejected"))
+        rows = {r["task_id"]: r for r in self.root.json()["rows"]}
+        self.assertEqual(len(rows), 4, rows)
+        self.assertEqual({k: (r["state"], r["link"], r["rpc_id"]) for k, r in rows.items()},
+                         {"t-old": ("replied", ["text+time"], "rpc-old"),
+                          "t-new": ("completed", ["message_id"], "rpc-new"),
+                          "t-lone": ("no-reply", [], None),
+                          "t-rej": ("rejected", [], None)})
+        self.assertEqual((rows["t-rej"]["request"], rows["t-rej"]["error"]), ("", "Empty task — nothing to do."))
+        self.assertEqual(self.root.json()["summary"]["skipped"], 0)
+
+    def test_hostile_join_fields_are_sanitised(self):
+        t = self.now - 100
+        mid = "m\x1b[31m-1\n"
+        self.root.audit("alpha", ev(t, "outbound", "beta", "rpc-h", "hostile", "request", message_id=mid,
+                                    mode="\x1b[5mblink"))
+        self.root.audit("beta", ev(t + 0.1, "inbound", "alpha", "t-h", "hostile", "request", message_id=mid,
+                                   agent="ga\x1b]0;x\x07mma", context_id="c\x9b2J-h"),
+                        ev(t + 1, "outbound", "alpha", "t-h", "boom\x1b[2J", "reply",
+                           state="\x1b[2JTASK_STATE_EXPLODED"),
+                        ev(t + 2, "inbound", "remote", "t-a", "agent row", "request", agent="de\x1b[1mlta\u202e"),
+                        ev(t + 3, "inbound", "alpha", "t-h", "x\x1b[31m", "chain", state="TASK_STATE_FAILED"),
+                        ev(t + 4, "inbound", "alpha", "t-x", "x", "\x1b[2Jodd-event"))
+        proc = self.root.run()
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        for ch in ("\x1b", "\x9b", "\x07", "\u202e"):
+            self.assertNotIn(ch, proc.stdout)
+        doc = self.root.json()
+        rows = {r["task_id"]: r for r in doc["rows"]}
+        self.assertEqual(len(rows), 2, rows)
+        row = rows["t-h"]
+        self.assertEqual((row["message_id"], row["mode"], row["state"], row["error"], row["context_id"], row["link"]),
+                         ("m-1", "-", "unknown", "boom", "c-h", ["message_id"]))
+        self.assertEqual(row["notes"], ["failed: x"])
+        self.assertEqual(rows["t-a"]["peer"], "delta")
+        self.assertEqual(doc["summary"]["skipped_by_reason"], {"unknown event": 1})
+
+    def test_json_keys_of_new_and_old_rows(self):
+        t = self.now - 100
+        self.root.audit("alpha", ev(t, "outbound", "beta", "rpc-j", "new", "request", message_id="m-j",
+                                    mode="async", context_id="c-j"))
+        self.root.audit("beta", ev(t + 0.1, "inbound", "alpha", "t-j", "new", "request", message_id="m-j",
+                                   mode="async", context_id="c-j"),
+                        ev(t + 1, "inbound", "alpha", "t-j", "resumed after a gateway restart", "resume",
+                           state="TASK_STATE_WORKING"),
+                        line(t + 5, "inbound", "alpha", "t-o", "old"))
+        rows = {r["task_id"]: r for r in self.root.json()["rows"]}
+        self.assertTrue(all(set(r) == ROW_FIELDS for r in rows.values()))
+        self.assertEqual({k: (r["message_id"], r["context_id"], r["mode"], r["resumed"], r["notes"])
+                          for k, r in rows.items()},
+                         {"t-j": ("m-j", "c-j", "async", True, []), "t-o": (None, None, "-", False, [])})
 
     # ── filters ──────────────────────────────────────────────────────────
     def _three_tasks(self):

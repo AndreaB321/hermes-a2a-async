@@ -215,26 +215,40 @@ scripts/a2a_tasks.py --problems --caller alpha --json   # failures of one caller
 Sample (synthetic):
 
 ```
-START                CALLER  PEER        MODE   STATE    DURATION  REQUEST
-2026-12-11 23:17:12  alpha   beta        async  open            -  Rotate the logs of the web service
-2026-12-11 23:07:12  alpha   beta        -      refused         -  file refused (credentials): /home/user/.env
-2026-12-11 22:57:12  alpha   peer-agent  -      sent            -  Draft the weekly status note
-2026-12-11 22:42:12  alpha   beta        -      failed      5m00s  Summarise yesterday's backup log
-                     error: [agent did not reply in time]
-2026-12-11 22:27:12  alpha   beta        -      replied     47.0s  Check the disk usage of /srv and report the …
+START                CALLER  PEER        MODE      STATE       DURATION  REQUEST
+2026-12-12 02:29:33  alpha   beta        -         refused            -  file refused (credentials): /home/user/.env
+2026-12-12 02:27:34  alpha   beta        async     open               -  Rotate the logs of the web service
+2026-12-12 02:19:33  remote  beta        -         rejected           -  -
+                     error: Empty task — nothing to do.
+2026-12-12 02:09:33  alpha   peer-agent  blocking  failed         30.0s  Draft the weekly status note
+                     error: Peer 'peer-agent' returned an error: busy
+2026-12-12 01:59:33  alpha   beta        async     completed*     5m00s  Summarise yesterday's backup log
+2026-12-12 01:49:33  alpha   beta        -         replied        47.0s  Check the disk usage of /srv and report the largest directories
 
-5 tasks shown of 5 matching, since 2026-12-10 23:27:12 (3 profiles read under /home/user/.hermes)
-States: open 1, refused 1, sent 1, failed 1, replied 1; problems 2; duration median 2m53s, max 5m00s
+6 tasks shown of 6 matching, since 2026-12-11 02:37:33 (3 profiles read under /home/user/.hermes)
+States: refused 1, open 1, rejected 1, failed 1, completed 1, replied 1; problems 3; duration median 47.0s, max 5m00s
+Resumed after a gateway restart (state marked *): 1 of the rows shown
 Caller -> peer: tasks, problems, median, max duration
-  alpha -> beta: 4, 2 problems, median 2m53s, max 5m00s
-  alpha -> peer-agent: 1, 0 problems, median -, max -
+  alpha -> beta: 4, 1 problems, median 2m53s, max 5m00s
+  alpha -> peer-agent: 1, 1 problems, median 30.0s, max 30.0s
+  remote -> beta: 1, 1 problems, median -, max -
 Open now (a2a_pending): 1
-  alpha -> beta  age 9m59s  task task-3  Rotate the logs of the web service
+  alpha -> beta  age 9m58s  task task-5  Rotate the logs of the web service
 Skipped: 0
 ```
 
-The audit lines carry no final state and no mode for a blocking call, and the caller's line and the peer's
-line of one task carry different ids, so `replied`, `sent` and `-` mark what the logs cannot tell.
+The plugin's audit lines name their event and carry the ids that join a task's lines exactly: the caller's
+request line and the peer's request line share the A2A message id (link `message_id`), the caller's outcome
+line names its request's JSON-RPC id (link `rpc_id`) and the peer's task id, and that task id joins the peer's
+reply, resume and chain lines and the caller's async record (link `task_id`). MODE and STATE come from these
+lines: `async` or `blocking` as the request logged it, the final state of the peer's reply line, the error
+or refusal of the caller's outcome line; `*` marks a task resumed after a gateway restart, and a chain line
+that failed or canceled a task shows as a `note:` under its row. `--json` adds `message_id`, `context_id`,
+`mode`, `resumed` and `notes` to each row.
+
+Lines written by older versions of the plugin carry none of these fields. For those lines only, the caller's
+and the peer's lines are joined by identical text within 30 s (link `text+time`) or a record by peer and time
+(link `peer+time`), each only when unique; `replied`, `sent` and `-` then mark what those lines cannot tell.
 Tests: `python3 scripts/test_a2a_tasks.py`.
 
 ## Tests
