@@ -164,6 +164,7 @@ class Request:
     mode: str = ""
     context_id: str = ""
     outcome: Optional[Outcome] = None
+    file_refused: bool = False  # a refused-file line of the caller's file guard: nothing was sent
 
 
 @dataclass(eq=False)
@@ -539,7 +540,15 @@ def _mode(req: Optional[Request], s: Optional[Served], rec: Optional[Record]) ->
     return "async" if rec else "-"
 
 
-def _row(req: Optional[Request], s: Optional[Served], rec: Optional[Record], data: Data) -> dict:
+def _task_id(req: Optional[Request], s: Optional[Served], rec: Optional[Record]) -> str:
+    """The peer's task id of a task: it keys the resume and chain lines."""
+    out = req.outcome if req else None
+    return s.task_id if s else rec.task_id if rec else out.task_id if out else ""
+
+
+def _row(key: str, req: Optional[Request], s: Optional[Served], rec: Optional[Record], data: Data,
+         full: bool = False) -> dict:
+    """One task as a row. ``full``: the error and the notes are not shortened."""
     out = req.outcome if req else None
     start = req.ts if req else s.ts if s else rec.created_at
     if req:
@@ -548,14 +557,18 @@ def _row(req: Optional[Request], s: Optional[Served], rec: Optional[Record], dat
         caller, peer = rec.home, rec.peer
     else:
         caller, peer = s.caller, s.agent or s.home
-    task_id = s.task_id if s else rec.task_id if rec else out.task_id if out else ""
+    task_id = _task_id(req, s, rec)
     resumes = sorted(data.resumes.get(task_id, ())) if task_id else []
-    state, error, end = _state(req, s, rec, resumes[-1] if resumes else None)
+    if req is not None and req.file_refused:
+        state, error, end = "refused", "", None
+    else:
+        state, error, end = _state(req, s, rec, resumes[-1] if resumes else None)
     if s and s.reply_ts is not None:
         end = s.reply_ts
     elif rec and rec.delivered_at is not None:
         end = rec.delivered_at
-    notes = [f"{short_state(st)}: {clean(text, 200)}" for _ts, st, text in sorted(data.chains.get(task_id, ()))
+    notes = [f"{short_state(st)}: {clean(text, 0 if full else 200)}"
+             for _ts, st, text in sorted(data.chains.get(task_id, ()))
              if task_id and short_state(st) in ("failed", "canceled")]
     sources = ([{"kind": "request", "profile": clean(req.home)}] if req else []) \
         + ([{"kind": "served", "profile": clean(s.home)}] if s else []) \
@@ -565,6 +578,7 @@ def _row(req: Optional[Request], s: Optional[Served], rec: Optional[Record], dat
         or (out.context_id if out else "")
     request = req.text if req else "" if s is None or s.rejected else s.text
     return {
+        "key": key,
         "start": datetime.fromtimestamp(start).astimezone().isoformat(timespec="seconds"),
         "start_ts": round(start, 3),
         "caller": clean(caller, 64), "peer": clean(peer, 64),
@@ -572,9 +586,9 @@ def _row(req: Optional[Request], s: Optional[Served], rec: Optional[Record], dat
         "state": state,
         "duration_s": round(end - start, 3) if end is not None and end >= start else None,
         "request": clean(request),
-        "error": (clean(error, 300) or None) if state not in OK_STATES else None,
+        "error": (clean(error, 0 if full else 300) or None) if state not in OK_STATES else None,
         "task_id": clean(task_id, 128) or None,
-        "rpc_id": clean(req.rpc_id, 128) if req else None,
+        "rpc_id": (clean(req.rpc_id, 128) or None) if req else None,
         "context_id": clean(context_id, 128) or None,
         "message_id": clean((req.message_id if req else "") or (s.message_id if s else ""), 128) or None,
         "resumed": bool(resumes),
@@ -584,25 +598,81 @@ def _row(req: Optional[Request], s: Optional[Served], rec: Optional[Record], dat
     }
 
 
-def build_rows(data: Data) -> list[dict]:
-    rows, used_served, used_records = [], set(), set()
+def parts(data: Data) -> list[tuple[str, Optional[Request], Optional[Served], Optional[Record]]]:
+    """``(key, request, served, record)`` of every task, after ``join``. The key names the task's first
+    part: the caller's request (its home and rpc id), else the serving side's line (its home and the
+    task id), else the record (its home and the task id); a refused-file line by its home and its
+    position among that home's refused lines. It stays the same while the files only grow; a
+    duplicate gets ``#2``, ``#3``..."""
+    found, used_served, used_records = [], set(), set()
     for req in data.requests:
         s = req.served or (req.record.served if req.record else None)
         rec = req.record or (s.record if s else None)
         used_served.add(id(s))
         used_records.add(id(rec))
-        rows.append(_row(req, s, rec, data))
+        found.append((f"request|{req.home}|{req.rpc_id}", req, s, rec))
     for s in data.served:
         if id(s) not in used_served:
             used_records.add(id(s.record))
-            rows.append(_row(None, s, s.record, data))
-    rows.extend(_row(None, None, rec, data) for rec in data.records if id(rec) not in used_records)
+            found.append((f"served|{s.home}|{s.task_id}", None, s, s.record))
+    found.extend((f"{rec.kind}|{rec.home}|{rec.task_id}", None, None, rec)
+                 for rec in data.records if id(rec) not in used_records)
+    per_home: Counter = Counter()
     for home, peer, ts, text in data.refused:
-        row = _row(Request(home, peer, "", ts, text), None, None, data)
-        row.update(state="refused", rpc_id=None, error=None)
-        rows.append(row)
+        per_home[home] += 1
+        found.append((f"refused|{home}|{per_home[home]}", Request(home, peer, "", ts, text, file_refused=True),
+                      None, None))
+    out, seen = [], Counter()
+    for key, req, s, rec in found:
+        key = clean(key, 400)
+        seen[key] += 1
+        out.append((key if seen[key] == 1 else f"{key}#{seen[key]}", req, s, rec))
+    return out
+
+
+def build_rows(data: Data, found: Optional[list] = None) -> list[dict]:
+    """One row per task, newest first. ``found``: the result of ``parts(data)``, when already made."""
+    rows = [_row(key, req, s, rec, data) for key, req, s, rec in (parts(data) if found is None else found)]
     rows.sort(key=lambda r: r["start_ts"], reverse=True)
     return rows
+
+
+def task_events(req: Optional[Request], s: Optional[Served], rec: Optional[Record], data: Data) -> list[dict]:
+    """The lines and records a task is made of, oldest first: the caller's request (or refused file)
+    and outcome, the peer's request (or refusal) and reply, its resume and chain lines, the caller's
+    record and its delivery. ``side`` is "caller" or "peer", or None for resume and chain lines (the
+    audit line does not say whose log held it). Texts are cleaned, not shortened."""
+    events = []
+
+    def add(ts: float, event: str, side: Optional[str], profile: Optional[str], state: str, text: str) -> None:
+        events.append({"ts": round(ts, 3),
+                       "time": datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds"),
+                       "event": event, "side": side, "profile": clean(profile, 64) if profile is not None else None,
+                       "state": state or None, "text": clean(text)})
+
+    out = req.outcome if req else None
+    if req is not None:
+        add(req.ts, "refused" if req.file_refused else "request", "caller", req.home, "", req.text)
+    if out is not None:
+        add(out.ts, "outcome", "caller", out.home,
+            out.state if out.state in ("error", "refused") else short_state(out.state) if out.state else "", out.text)
+    if s is not None:
+        add(s.ts, "refused" if s.rejected else "request", "peer", s.home, "rejected" if s.rejected else "", s.text)
+        if s.reply_ts is not None:
+            add(s.reply_ts, "reply", "peer", s.home, short_state(s.reply_state) if s.reply_state else "", s.reply)
+    task_id = _task_id(req, s, rec)
+    if task_id:
+        for ts, st, text in data.resumes.get(task_id, ()):
+            add(ts, "resume", None, None, short_state(st), text)
+        for ts, st, text in data.chains.get(task_id, ()):
+            add(ts, "chain", None, None, short_state(st), text)
+    if rec is not None:
+        add(rec.created_at, "record", "caller", rec.home, rec.kind, "")
+        if rec.delivered_at is not None:
+            add(rec.delivered_at, "delivered", "caller", rec.home,
+                short_state(rec.result_state) if rec.result_state else "", rec.result_text)
+    events.sort(key=lambda e: e["ts"])
+    return events
 
 
 # ── selection and summary ─────────────────────────────────────────────────────

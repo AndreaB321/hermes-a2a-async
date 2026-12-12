@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "a2a_tasks.py"
-ROW_FIELDS = {"start", "start_ts", "caller", "peer", "mode", "state", "duration_s", "request", "error",
+ROW_FIELDS = {"key", "start", "start_ts", "caller", "peer", "mode", "state", "duration_s", "request", "error",
               "task_id", "rpc_id", "context_id", "message_id", "resumed", "notes", "link", "sources"}
 SUMMARY_FIELDS = {"shown", "matching", "states", "problems", "median_duration_s", "max_duration_s", "pairs",
                   "open", "homes_read", "skipped", "skipped_by_reason"}
@@ -398,6 +398,53 @@ class A2aTasksTest(unittest.TestCase):
         self.assertEqual({k: (r["message_id"], r["context_id"], r["mode"], r["resumed"], r["notes"])
                           for k, r in rows.items()},
                          {"t-j": ("m-j", "c-j", "async", True, []), "t-o": (None, None, "-", False, [])})
+
+    def test_row_keys_are_unique_and_stable(self):
+        t = self.now - 100
+        self.root.audit("alpha", ev(t, "outbound", "beta", "rpc-k", "keyed", "request", mode="blocking"),
+                        line(t + 1, "outbound", "beta", "", "file refused (credentials): /x/.env"),
+                        line(t + 2, "outbound", "beta", "", "file refused (credentials): /x/.env"))
+        self.root.audit("beta", ev(t + 0.5, "inbound", "remote", "t-s", "served only", "request"))
+        self.root.record("alpha", "kk.json", {"peer": "far-peer", "task_id": "t-p", "created_at": t + 3})
+        first = [r["key"] for r in self.root.json()["rows"]]
+        self.assertEqual(sorted(first), ["pending|alpha|t-p", "refused|alpha|1", "refused|alpha|2",
+                                         "request|alpha|rpc-k", "served|beta|t-s"])
+        self.root.audit("alpha", line(t + 4, "outbound", "beta", "", "file refused (credentials): /y/.env"),
+                        ev(t + 5, "outbound", "beta", "rpc-k", "same rpc id", "request"))
+        second = [r["key"] for r in self.root.json()["rows"]]
+        self.assertEqual(set(second) - set(first), {"refused|alpha|3", "request|alpha|rpc-k#2"})
+
+    def test_task_events_in_order(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        try:
+            import a2a_tasks
+        finally:
+            sys.path.remove(str(SCRIPT.parent))
+        t = self.now - 900
+        self.root.audit("alpha", ev(t, "outbound", "beta", "rpc-9", "async job", "request", mode="async"),
+                        ev(t + 1, "outbound", "beta", "task-9", "", "outcome", rpc_id="rpc-9",
+                           state="TASK_STATE_WORKING", mode="async"),
+                        ev(t + 30, "outbound", "beta", "task-9", "sub-call ended", "chain", state="canceled"))
+        self.root.audit("beta", ev(t + 0.5, "inbound", "alpha", "task-9", "async job", "request", mode="async"),
+                        ev(t + 20, "inbound", "alpha", "task-9", "resumed after a gateway restart", "resume",
+                           state="TASK_STATE_WORKING"),
+                        ev(t + 60, "outbound", "alpha", "task-9", "x" * 500, "reply", state="TASK_STATE_FAILED"))
+        self.root.record("alpha", "k9.delivered.json", {
+            "peer": "beta", "task_id": "task-9", "created_at": t + 1.5, "delivered_at": t + 61,
+            "result": {"state": "TASK_STATE_FAILED", "text": "x" * 500}})
+        data = a2a_tasks.load(self.root.path)
+        a2a_tasks.join(data)
+        [(key, req, s, rec)] = a2a_tasks.parts(data)
+        self.assertEqual(key, "request|alpha|rpc-9")
+        events = a2a_tasks.task_events(req, s, rec, data)
+        self.assertEqual([(e["event"], e["side"], e["profile"], e["state"]) for e in events],
+                         [("request", "caller", "alpha", None), ("request", "peer", "beta", None),
+                          ("outcome", "caller", "alpha", "working"), ("record", "caller", "alpha", "delivered"),
+                          ("resume", None, None, "working"), ("chain", None, None, "canceled"),
+                          ("reply", "peer", "beta", "failed"), ("delivered", "caller", "alpha", "failed")])
+        self.assertEqual(len(events[-1]["text"]), 500)
+        short, full = a2a_tasks._row(key, req, s, rec, data), a2a_tasks._row(key, req, s, rec, data, full=True)
+        self.assertEqual((len(short["error"]), len(full["error"])), (300, 500))
 
     # ── filters ──────────────────────────────────────────────────────────
     def _three_tasks(self):

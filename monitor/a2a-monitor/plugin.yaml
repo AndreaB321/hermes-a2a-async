@@ -1,0 +1,4 @@
+manifest_version: 1
+name: a2a-monitor
+version: 0.1.0
+description: "Read-only Hermes dashboard tab showing the A2A calls between the agent profiles of this host, refreshed live."
