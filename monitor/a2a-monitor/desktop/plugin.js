@@ -20,6 +20,9 @@ const LIMIT = 200
 const ALL = '__all__' // Radix Select refuses an empty-string item value
 const OK_STATES = new Set(['completed', 'working', 'submitted', 'open', 'replied', 'sent'])
 const LIVE_STATES = new Set(['open', 'working', 'submitted'])
+// Not a problem and not a success: the request was sent, its outcome is not on record.
+const UNKNOWN_STATES = new Set(['sent'])
+const DETAIL_POLL_MS = 5000
 const WINDOWS = [
   ['1h', 'Last hour'],
   ['24h', 'Last 24 hours'],
@@ -73,8 +76,13 @@ function fmtTime(ts, withDate) {
   return withDate || !today ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + time : time
 }
 
+function stateLabel(state) {
+  return UNKNOWN_STATES.has(state) ? 'unknown outcome' : state
+}
+
 function stateVariant(state) {
   if (isProblem(state)) return 'destructive'
+  if (UNKNOWN_STATES.has(state)) return 'outline'
   if (LIVE_STATES.has(state)) return 'warn'
   if (state === 'completed' || state === 'replied') return 'success'
   return 'outline'
@@ -119,9 +127,10 @@ function useTasks(ctx, since, problems) {
   })
 }
 
-/** The detail of one task, fetched again whenever `version` (the row's state) changes. A NotFound
+/** The detail of one task, fetched again whenever `version` (the row's state) changes and, while
+ *  `live` (the task is not finished), every DETAIL_POLL_MS so its new lines appear. A NotFound
  *  answer is data here, not an error: the panel says the task is no longer on record. */
-function useTask(ctx, key, version) {
+function useTask(ctx, key, version, live) {
   return useQuery({
     queryKey: [PLUGIN_ID, 'task', key, version],
     queryFn: () =>
@@ -130,6 +139,8 @@ function useTask(ctx, key, version) {
         throw new ApiError(String((data && data.error) || 'unknown'))
       }),
     enabled: !!key,
+    refetchInterval: live ? DETAIL_POLL_MS : false,
+    refetchIntervalInBackground: false,
     retry: false
   })
 }
@@ -172,6 +183,7 @@ function SummaryStrip(props) {
     { style: { display: 'flex', flexWrap: 'wrap', gap: 10 }, 'data-a2a': 'summary' },
     h(Stat, { label: 'Calls, ' + windowLabel(props.since), value: String(s.matching) }),
     h(Stat, { label: 'Problems', value: String(s.problems), tone: s.problems ? 'problem' : null }),
+    s.unknown ? h(Stat, { label: 'Unknown outcome', value: String(s.unknown) }) : null,
     h(Stat, { label: 'Open now', value: String(s.open.length), tone: s.open.length ? 'live' : null }),
     h(Stat, { label: 'Refused files', value: String(props.data.refused_files) }),
     h(Stat, { label: 'Median duration', value: fmtDuration(s.median_duration_s) })
@@ -183,7 +195,7 @@ function StateBadge(props) {
   return h(
     'span',
     { style: { display: 'inline-flex', alignItems: 'center', gap: 4 } },
-    h(Badge, { variant: stateVariant(row.state) }, row.state),
+    h(Badge, { variant: stateVariant(row.state) }, stateLabel(row.state)),
     row.resumed ? h('span', { title: 'Resumed after a gateway restart', style: { color: T.faint } }, '*') : null
   )
 }
@@ -506,7 +518,12 @@ function Field(props) {
 }
 
 function DetailPanel(props) {
-  const q = useTask(props.ctx, props.row.key, props.row.state + '|' + props.row.duration_s + '|' + props.row.notes.length)
+  const q = useTask(
+    props.ctx,
+    props.row.key,
+    props.row.state + '|' + props.row.duration_s + '|' + props.row.notes.length,
+    LIVE_STATES.has(props.row.state)
+  )
   const found = q.data && q.data.ok ? q.data : null
   const row = (found && found.row) || props.row
   const events = found ? found.events : null
@@ -528,7 +545,7 @@ function DetailPanel(props) {
             h('span', { style: Object.assign({ color: T.faint }, S.mono) }, fmtTime(ev.ts, true)),
             h('span', { style: { fontWeight: 600 } }, ev.event),
             h('span', { style: { color: T.muted } }, ev.profile ? ev.side + ' ' + ev.profile : ev.side || ''),
-            ev.state ? h(Badge, { variant: stateVariant(ev.state) }, ev.state) : null
+            ev.state ? h(Badge, { variant: stateVariant(ev.state) }, stateLabel(ev.state)) : null
           ),
           ev.text ? h('div', { style: { color: T.muted, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginTop: 2 } }, ev.text) : null
         )

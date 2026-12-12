@@ -16,7 +16,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent / "a2a_tasks.py"
 ROW_FIELDS = {"key", "start", "start_ts", "caller", "peer", "mode", "state", "duration_s", "request", "error",
               "task_id", "rpc_id", "context_id", "message_id", "resumed", "notes", "link", "sources"}
-SUMMARY_FIELDS = {"shown", "matching", "states", "problems", "median_duration_s", "max_duration_s", "pairs",
+SUMMARY_FIELDS = {"shown", "matching", "states", "problems", "unknown", "median_duration_s", "max_duration_s", "pairs",
                   "open", "homes_read", "skipped", "skipped_by_reason"}
 
 
@@ -142,6 +142,25 @@ class A2aTasksTest(unittest.TestCase):
         self.assertEqual(rows["no peer line"]["state"], "sent")
         problems = self.root.json("--problems")["rows"]
         self.assertEqual([r["request"] for r in problems], ["never answered"])
+
+    def test_sent_is_an_unknown_outcome_not_a_problem(self):
+        t = self.now - 100
+        self.root.audit("alpha", line(t, "outbound", "far-peer", "rpc-s1", "no peer line one"),
+                        line(t + 1, "outbound", "far-peer", "rpc-s2", "no peer line two"),
+                        line(t + 2, "outbound", "beta", "rpc-n", "never answered"))
+        self.root.audit("beta", line(t + 2.01, "inbound", "alpha", "task-n", "never answered"),
+                        line(t + 3, "inbound", "gamma", "task-ok", "fine job"),
+                        line(t + 4, "outbound", "gamma", "task-ok", "done"))
+        s = self.root.json()["summary"]
+        self.assertEqual(s["states"], {"sent": 2, "no-reply": 1, "replied": 1})
+        self.assertEqual((s["problems"], s["unknown"]), (1, 2))
+        self.assertEqual({(p["caller"], p["peer"]): (p["count"], p["problems"]) for p in s["pairs"]},
+                         {("alpha", "far-peer"): (2, 0), ("alpha", "beta"): (1, 1), ("gamma", "beta"): (1, 0)})
+        self.assertEqual(self.root.json("--problems")["summary"]["unknown"], 0)
+        sent = self.root.json("--state", "sent")
+        self.assertEqual(sorted(r["request"] for r in sent["rows"]), ["no peer line one", "no peer line two"])
+        self.assertEqual((sent["summary"]["unknown"], sent["summary"]["problems"]), (2, 0))
+        self.assertIn("; problems 1; unknown outcome 2; ", self.root.run().stdout)
 
     def test_failure_marker_reply_is_failed_with_error(self):
         t = self.now - 100

@@ -52,14 +52,15 @@ now. The picture is the page with sample data.
 
 ![The A2A page with sample data: summary, agent map, task table and the detail of one call](docs/a2a-page.png)
 
-- **Summary**: calls, problems, calls open now, refused files and the median duration in the chosen window.
+- **Summary**: calls, problems, calls open now, refused files and the median duration in the chosen window,
+  and the calls with an unknown outcome when there are any.
 - **Agent map**: one circle per agent and one arrow per pair. An arrow is dashed and moving while a call on it
   is open, and red when its last call was a problem. Clicking an agent filters the table.
 - **Tasks**: open calls first with their running time, then the finished ones, newest first. Filters for the
   window (1 hour, 24 hours, 7 days), the agent, the state and "problems only". `*` marks a call resumed after a
   gateway restart.
 - **Detail**: the events of the selected call in order, with the ids that join the caller's and the peer's
-  lines.
+  lines, refreshed every 5 seconds while the call is still running.
 
 The page only reads the audit logs and the async records; it changes nothing and cannot cancel a call. Install
 it on the Hermes host:
@@ -365,7 +366,7 @@ START                CALLER  PEER        MODE      STATE       DURATION  REQUEST
 2026-12-12 01:49:33  alpha   beta        -         replied        47.0s  Check the disk usage of /srv and report the largest directories
 
 6 tasks shown of 6 matching, since 2026-12-11 02:37:33 (3 profiles read under /home/user/.hermes)
-States: refused 1, open 1, rejected 1, failed 1, completed 1, replied 1; problems 3; duration median 47.0s, max 5m00s
+States: refused 1, open 1, rejected 1, failed 1, completed 1, replied 1; problems 3; unknown outcome 0; duration median 47.0s, max 5m00s
 Resumed after a gateway restart (state marked *): 1 of the rows shown
 Caller -> peer: tasks, problems, median, max duration
   alpha -> beta: 4, 1 problems, median 2m53s, max 5m00s
@@ -388,6 +389,9 @@ that failed or canceled a task shows as a `note:` under its row. `--json` adds `
 Lines written by older versions of the plugin carry none of these fields. For those lines only, the caller's
 and the peer's lines are joined by identical text within 30 s (link `text+time`) or a record by peer and time
 (link `peer+time`), each only when unique; `replied`, `sent` and `-` then mark what those lines cannot tell.
+`sent` means that only the caller's request line exists: the outcome is unknown. It is not counted as a problem,
+nor as a success: the footer and `--json` (`summary.unknown`) count it as "unknown outcome", and the live view
+shows it with that label in a neutral colour.
 Tests: `python3 scripts/test_a2a_tasks.py`.
 
 ### Live view: details
@@ -395,13 +399,13 @@ Tests: `python3 scripts/test_a2a_tasks.py`.
 `monitor/a2a-monitor/` is the live A2A view. It shows the same tasks as `scripts/a2a_tasks.py` and refreshes every 2 seconds while visible:
 
 - a summary strip: calls and problems in the chosen window, async tasks open now, refused files, median
-  duration;
+  duration, and the calls with an unknown outcome (state `sent`) when there are any;
 - an agent map: one node per profile, one arrow per caller and peer, animated while a task on it is open and
   red when its last task was a problem; hovering an arrow shows its counts, clicking a node filters the table;
 - the task table: open tasks first with their elapsed time, then finished ones newest first, with filters for
   agent, state, problems only and the window (1 hour, 24 hours, 7 days);
 - a detail panel for the selected task: its lines and records in order with their times, the full error and
-  the chain notes.
+  the chain notes, fetched again every 5 seconds while the task is open, working or submitted.
 
 The monitor is read-only: its data routes (`GET /api/plugins/a2a-monitor/tasks` and `/task`) read the audit logs and
 async records under the Hermes root (`$HERMES_ROOT`, else the root of `$HERMES_HOME`, else `~/.hermes`),
