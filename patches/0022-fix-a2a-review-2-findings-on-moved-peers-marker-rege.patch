@@ -1,7 +1,7 @@
 From 16230c4da592688312ca161e421d752d0422a2ed Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:56:51 +0000
-Subject: [PATCH 22/30] fix(a2a): review 2 findings on moved peers, marker
+Subject: [PATCH 22/45] fix(a2a): review 2 findings on moved peers, marker
  regex, task targets and peer errors
 
 - a record stores the origin of the peer's configured url (peer_origin); a moved peer is judged

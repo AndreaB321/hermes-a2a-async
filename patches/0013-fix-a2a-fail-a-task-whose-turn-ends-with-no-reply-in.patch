@@ -1,7 +1,7 @@
 From 3ffc641ef9da779f5553bb192dd2e8383cc2b937 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:57:35 +0000
-Subject: [PATCH 13/30] fix(a2a): fail a task whose turn ends with no reply
+Subject: [PATCH 13/45] fix(a2a): fail a task whose turn ends with no reply
  instead of completing it empty
 
 A turn that ends with no text and no files now resolves FAILED: with an

@@ -1,7 +1,7 @@
 From dcef4f014ef8965f51f3ac8283abee839274f357 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 06:59:03 +0000
-Subject: [PATCH 14/30] fix(a2a): async call blocks when the session cannot be
+Subject: [PATCH 14/45] fix(a2a): async call blocks when the session cannot be
  woken; key pending records by peer, url and task
 
 An async a2a_call from a turn that serves an inbound A2A task (or from a session

@@ -1,0 +1,219 @@
+From dd5928bdea08698cf7dda274b69e4f1d2ac87716 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:44:20 +0000
+Subject: [PATCH 36/45] fix(a2a): audit lines survive hostile values and are
+ written once per call on every path
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/security.py      |   9 ++-
+ plugins/platforms/a2a/tools.py         |  26 +++---
+ tests/plugins/test_a2a_audit_fields.py | 107 ++++++++++++++++++++++++-
+ 3 files changed, 127 insertions(+), 15 deletions(-)
+
+diff --git a/plugins/platforms/a2a/security.py b/plugins/platforms/a2a/security.py
+index 6e880ba475..ea0c5f0ba3 100644
+--- a/plugins/platforms/a2a/security.py
++++ b/plugins/platforms/a2a/security.py
+@@ -375,12 +375,15 @@ _AUDIT_EXTRA = ("message_id", "mode", "state", "context_id", "agent", "rpc_id",
+ 
+ def audit(direction: str, peer: str, task_id: str, summary: str, **extra: Any) -> None:
+     """Append an audit record (direction: inbound | outbound | push). Never raises.
+-    ``extra``: only the keys of ``_AUDIT_EXTRA``, kept when not empty, as strings cut at 200 chars."""
++    ``extra``: only the keys of ``_AUDIT_EXTRA``, kept when not empty, as strings cut at 200 chars
++    (``peer`` and ``task_id`` too: both can come from a peer). Written ASCII-escaped, so a lone
++    surrogate cannot fail the write and U+2028 / U+0085 cannot split the line for a reader."""
+     try:
+         from hermes_constants import get_hermes_home, mkdir_under_hermes_home
+-        rec = {"ts": time.time(), "direction": direction, "peer": peer, "task_id": task_id, "summary": (summary or "")[:500]}
++        rec = {"ts": time.time(), "direction": direction, "peer": str(peer)[:200], "task_id": str(task_id)[:200],
++               "summary": (summary or "")[:500]}
+         rec.update({k: str(extra[k])[:200] for k in _AUDIT_EXTRA if extra.get(k) not in (None, "")})
+         with (mkdir_under_hermes_home(get_hermes_home()) / "a2a_audit.jsonl").open("a", encoding="utf-8") as fh:
+-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
++            fh.write(json.dumps(rec) + "\n")
+     except Exception:
+         logger.debug("A2A: audit write failed", exc_info=True)
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index e5afa7380c..09a0060bc4 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -132,17 +132,17 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+     mode = "async" if (configuration or {}).get("returnImmediately") else "blocking"
+     security.audit("outbound", agent_label, rpc_body["id"], safe_message, message_id=rpc_params["message"].get("messageId"),
+                    mode=mode, context_id=ctx, event="request")
+-    protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
+-    protocol.metrics.outbound_total += 1
+-    try:
++    try:  # from here on every path writes exactly one outcome line
++        protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
++        protocol.metrics.outbound_total += 1
+         resp = _http_post_json(rpc_url, rpc_body, headers, timeout)
+         if "error" in resp:
+             raise ValueError(f"Peer '{agent_label}' returned an error: {resp['error'].get('message', resp['error'])}")
++        payload = protocol.unwrap_send_message_response(resp.get("result", {}))
+     except BaseException as e:  # the send was refused or never arrived: the staged copies would only linger
+-        exchange.remove_staged(staged, ctx)
+         _audit_outcome(agent_label, rpc_body["id"], mode, ctx, error=str(e))
++        exchange.remove_staged(staged, ctx)
+         raise
+-    payload = protocol.unwrap_send_message_response(resp.get("result", {}))
+     _audit_outcome(agent_label, rpc_body["id"], mode, ctx, payload=payload)
+     if staged and isinstance(payload, dict) and (payload.get("status") or {}).get("state") == protocol.STATE_REJECTED:
+         exchange.remove_staged(staged, ctx)  # busy context, anti-loop...: the peer took no file
+@@ -150,11 +150,16 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+ 
+ 
+ def _audit_outcome(agent_label: str, rpc_id: str, mode: str, ctx: str, payload: Any = None, error: str = "") -> None:
+-    """The caller's outcome line of one SendMessage: the peer's task id and state, or the error."""
++    """The caller's outcome line of one SendMessage: the peer's task id and state, or the error (redacted
++    like the request). A payload or status of the wrong shape is state ``error``."""
+     task = payload if isinstance(payload, dict) else {}
+-    state = "error" if error else str((task.get("status") or {}).get("state") or "")
+-    security.audit("outbound", agent_label, "" if error else str(task.get("id") or ""), error, rpc_id=rpc_id, state=state,
+-                   mode=mode, context_id=ctx, event="outcome")
++    status = task.get("status") or {}
++    if error or not isinstance(payload, dict) or not isinstance(status, dict):
++        state = "error"
++    else:
++        state = str(status.get("state") or "")
++    security.audit("outbound", agent_label, "" if error else str(task.get("id") or ""), security.redact_outbound(error),
++                   rpc_id=rpc_id, state=state, mode=mode, context_id=ctx, event="outcome")
+ 
+ 
+ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
+@@ -690,7 +695,8 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
+                           matches: list[tuple[str, dict]]) -> str:
+     results: list[tuple[str, str]] = []
+     with ThreadPoolExecutor(max_workers=min(len(matches), _ORCHESTRATE_MAX_WORKERS)) as pool:
+-        futures = {pool.submit(_call_peer_sync, name, entry, message, context_id): name for name, entry in matches}
++        futures = {pool.submit(contextvars.copy_context().run, _call_peer_sync, name, entry, message, context_id): name
++                   for name, entry in matches}  # each call keeps this call's profile and session scope
+         for fut in as_completed(futures):
+             name = futures[fut]
+             try:
+diff --git a/tests/plugins/test_a2a_audit_fields.py b/tests/plugins/test_a2a_audit_fields.py
+index cabb92c52c..fef0ec1456 100644
+--- a/tests/plugins/test_a2a_audit_fields.py
++++ b/tests/plugins/test_a2a_audit_fields.py
+@@ -10,8 +10,8 @@ import threading
+ import pytest
+ 
+ from plugins.platforms.a2a import protocol, security, tools
+-from tests.plugins.test_a2a_async import _adapter, _live, _send
+-from tests.plugins.test_a2a_async_client import FakeCtx, _call, _config, _home, _start
++from tests.plugins.test_a2a_async import _adapter, _live, _rpc, _send
++from tests.plugins.test_a2a_async_client import FakeCtx, _call, _config, _home, _in_home, _start
+ from tests.waiting import wait_until
+ 
+ pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
+@@ -145,3 +145,106 @@ def test_busy_context_refusal_leaves_a_rejected_line(monkeypatch):
+     assert (rec["direction"], rec["state"], rec["context_id"], rec["task_id"]) == (
+         "inbound", "rejected", first["contextId"], busy["id"])
+     assert rec["summary"].startswith("context busy:")
++
++
++# ── hostile values and one outcome line per request ─────────────────────────
++
++def test_a_lone_surrogate_in_the_message_id_still_writes_the_inbound_line(monkeypatch):
++    adapter, url, _ = _adapter(monkeypatch)
++    msg = protocol.text_message(protocol.ROLE_USER, "hello", context_id="")
++    msg["messageId"] = "\ud800x"
++
++    def flow():
++        _rpc(url, "SendMessage", {"message": msg, "configuration": {"returnImmediately": True}})
++        wait_until(lambda: _event("reply"), what="the server's reply line")
++
++    _live(adapter, flow)
++    raw = (_home() / "a2a_audit.jsonl").read_text(encoding="utf-8")
++    assert raw.isascii()
++    (inb,) = _event("request", direction="inbound")
++    assert inb["message_id"] == "\ud800x"
++
++
++def test_peer_and_task_id_are_cut_at_200_chars():
++    security.audit("outbound", "p" * 300, "t" * 2_000_000, "s", event="outcome")
++    rec = _lines()[-1]
++    assert (rec["peer"], rec["task_id"]) == ("p" * 200, "t" * 200)
++
++
++def test_line_separators_in_values_do_not_split_the_record():
++    security.audit("inbound", "p q", "t1", "a b\x85c d\re", context_id="c\x85d")
++    security.audit("inbound", "p", "t2", "after")
++    raw = (_home() / "a2a_audit.jsonl").read_text(encoding="utf-8")
++    assert len(raw.splitlines()) == 2
++    assert [r["summary"] for r in _lines()] == ["a b\x85c d\re", "after"]
++
++
++def test_blocking_fan_out_audits_into_the_caller_s_profile_home(monkeypatch, peer, tmp_path):
++    beta = tmp_path / "profile-beta"
++    beta.mkdir()
++    _config(monkeypatch, peer.url, is_async=False)
++    out = _in_home(beta, lambda: tools.a2a_orchestrate({"capability": "*", "message": "do it", "wait": True}))
++    assert peer.reply in out
++    lines = [json.loads(line) for line in (beta / "a2a_audit.jsonl").read_text(encoding="utf-8").splitlines()]
++    assert [r["event"] for r in lines] == ["request", "outcome"]
++    assert _event("request") == []
++
++
++@pytest.mark.parametrize("body", [[1, 2], {"result": {"task": {"id": "t9", "status": "working"}}}],
++                         ids=["list-body", "string-status"])
++def test_a_malformed_peer_answer_writes_one_error_outcome(monkeypatch, peer, body):
++    _config(monkeypatch, peer.url, is_async=False)
++    monkeypatch.setattr(tools, "_http_post_json", lambda *a, **k: body)
++    _call({})
++    (req,) = _event("request")
++    (out,) = _event("outcome")
++    assert (out["rpc_id"], out["state"]) == (req["task_id"], "error")
++
++
++def test_list_body_still_raises_the_same_error_to_the_tool(monkeypatch, peer):
++    _config(monkeypatch, peer.url, is_async=False)
++    monkeypatch.setattr(tools, "_http_post_json", lambda *a, **k: [1, 2])
++    with pytest.raises(AttributeError, match="'list' object has no attribute 'get'"):
++        tools._post_send_message("peer", {"url": peer.url}, "hi", "")
++
++
++def test_a_persist_failure_writes_one_error_outcome(monkeypatch, peer):
++    _config(monkeypatch, peer.url, is_async=False)
++
++    def refuse(*_a, **_k):
++        raise OSError("disk full")
++
++    monkeypatch.setattr(protocol, "persist_message", refuse)
++    with pytest.raises(OSError, match="disk full"):
++        tools._post_send_message("peer", {"url": peer.url}, "hi", "")
++    (req,) = _event("request")
++    (out,) = _event("outcome")
++    assert (out["rpc_id"], out["state"], out["summary"]) == (req["task_id"], "error", "disk full")
++    assert peer.sends == []
++
++
++def test_the_peer_s_error_text_is_redacted_in_the_outcome(monkeypatch, peer):
++    _config(monkeypatch, peer.url, is_async=False)
++    monkeypatch.setattr(tools, "_http_post_json", lambda *a, **k: {"error": {"message": "mail bob@example.com"}})
++    _call({})
++    (out,) = _event("outcome")
++    assert "bob@example.com" not in out["summary"] and "[redacted-email]" in out["summary"]
++
++
++# ── server lines of a served agent ──────────────────────────────────────────
++
++def test_served_agent_slug_on_the_inbound_line_and_the_anti_loop_refusal(monkeypatch):
++    from gateway.config import PlatformConfig
++    from plugins.platforms.a2a.adapter import A2AAdapter
++
++    monkeypatch.setenv("A2A_MAX_PINGPONG_TURNS", "1")
++    adapter = A2AAdapter(PlatformConfig(enabled=True, extra={"agents": {"dev": {"profile": "dev", "tenant": "dev"}}}))
++    adapter._forward_to_profile = lambda *a, **k: ("dev reply", protocol.STATE_COMPLETED)  # type: ignore[method-assign]
++    for text in ("hello", "again"):
++        msg = protocol.text_message(protocol.ROLE_USER, text, context_id="ctx-loop")
++        adapter._prepare_task({"tenant": "dev", "message": msg}, "peer-x", agent=adapter._agents["dev"])
++    (inb,) = _event("request", direction="inbound")
++    assert (inb["agent"], inb["peer"], inb["context_id"]) == ("dev", "peer-x", "ctx-loop")
++    (ref,) = _event("refused")
++    assert (ref["direction"], ref["state"], ref["context_id"]) == ("inbound", "rejected", "ctx-loop")
++    assert ref["summary"].startswith("Anti-loop protection: context ctx-loop exceeded 1 turns.")
+-- 
+2.47.3
+

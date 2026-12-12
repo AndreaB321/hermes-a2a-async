@@ -1,0 +1,1039 @@
+From ddc72ade13774f79a72758d36603eda5b7d99175 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:01:35 +0000
+Subject: [PATCH 34/45] feat(a2a): async calls made while serving an async A2A
+ task (A -> B -> C)
+
+A turn serving an inbound async task may call another peer async when the
+task is open, the gateway would authorize the injected result turn for the
+calling peer, and the chain is below 3 hops (message metadata
+hermes.a2a.hop, clamped to [0, 16]). The record names the inbound task and
+its hop. While calls are outstanding the task's reply is progress
+("waiting for peers: ..."); the injected turn's reply completes it, and the
+10-minute settle rule starts only once no call is outstanding. Results go
+only into a still-open task whose session runs no turn; calls of a task
+that ended (cancel, failure, restart) are retired and cancelled at peers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md   |   6 +
+ plugins/platforms/a2a/README.md   |  20 +-
+ plugins/platforms/a2a/adapter.py  |  28 +-
+ plugins/platforms/a2a/chain.py    | 140 ++++++++++
+ plugins/platforms/a2a/follower.py | 167 ++++++++----
+ plugins/platforms/a2a/tools.py    |  32 ++-
+ tests/plugins/test_a2a_chain.py   | 411 ++++++++++++++++++++++++++++++
+ 7 files changed, 736 insertions(+), 68 deletions(-)
+ create mode 100644 plugins/platforms/a2a/chain.py
+ create mode 100644 tests/plugins/test_a2a_chain.py
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index 6e2e1fb757..bdc8afe2fc 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -27,6 +27,12 @@ must not touch core files.** A2A now lives entirely under
+   `<profile home>/a2a_pending/`, and the result injected later by the
+   follower (below); blocking fallback when the profile has no running
+   follower, no `allow_gateway_injection` grant, or no caller session.
++  Inside a turn serving an inbound async task the call may be async too
++  (chain A -> B -> C, `chain.py`): the record names the inbound task and
++  its hop; the task stays working while calls are outstanding; results go
++  only into a still-open task (else retired and cancelled at the peer);
++  the calling peer must pass the gateway's injection authorization
++  (`A2A_ALLOWED_USERS`, ...) and the hop must be below 3.
+ - `a2a_list()` — configured peers + persisted conversations + metrics.
+ - `a2a_history(context_id, limit?)` — recall a persisted conversation
+   (this is the production consumer of the persistence layer).
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 273a6f6cc3..27e0218b1b 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -155,10 +155,22 @@ It uses `hermes/askTask`, a **Hermes extension** to A2A JSON-RPC (params
+ `a2a_call` runs blocking instead, and says so in its result, when the A2A
+ platform is not connected in this process for the calling profile (e.g. the
+ CLI), when `allow_gateway_injection` is not granted, when the call has no
+-session to deliver to, when the calling turn is itself serving an A2A task
+-or its session cannot be woken later, or when the profile already follows
+-50 pending async tasks. A peer that finishes at once has its reply returned
+-directly, with no pending record.
++session to deliver to, when its session cannot be woken later, or when the
++profile already follows 50 pending async tasks. A peer that finishes at once
++has its reply returned directly, with no pending record.
++
++Chained calls (A -> B -> C): a turn serving an inbound **async** task may call
++another peer async. The task then stays working: B's reply is shown to A as
++progress (`waiting for peers: ...`), C's result arrives in B's session as a new
++turn, and the reply of the turn after the last outstanding result completes
++A's task. Cancelling B's task, or B's task ending otherwise (also a restart),
++cancels its outstanding calls at their peers and delivers nothing. Such a call
++runs blocking, with a note saying why, when the inbound task is blocking, when
++the calling peer is not authorized for that later turn (add its name to
++`A2A_ALLOWED_USERS`, or use `A2A_ALLOW_ALL_USERS`, `GATEWAY_ALLOWED_USERS` or
++pairing: the adapter's own bearer-token grant does not cover injected turns),
++or when the task is already 3 async hops deep (message metadata
++`hermes.a2a.hop`). `a2a_orchestrate` inside an A2A task runs blocking.
+ 
+ ### Files (same host only)
+ 
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index d976f00938..b00240175f 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -32,7 +32,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+ from gateway.config import Platform
+ from gateway.platforms._shared import coerce_port as _to_int, get_scoped_secret as _get_scoped_secret
+ 
+-from . import ask, exchange, follower, protocol, security
++from . import ask, chain, exchange, follower, protocol, security
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -448,6 +448,7 @@ class A2AAdapter(BasePlatformAdapter):
+         # Async tasks waiting for background work: task_id -> {"reply": the final reply that made it
+         # wait, "idle_since": when the watchdog first saw no such process or turn (None meanwhile)}.
+         self._awaiting_bg: dict[str, dict] = {}
++        self._task_hops: dict[str, int] = {}  # async task_id -> its chain hop (chain.py)
+ 
+     @property
+     def name(self) -> str:
+@@ -489,6 +490,7 @@ class A2AAdapter(BasePlatformAdapter):
+             logger.error("A2A: exposed on non-loopback bind %s with no A2A_TRUSTED_PEERS; every dispatch will be refused (403). "
+                          "Set A2A_TRUSTED_PEERS, or A2A_ALLOW_ALL_USERS=true for a trusted network.", self.host)
+         self._wire_plugin_handlers(None)  # plugin-registered native handlers
++        chain.retire_orphaned_outbound(self)  # before the follower could deliver one of them
+         self._follower = follower.start_follower(self._scope_ctx)
+         scope = self._scope_ctx.copy()
+         _daemon_thread(lambda: scope.run(follower.cleanup_files), "a2a-files-cleanup")
+@@ -520,6 +522,7 @@ class A2AAdapter(BasePlatformAdapter):
+             self._deferred.clear()
+             self._deferred_timers.clear()
+             self._awaiting_bg.clear()
++            self._task_hops.clear()
+ 
+     def _watchdog_loop(self) -> None:
+         """Background thread that fails orphaned tasks (keeps them queryable)."""
+@@ -566,7 +569,8 @@ class A2AAdapter(BasePlatformAdapter):
+                        for tid in self._awaiting_bg]
+         settled = []
+         for tid, session_key, baseline in waiting:
+-            busy = self._session_running(session_key) or bool(_session_processes(session_key, notifying=True) - baseline)
++            busy = (self._session_running(session_key) or bool(_session_processes(session_key, notifying=True) - baseline)
++                    or chain.outstanding(self, tid) > 0)
+             with self._pending_lock:
+                 state = self._awaiting_bg.get(tid)
+                 if state is None or busy or state["idle_since"] is None:
+@@ -797,20 +801,31 @@ class A2AAdapter(BasePlatformAdapter):
+         with self._pending_lock:
+             session_key = self._async_tasks.get(task_id, ("", "", 0.0))[1]
+             baseline = self._bg_baseline.get(task_id, frozenset())
+-        if _session_processes(session_key, notifying=True) - baseline:
++        procs = bool(_session_processes(session_key, notifying=True) - baseline)
++        if procs or chain.outstanding(self, task_id):  # never under _pending_lock: it takes the follower's
+             with self._pending_lock:
+                 entry = self._pending.get(task_id)
+                 waits = entry is not None and not entry[1].done()
+                 if waits:
+                     self._awaiting_bg[task_id] = {"reply": text, "idle_since": None}
+             if waits:
+-                logger.info("A2A: async task %s waits for the background processes of session %s", task_id, session_key)
+-                self.tasks.set_progress(task_id, security.redact_outbound(_BACKGROUND_PREFIX + text.strip())[:_MAX_PROGRESS])
++                logger.info("A2A: async task %s waits for %s", task_id,
++                            f"the background processes of session {session_key}" if procs else "its calls to peers")
++                prefix = _BACKGROUND_PREFIX if procs else chain.WAITING_PREFIX
++                self.tasks.set_progress(task_id, security.redact_outbound(prefix + text.strip())[:_MAX_PROGRESS])
+                 return True
+         with self._pending_lock:
+             self._awaiting_bg.pop(task_id, None)
+         return self._resolve_task(task_id, protocol.STATE_COMPLETED, text)
+ 
++    def open_async_task(self, context_id: str = "", task_id: str = "") -> str:
++        """The live async task of ``context_id`` (or ``task_id`` when it is one) still waiting for its
++        reply, else "": a task whose turn may make chained async calls (chain.py)."""
++        with self._pending_lock:
++            tid = task_id or self._async_contexts.get(context_id, "")
++            entry = self._pending.get(tid)
++            return tid if tid in self._async_tasks and entry is not None and not entry[1].done() else ""
++
+     def _awaiting_task_of(self, context_id: str) -> str:
+         """The async task of ``context_id`` waiting for background work, or ""."""
+         with self._pending_lock:
+@@ -854,6 +869,7 @@ class A2AAdapter(BasePlatformAdapter):
+         with self._pending_lock:
+             entry = self._async_tasks.pop(task_id, None)
+             self._bg_baseline.pop(task_id, None)
++            self._task_hops.pop(task_id, None)
+             if entry and self._async_contexts.get(entry[0]) == task_id:
+                 self._async_contexts.pop(entry[0], None)
+ 
+@@ -870,6 +886,7 @@ class A2AAdapter(BasePlatformAdapter):
+                                                              (protocol.STATE_FAILED, "[agent did not reply in time]")))
+         finally:
+             self._release_async(pending["task_id"])
++            chain.task_ended(self, pending["task_id"])  # its calls still outstanding are cancelled
+ 
+     def _scope_for_agent(self, agent: Optional[dict]) -> tuple[str, str]:
+         row = agent or self._agents[""]
+@@ -991,6 +1008,7 @@ class A2AAdapter(BasePlatformAdapter):
+             with self._pending_lock:
+                 self._async_tasks[task_id] = (context_id, session_key, time.time())
+                 self._async_contexts[context_id] = task_id
++                self._task_hops[task_id] = chain.read_hop(params)
+         try:
+             asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
+         except Exception as e:  # any failure to hand the task over is answered as a failed task
+diff --git a/plugins/platforms/a2a/chain.py b/plugins/platforms/a2a/chain.py
+new file mode 100644
+index 0000000000..cc5082cdfd
+--- /dev/null
++++ b/plugins/platforms/a2a/chain.py
+@@ -0,0 +1,140 @@
++"""Chained async A2A calls (A -> B -> C): an ``a2a_call`` made while serving an async inbound task.
++
++B's turn serving A's async task may call C async when the task is still open, the result's injected
++turn will be authorized by the gateway, and the chain is not too deep (``route``). The pending record
++of that call names the inbound task (``inbound``) and its depth (``hop``). B's final reply is then
++interim while the task has outstanding calls (``outstanding``): the task stays WORKING and the reply
++of the turn the result injects completes it. The follower injects a result only into a task still
++open, and not while its session runs a turn (``delivery_gate``); calls of a task that ended are
++retired and cancelled at their peers (``task_ended``), and so are those of every task a restart
++lost (``retire_orphaned_outbound``)."""
++
++from __future__ import annotations
++
++import logging
++from typing import Any
++
++from . import follower, security
++
++logger = logging.getLogger(__name__)
++
++HOP_KEY = "hermes.a2a.hop"  # Message metadata: async hops before the task carrying it (absent = 0)
++MAX_HOP = 3  # an async call from a task at this hop or deeper runs blocking
++_HOP_CAP = 16  # a peer-supplied hop is clamped into [0, _HOP_CAP]
++WAITING_PREFIX = "waiting for peers: "
++OPEN, BUSY, ENDED = "open", "busy", "ended"
++
++BLOCKING_HOPS = ("ran blocking: this task is already {hop} async A2A hops deep (limit {limit}); deeper calls "
++                 "run blocking so a chain of agents cannot loop forever")
++BLOCKING_UNAUTHORIZED = ("ran blocking: the result would arrive as a new turn in this session, and the gateway "
++                         "would not authorize that turn for peer '{peer}'; add it to A2A_ALLOWED_USERS (or "
++                         "A2A_ALLOW_ALL_USERS / GATEWAY_ALLOWED_USERS / pairing) to let it call peers async")
++BLOCKING_NO_RUNNER = "ran blocking: the gateway runner that authorizes a later result turn is not reachable"
++
++
++def read_hop(params: dict) -> int:
++    """The hop counter a peer put in the message metadata; missing or malformed counts as 0."""
++    msg = params.get("message") if isinstance(params, dict) else None
++    meta = msg.get("metadata") if isinstance(msg, dict) else None
++    raw = meta.get(HOP_KEY) if isinstance(meta, dict) else None
++    if raw is None or isinstance(raw, bool):
++        return 0
++    try:
++        return min(max(int(raw), 0), _HOP_CAP)
++    except (TypeError, ValueError, OverflowError):
++        return 0
++
++
++def hop_metadata(hop: Any) -> dict | None:
++    """The metadata an outgoing message carries for a call made at ``hop`` (None: no chain)."""
++    return {HOP_KEY: int(hop)} if hop else None
++
++
++def adapter_of(fol: Any) -> Any:
++    """The live A2A adapter whose follower is ``fol`` (the calling profile's), or None."""
++    from .adapter import _live_adapters
++    return next((a for a in list(_live_adapters) if a._follower is fol), None)
++
++
++def route(fol: Any, blocking_note: str) -> tuple[dict, int, str]:
++    """For a tool call in a session serving an inbound A2A task: (inbound, hop of the new call, "")
++    when it may run async, else ({}, 0, why it runs blocking; ``blocking_note`` for a task that is
++    not an open async one)."""
++    from gateway.session_context import get_session_env
++    context_id = get_session_env("HERMES_SESSION_CHAT_ID", "")
++    adapter = adapter_of(fol)
++    task_id = adapter.open_async_task(context_id) if adapter is not None and context_id else ""
++    if not task_id:
++        return {}, 0, blocking_note
++    with adapter._pending_lock:
++        hop, session_key = adapter._task_hops.get(task_id, 0), adapter._task_sessions.get(task_id, "")
++    if hop >= MAX_HOP:
++        return {}, 0, BLOCKING_HOPS.format(hop=hop, limit=MAX_HOP)
++    peer = get_session_env("HERMES_SESSION_USER_ID", "")
++    check = getattr(getattr(adapter, "gateway_runner", None), "_plugin_injection_authorized", None)
++    if not callable(check):
++        return {}, 0, BLOCKING_NO_RUNNER
++    source = adapter.build_source(chat_id=context_id, chat_name=f"a2a:{peer}", chat_type="dm", user_id=peer,
++                                  user_name=peer)
++    if check(source, plugin_id=getattr(fol.ctx, "plugin_id", ""), target=f"a2a chain pre-check task={task_id}") is not True:
++        return {}, 0, BLOCKING_UNAUTHORIZED.format(peer=security.safe_label(peer))
++    return {"task_id": task_id, "context_id": context_id, "session_key": session_key}, hop + 1, ""
++
++
++def outstanding(adapter: Any, task_id: str) -> int:
++    """Async calls of ``task_id`` whose result was not injected yet (never under ``_pending_lock``)."""
++    fol = adapter._follower
++    return fol.outstanding(task_id) if fol is not None else 0
++
++
++def delivery_gate(fol: Any, rec: dict) -> str:
++    """OPEN: inject the result of ``rec`` (a call made serving an inbound task); BUSY: that task's
++    session runs a turn, whose reply must still see the call outstanding; ENDED: retire it."""
++    inbound = rec["inbound"]
++    adapter = adapter_of(fol)
++    if adapter is None or adapter.open_async_task(inbound.get("context_id", "")) != inbound.get("task_id"):
++        return ENDED
++    return BUSY if adapter._session_running(inbound.get("session_key", "")) else OPEN
++
++
++def cancel_at_peers(recs: list[dict], why: str) -> None:
++    """Best-effort CancelTask of calls no longer awaited (a failure is logged with its traceback)."""
++    from . import tools
++    for rec in recs:
++        security.audit("outbound", rec.get("peer", ""), rec["task_id"], why, event="chain", state="canceled",
++                       context_id=rec.get("context_id", ""))
++        try:
++            tools._task_rpc("CancelTask", {**rec, "pending": True})
++        except Exception:
++            logger.warning("A2A: CancelTask of chained call %s at %s failed", rec["task_id"], rec.get("rpc_url"),
++                           exc_info=True)
++
++
++def retire_unserved(fol: Any, recs: list[dict], why: str) -> None:
++    """Retire ``recs`` (their inbound task ended): tombstones, nothing injected; peers still working
++    on one are sent CancelTask."""
++    if recs:
++        logger.info("A2A: %d chained call(s) retired: %s", len(recs), why)
++        cancel_at_peers(fol.retire_unserved(recs), why)
++
++
++def task_ended(adapter: Any, task_id: str) -> None:
++    """An async inbound task ended (completed, failed, cancelled): its outstanding calls are retired."""
++    fol = adapter._follower
++    if fol is not None and fol.running:
++        retire_unserved(fol, fol.serving(task_id), f"inbound task {task_id} ended")
++
++
++def retire_orphaned_outbound(adapter: Any) -> list[dict]:
++    """At ``connect()``, before the follower follows anything: the calls made serving inbound tasks
++    that are not live in this process (a restart failed them) are retired, nothing injected, and
++    cancelled at their peers (in a thread: connect runs on the event loop). Kept apart on purpose:
++    once inbound tasks survive a restart, this keeps their calls instead."""
++    scope = adapter._scope_ctx.copy()
++    cancel = scope.run(follower.retire_records, lambda task_id: not adapter.open_async_task(task_id=task_id))
++    if cancel:
++        logger.warning("A2A: %d chained call(s) of inbound tasks lost in a restart cancelled", len(cancel))
++        from .adapter import _daemon_thread
++        run = adapter._scope_ctx.copy().run
++        _daemon_thread(lambda: run(cancel_at_peers, cancel, "inbound task lost in a restart"), "a2a-chain-retire")
++    return cancel
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index 8130ce9068..6b490bd8c7 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -647,58 +647,73 @@ class ResultFollower:
+         poll, or a reload) never injects again. A fan-out member goes to its group instead."""
+         if rec.get("group"):
+             return self._deliver_member(rec, state, text)
+-        tid, key = rec["task_id"], _key(rec)
+         with self._lock:
+-            if self._stop.is_set():
+-                return False
+-            if self._stale(rec):
+-                return False
+-            if "result" not in rec:
+-                rec["result"] = {"state": state, "text": text}
+-            if not rec.get("persisted"):
+-                protocol.persist_message(rec["context_id"], "agent", text or f"[{short_state(state)}]", tid)
+-                protocol.metrics.inbound_total += 1
+-                rec["persisted"] = True
+-            path = _record_path(self.pending_dir, rec)
+-            if _norm_state(state) == protocol.STATE_CANCELED and (
+-                    rec.get("caller_cancelled") or (_read(path) or {}).get("caller_cancelled")):
+-                # a2a_task_cancel asked for it and already told the caller: nothing to inject. The file
+-                # is re-read because the tool may have marked it from another process.
+-                self._delivered.add(key)
+-                self._records.pop(key, None)
+-                with contextlib.suppress(FileNotFoundError):
+-                    path.unlink()
+-                logger.info("A2A: task %s from %s cancelled by the caller; no result injected", tid, rec["peer"])
++            delivered = self._deliver_locked(rec, state, text)
++        if delivered is None:  # made serving an inbound task that has ended: nothing to deliver it to
++            from . import chain
++            chain.retire_unserved(self, [rec], f"inbound task {rec['inbound'].get('task_id')} ended before the result")
++        return bool(delivered)
++
++    def _deliver_locked(self, rec: dict, state: str, text: str) -> Optional[bool]:
++        """``_deliver`` under the lock; None when ``rec`` serves an inbound task that has ended."""
++        tid, key = rec["task_id"], _key(rec)
++        if self._stop.is_set():
++            return False
++        if self._stale(rec):
++            return False
++        if "result" not in rec:
++            rec["result"] = {"state": state, "text": text}
++        if not rec.get("persisted"):
++            protocol.persist_message(rec["context_id"], "agent", text or f"[{short_state(state)}]", tid)
++            protocol.metrics.inbound_total += 1
++            rec["persisted"] = True
++        path = _record_path(self.pending_dir, rec)
++        if _norm_state(state) == protocol.STATE_CANCELED and (
++                rec.get("caller_cancelled") or (_read(path) or {}).get("caller_cancelled")):
++            # a2a_task_cancel asked for it and already told the caller: nothing to inject. The file
++            # is re-read because the tool may have marked it from another process.
++            self._delivered.add(key)
++            self._records.pop(key, None)
++            with contextlib.suppress(FileNotFoundError):
++                path.unlink()
++            logger.info("A2A: task %s from %s cancelled by the caller; no result injected", tid, rec["peer"])
++            return False
++        if isinstance(rec.get("inbound"), dict):
++            from . import chain
++            if (gate := chain.delivery_gate(self, rec)) != chain.OPEN:
++                if gate == chain.ENDED:
++                    return None
++                self._write(rec)  # the inbound session runs a turn: the next tick retries
+                 return False
+-            if self._inject(rec, format_result(rec)):
+-                # Accepted only means scheduled: keep the result as a tombstone, never re-delivered.
+-                self._delivered.add(key)
+-                self._records.pop(key, None)
+-                rec["delivered_at"] = self.clock()
+-                try:
+-                    self._write(rec)
+-                    os.replace(path, _tombstone(path))
+-                except OSError:
+-                    logger.warning("A2A: could not keep the delivered result of task %s", tid, exc_info=True)
+-                    with contextlib.suppress(OSError):
+-                        path.unlink()
+-                logger.info("A2A: delivered async result of task %s (%s) from %s", tid, short_state(state), rec["peer"])
+-                return True
+-            rec["attempts"] = int(rec.get("attempts", 0)) + 1
+-            if rec["attempts"] >= self.max_attempts:
+-                logger.error("A2A: result of task %s from %s was refused %d times; kept as %s.failed (check "
+-                             "plugins.entries.%s.allow_gateway_injection and the caller session)", tid, rec["peer"],
+-                             rec["attempts"], path.name, getattr(self.ctx, "plugin_id", "?"))
++        if self._inject(rec, format_result(rec)):
++            # Accepted only means scheduled: keep the result as a tombstone, never re-delivered.
++            self._delivered.add(key)
++            self._records.pop(key, None)
++            rec["delivered_at"] = self.clock()
++            try:
+                 self._write(rec)
++                os.replace(path, _tombstone(path))
++            except OSError:
++                logger.warning("A2A: could not keep the delivered result of task %s", tid, exc_info=True)
+                 with contextlib.suppress(OSError):
+-                    os.replace(path, path.with_name(path.name + ".failed"))
+-                self._delivered.add(key)
+-                self._records.pop(key, None)
+-            else:
+-                logger.warning("A2A: result of task %s not accepted for injection (attempt %d); retrying next tick",
+-                               tid, rec["attempts"])
+-                self._write(rec)
+-            return False
++                    path.unlink()
++            logger.info("A2A: delivered async result of task %s (%s) from %s", tid, short_state(state), rec["peer"])
++            return True
++        rec["attempts"] = int(rec.get("attempts", 0)) + 1
++        if rec["attempts"] >= self.max_attempts:
++            logger.error("A2A: result of task %s from %s was refused %d times; kept as %s.failed (check "
++                         "plugins.entries.%s.allow_gateway_injection and the caller session)", tid, rec["peer"],
++                         rec["attempts"], path.name, getattr(self.ctx, "plugin_id", "?"))
++            self._write(rec)
++            with contextlib.suppress(OSError):
++                os.replace(path, path.with_name(path.name + ".failed"))
++            self._delivered.add(key)
++            self._records.pop(key, None)
++        else:
++            logger.warning("A2A: result of task %s not accepted for injection (attempt %d); retrying next tick",
++                           tid, rec["attempts"])
++            self._write(rec)
++        return False
+ 
+     # ── fan-out groups ───────────────────────────────────────────────────────
+     def _deliver_member(self, rec: dict, state: str, text: str) -> bool:
+@@ -819,6 +834,24 @@ class ResultFollower:
+             logger.debug("A2A: CancelTask of fan-out member %s at %s failed", rec["task_id"], rec["rpc_url"],
+                          exc_info=True)
+ 
++    # ── chained calls (made serving an inbound task, see chain.py) ─────────
++    def serving(self, task_id: str) -> list[dict]:
++        """The undelivered records of calls made serving inbound task ``task_id``."""
++        with self._lock:
++            return [rec for rec in self._records.values() if _inbound_task(rec) == task_id]
++
++    def outstanding(self, task_id: str) -> int:
++        return len(self.serving(task_id))
++
++    def retire_unserved(self, recs: list[dict]) -> list[dict]:
++        """Records whose inbound task ended become tombstones, nothing injected; returns those whose
++        peer task may still run (to be cancelled)."""
++        with self._lock:
++            live = [rec for rec in recs if not self._stale(rec)]
++            running = [dict(rec) for rec in live if not _peer_terminal(rec)]
++            self._retire(live)
++        return running
++
+     # ── tool-side helpers ────────────────────────────────────────────────────
+     def at_capacity(self, adding: int = 1) -> bool:
+         """Whether ``adding`` more undelivered records would pass the ``MAX_PENDING`` this follower tracks."""
+@@ -884,6 +917,42 @@ def _read(path: Path) -> Optional[dict]:
+     return None
+ 
+ 
++def _inbound_task(rec: Any) -> str:
++    inbound = rec.get("inbound") if isinstance(rec, dict) else None
++    return str(inbound.get("task_id") or "") if isinstance(inbound, dict) else ""
++
++
++def _peer_terminal(rec: dict) -> bool:
++    """The record holds a result the peer will not change (input-required still runs there)."""
++    result = rec.get("result")
++    return isinstance(result, dict) and _norm_state(result.get("state")) in protocol.TERMINAL_STATES
++
++
++def retire_records(unserved) -> list[dict]:
++    """With no follower running yet (adapter ``connect``): each pending record of a call made serving
++    an inbound task for which ``unserved(task_id)`` holds becomes its tombstone, nothing injected;
++    returns those whose peer task may still run (to be cancelled)."""
++    cancel, pending_dir = [], get_hermes_home() / PENDING_DIR
++    for rec in list_records():
++        if not (task_id := _inbound_task(rec)) or not unserved(task_id):
++            continue
++        path = _record_path(pending_dir, rec)
++        if not _peer_terminal(rec):
++            cancel.append(dict(rec))
++        if not isinstance(rec.get("result"), dict):
++            rec["result"] = {"state": protocol.STATE_CANCELED, "text": ""}
++        rec["delivered_at"] = time.time()
++        tomb = _tombstone(path)
++        tmp = tomb.with_name(f".{tomb.name}.{os.getpid()}.{threading.get_ident()}.tmp")
++        try:
++            tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
++            os.replace(tmp, tomb)
++            path.unlink()
++        except OSError:
++            logger.warning("A2A: could not retire the record of task %s", rec["task_id"], exc_info=True)
++    return cancel
++
++
+ def find_records(task_id: str) -> list[dict]:
+     """This profile's pending records of ``task_id``: one per peer that returned that id, oldest first."""
+     return [rec for rec in list_records() if rec["task_id"] == task_id]
+@@ -938,6 +1007,8 @@ def new_record(*, peer: str, rpc_url: str, task_id: str, context_id: str, tenant
+         rec["tenant"] = tenant
+     if peer_url:  # the configured url of the peer now: what a later config change is compared with
+         rec["peer_origin"] = origin_key(peer_url)
++    if caller.get("inbound"):  # made serving an inbound A2A task (chain.py)
++        rec["inbound"], rec["hop"] = dict(caller["inbound"]), int(caller.get("hop") or 0)
+     return rec
+ 
+ 
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 2b96e083c7..e5afa7380c 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -18,7 +18,7 @@ from typing import Any, Optional
+ 
+ from gateway.platforms._shared import coerce_port as _coerce_int, get_scoped_secret as _get_scoped_secret
+ 
+-from . import exchange, protocol, security
++from . import chain, exchange, protocol, security
+ from hermes_cli.urllib_security import open_credentialed_url
+ 
+ logger = logging.getLogger(__name__)
+@@ -99,8 +99,8 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
+ 
+ 
+ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: str,
+-                       configuration: Optional[dict] = None,
+-                       files: Optional[list[exchange.Outbound]] = None) -> tuple[Any, str, str, str, str]:
++                       configuration: Optional[dict] = None, files: Optional[list[exchange.Outbound]] = None,
++                       metadata: Optional[dict] = None) -> tuple[Any, str, str, str, str]:
+     """POST one SendMessage -> (payload, context_id, rpc_url, rpc_id, tenant). Raises urllib errors /
+     ValueError for the caller to format; handles redaction, audit, outbound persistence, metrics.
+     ``files`` (from ``exchange.check_outbound``): staged into the shared exchange folder of the context and sent as
+@@ -117,6 +117,8 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+     safe_message = security.redact_outbound(message)
+     # v1.0: contextId lives inside the Message, not at the params top level.
+     rpc_params: dict[str, Any] = {"message": protocol.text_message(protocol.ROLE_USER, safe_message, context_id=ctx)}
++    if metadata:  # the chain hop of a call made serving an inbound task (chain.py)
++        rpc_params["message"]["metadata"] = metadata
+     rpc_body: dict[str, Any] = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "SendMessage", "params": rpc_params}
+     staged: list[dict] = []
+     if files:
+@@ -273,12 +275,13 @@ def a2a_call(args: dict, **_: Any) -> str:
+     if not (peer.get("async") if wait is None else not wait):
+         return _call_blocking(agent, peer, message, context_id, files=files)
+     from . import follower as _follower
+-    fol, caller, note = _async_route(1)
++    fol, caller, note = _async_route(1, chained=True)
+     if note:
+         return _call_blocking(agent, peer, message, context_id, note=note, files=files)
+     try:
+         payload, ctx, rpc_url, rpc_id, tenant = _post_send_message(
+-            agent, peer, message, context_id, configuration={"returnImmediately": True}, files=files)
++            agent, peer, message, context_id, configuration={"returnImmediately": True}, files=files,
++            metadata=chain.hop_metadata(caller.get("hop")))
+     except Exception as e:  # tool boundary: the model gets the error text
+         logger.debug("A2A: call to %s failed", agent, exc_info=True)
+         return _call_error(agent, e)
+@@ -297,24 +300,31 @@ def a2a_call(args: dict, **_: Any) -> str:
+             f"again for it; carry on with other work.")
+ 
+ 
+-def _async_route(adding: int) -> tuple[Any, dict, str]:
++def _async_route(adding: int, chained: bool = False) -> tuple[Any, dict, str]:
+     """(follower, caller, "") when ``adding`` new async tasks can be followed and their results
+-    delivered to this session; else (None, {}, the note saying why the call runs blocking)."""
++    delivered to this session; else (None, {}, the note saying why the call runs blocking).
++    ``chained``: a session serving an inbound A2A task may call async (chain.py); its caller then
++    carries ``inbound`` and ``hop``. A fan-out there runs blocking."""
+     from . import follower as _follower
+     if (fol := _follower.current_follower()) is None:
+         return None, {}, _BLOCKING_NO_FOLLOWER
+     if not fol.injection_allowed():
+         return None, {}, _BLOCKING_NO_INJECTION.format(plugin_id=getattr(fol.ctx, "plugin_id", "platforms/a2a"))
+     from gateway.session_context import async_delivery_supported, get_session_env
+-    if get_session_env("HERMES_SESSION_PLATFORM", "") == "a2a" or not async_delivery_supported():
+-        # Serving an inbound A2A task, this turn's reply completes that task; a later result would
+-        # land in a session with no open task and be dropped.
++    inbound, hop = {}, 0
++    if get_session_env("HERMES_SESSION_PLATFORM", "") == "a2a":
++        # Serving a blocking inbound A2A task, this turn's reply completes that task; a later result
++        # would land in a session with no open task and be dropped.
++        inbound, hop, note = chain.route(fol, _BLOCKING_NO_WAKE) if chained else ({}, 0, _BLOCKING_NO_WAKE)
++        if note:
++            return None, {}, note
++    if not async_delivery_supported():
+         return None, {}, _BLOCKING_NO_WAKE
+     if fol.at_capacity(adding):
+         return None, {}, _BLOCKING_AT_CAPACITY.format(limit=_follower.MAX_PENDING)
+     if (caller := _follower.capture_caller()) is None:
+         return None, {}, _BLOCKING_NO_SESSION
+-    return fol, caller, ""
++    return fol, ({**caller, "inbound": inbound, "hop": hop} if inbound else caller), ""
+ 
+ 
+ _BLOCKING_NO_FOLLOWER = ("ran blocking: no A2A result follower runs for this profile in this process "
+diff --git a/tests/plugins/test_a2a_chain.py b/tests/plugins/test_a2a_chain.py
+new file mode 100644
+index 0000000000..714ab2a401
+--- /dev/null
++++ b/tests/plugins/test_a2a_chain.py
+@@ -0,0 +1,411 @@
++"""Chained async A2A calls (A -> B -> C): B's turn serving A's async task calls C async. B's reply
++then is progress while the call is outstanding; C's result is injected into B's session, and the reply
++of that turn completes A's task. Calls of a task that ended (cancel, failure, restart) are retired and
++cancelled at their peers, never delivered; authorization and chain depth are checked up front."""
++
++from __future__ import annotations
++
++import inspect
++import json
++import time
++
++import pytest
++
++from gateway.platforms.event import MessageEvent, MessageType
++from gateway.run import GatewayRunner
++from plugins.platforms.a2a import chain, follower, protocol, tools
++from tests.plugins import test_a2a_background_wait as bw
++from tests.plugins.test_a2a_async_client import FakeCtx, FakePeer, _in_home, _start
++from tests.waiting import wait_until
++
++pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
++
++
++class Runner:
++    """Stand-in for the gateway runner's injection authorization (``GatewayRunner._plugin_injection_authorized``)."""
++
++    def __init__(self, allowed: bool = True):
++        self.allowed, self.sources = allowed, []
++
++    def _plugin_injection_authorized(self, source, *, plugin_id: str, target: str) -> bool:
++        self.sources.append(source)
++        return self.allowed
++
++    def _profile_name_for_source(self, source, adapter_profile=None):  # build_source asks the real runner
++        return adapter_profile
++
++
++def _harness(monkeypatch, peers: dict, *, ctx: FakeCtx | None = None, allowed: bool = True):
++    """Agent B: a live adapter whose turns the test plays, its follower injecting into ``ctx``; peers
++    by name (C is ``peer``); CancelTask to peers recorded in ``cancels``."""
++    adapter, url, seen = bw._adapter(monkeypatch)
++    adapter.gateway_runner = Runner(allowed)
++    agents = {"b": {"url": url}, **{name: {"url": p.url, "async": True} for name, p in peers.items()}}
++    cfg = {"a2a_agents": agents, "plugins": {"entries": {"platforms/a2a": {"allow_gateway_injection": True}}}}
++    monkeypatch.setattr(tools, "_load_config", lambda: cfg)
++    ctx = ctx or FakeCtx()
++    follower.register_context(ctx)
++    cancels: list = []
++    monkeypatch.setattr(tools, "_task_rpc", lambda method, target, *a, **k: cancels.append((method, target["task_id"])) or {})
++    return adapter, url, seen, ctx, cancels
++
++
++def _send(url: str, text: str = "ask C", metadata: dict | None = None) -> dict:
++    msg = protocol.text_message(protocol.ROLE_USER, text)
++    if metadata is not None:
++        msg["metadata"] = metadata
++    return protocol.unwrap_send_message_response(bw._rpc(url, "SendMessage", {
++        "message": msg, "configuration": {"returnImmediately": True}})["result"])
++
++
++def _dispatched(adapter, seen, n: int = 1):
++    """The n-th dispatched turn's event and session key (a known key, as ``bw._start`` sets it)."""
++    wait_until(lambda: len(seen) >= n, what="the task's turn to be dispatched")
++    event = seen[n - 1]
++    key = f"a2a-chain-session-{n}"
++    adapter._task_sessions[event.message_id] = key
++    ctx_id, _old, started = adapter._async_tasks[event.message_id]
++    adapter._async_tasks[event.message_id] = (ctx_id, key, started)
++    return event, key
++
++
++def _b_call(event, key: str, agent: str = "peer", **args) -> str:
++    """``a2a_call`` from B's turn: the session env the gateway sets for that turn."""
++    from gateway.session_context import clear_session_vars, set_session_vars
++    tokens = set_session_vars(platform="a2a", chat_id=event.source.chat_id, chat_type="dm",
++                              user_id=event.source.user_id, user_name=event.source.user_id, session_key=key)
++    try:
++        return tools.a2a_call({"agent": agent, "message": "C, what is the answer?", "wait": False, **args})
++    finally:
++        clear_session_vars(tokens)
++
++
++def _injected_turn(adapter, event, key: str, ctx: FakeCtx, n: int, reply: str) -> None:
++    """The turn the gateway runs for the n-th injected result: its own event id, B's reply."""
++    injected = MessageEvent(text=ctx.calls[n - 1]["content"], message_type=MessageType.TEXT, source=event.source,
++                            internal=True, message_id=f"injected-{n}")
++    bw._turn(adapter, injected, key, reply, reply_to=f"injected-{n}", running=True)
++
++
++def _finish(peer: FakePeer, reply: str, state: str = protocol.STATE_COMPLETED) -> None:
++    peer.reply, peer.state = reply, state
++
++
++def _state(url: str, task_id: str) -> str:
++    return bw._get_task(url, task_id)["status"]["state"]
++
++
++def test_full_chain_a_gets_one_result_written_after_cs(monkeypatch, peer, tmp_path):
++    """A follows B's task; B calls C async and replies interim (progress, not completion); C's result is
++    injected into B's session once; that turn's reply completes A's task, and A gets only that."""
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer})
++    ctx_a = FakeCtx()
++    home_a = tmp_path / "home-a"
++    home_a.mkdir()
++
++    def flow():
++        task = _send(url)
++        event, key = _dispatched(adapter, seen)
++        out = _b_call(event, key)
++        assert "accepted" in out, out
++        assert peer.sends[0]["message"]["metadata"] == {chain.HOP_KEY: 1}
++        rec = follower.list_records()[0]
++        assert rec["inbound"] == {"task_id": task["id"], "context_id": event.source.chat_id, "session_key": key}
++        assert rec["hop"] == 1 and adapter.gateway_runner.sources[0].user_id == event.source.user_id
++
++        bw._turn(adapter, event, key, "asked C; waiting", reply_to=event.message_id, running=True)
++        got = bw._get_task(url, task["id"])
++        assert got["status"]["state"] == protocol.STATE_WORKING
++        assert bw._status_text(got) == chain.WAITING_PREFIX + "asked C; waiting"
++
++        fol_a = _start(ctx_a, home=home_a)
++        _in_home(home_a, lambda: fol_a.add(follower.new_record(
++            peer="b", rpc_url=url.rstrip("/"), task_id=task["id"], context_id=event.source.chat_id, tenant="",
++            caller={"session_key": "a-session", "origin": None})))
++        fol_a.tick()
++        assert not ctx_a.calls
++
++        _finish(peer, "C SAYS 42")
++        adapter._follower.tick()
++        wait_until(lambda: ctx.calls, what="C's result injected into B's session")
++        assert ctx.calls[0]["session_key"] == key and "C SAYS 42" in ctx.calls[0]["content"]
++        _injected_turn(adapter, event, key, ctx, 1, "FINAL: C said 42")
++        done = bw._wait_terminal(url, task["id"])
++        wait_until(lambda: ctx_a.calls, what="B's final reply delivered to A")
++        fol_a.tick()
++        return done
++
++    done = bw._live(adapter, flow)
++    assert done["status"]["state"] == protocol.STATE_COMPLETED
++    assert protocol.extract_text(done["artifacts"][0]) == "FINAL: C said 42"
++    assert len(ctx.calls) == 1 and len(ctx_a.calls) == 1
++    assert "FINAL: C said 42" in ctx_a.calls[0]["content"] and "asked C; waiting" not in ctx_a.calls[0]["content"]
++
++
++def test_blocking_inbound_task_keeps_calls_blocking_with_the_old_note(monkeypatch, peer):
++    adapter, _url, _seen, _ctx, _ = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        event = MessageEvent(text="x", message_type=MessageType.TEXT, message_id="t",
++                             source=adapter.build_source(chat_id="ctx-blocking", chat_type="dm", user_id="a"))
++        return _b_call(event, "blocking-session")
++
++    out = bw._live(adapter, flow)
++    assert tools._BLOCKING_NO_WAKE in out and "FULL REPLY TEXT" in out
++    assert "returnImmediately" not in json.dumps(peer.sends[0]) and not follower.list_records()
++
++
++def test_peer_not_authorized_for_injected_turns_runs_blocking(monkeypatch, peer):
++    adapter, url, seen, _ctx, _ = _harness(monkeypatch, {"peer": peer}, allowed=False)
++
++    def flow():
++        task = _send(url)
++        event, key = _dispatched(adapter, seen)
++        return task, _b_call(event, key)
++
++    _task, out = bw._live(adapter, flow)
++    assert "A2A_ALLOWED_USERS" in out and "FULL REPLY TEXT" in out
++    assert "returnImmediately" not in json.dumps(peer.sends[0]) and not follower.list_records()
++
++
++def test_real_runner_still_has_the_authorization_predicate_the_pre_check_calls():
++    """Fails when core renames or reshapes what ``chain.route`` asks the gateway runner."""
++    assert {"source", "plugin_id", "target"} <= set(inspect.signature(GatewayRunner._plugin_injection_authorized).parameters)
++
++
++@pytest.mark.parametrize("outcome", ["failed", "lost"])
++def test_c_failing_or_lost_reaches_bs_turn(monkeypatch, peer, outcome):
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        task = _send(url)
++        event, key = _dispatched(adapter, seen)
++        assert "accepted" in _b_call(event, key)
++        bw._turn(adapter, event, key, "asked C", reply_to=event.message_id, running=False)
++        if outcome == "failed":
++            _finish(peer, "", protocol.STATE_FAILED)
++        else:
++            peer.not_found = True
++        adapter._follower.tick()
++        wait_until(lambda: ctx.calls, what="C's outcome injected into B's session")
++        assert _state(url, task["id"]) == protocol.STATE_WORKING
++        _injected_turn(adapter, event, key, ctx, 1, f"C {outcome}; sorry")
++        return bw._wait_terminal(url, task["id"])
++
++    done = bw._live(adapter, flow)
++    assert f"state={outcome}" in ctx.calls[0]["content"]
++    assert protocol.extract_text(done["artifacts"][0]) == f"C {outcome}; sorry"
++
++
++def test_cancel_of_bs_task_cancels_c_and_delivers_nothing(monkeypatch, peer):
++    adapter, url, seen, ctx, cancels = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        task = _send(url)
++        event, key = _dispatched(adapter, seen)
++        assert "accepted" in _b_call(event, key)
++        bw._turn(adapter, event, key, "asked C", reply_to=event.message_id, running=False)
++        assert bw._rpc(url, "CancelTask", {"id": task["id"]})["result"]["status"]["state"] == protocol.STATE_CANCELED
++        wait_until(lambda: cancels, what="CancelTask sent to C")
++        _finish(peer, "TOO LATE")
++        adapter._follower.tick()
++
++    bw._live(adapter, flow)
++    assert cancels == [("CancelTask", peer.task_id)] and not ctx.calls
++    assert not follower.list_records() and follower.find_delivered(peer.task_id)
++
++
++def test_task_ended_while_c_runs_cancels_c(monkeypatch, peer):
++    adapter, url, seen, ctx, cancels = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        _send(url)
++        event, key = _dispatched(adapter, seen)
++        assert "accepted" in _b_call(event, key)
++        adapter._resolve_task(event.message_id, protocol.STATE_FAILED, "[agent processing failed]")
++        wait_until(lambda: cancels, what="CancelTask sent to C")
++        _finish(peer, "TOO LATE")
++        adapter._follower.tick()
++
++    bw._live(adapter, flow)
++    assert cancels == [("CancelTask", peer.task_id)] and not ctx.calls and not follower.list_records()
++
++
++def test_result_for_an_ended_inbound_task_is_retired_not_injected(monkeypatch, peer):
++    """The delivery itself checks the inbound task (the end-of-task sweep may have missed the call):
++    nothing is injected, the record becomes a tombstone, and C (input-required: still open) is cancelled."""
++    adapter, url, seen, ctx, cancels = _harness(monkeypatch, {"peer": peer})
++    monkeypatch.setattr(chain, "task_ended", lambda *_a: None)
++
++    def flow():
++        _send(url)
++        event, key = _dispatched(adapter, seen)
++        assert "accepted" in _b_call(event, key)
++        adapter._resolve_task(event.message_id, protocol.STATE_FAILED, "[agent processing failed]")
++        wait_until(lambda: not adapter.open_async_task(task_id=event.message_id), what="B's task to end")
++        _finish(peer, "", protocol.STATE_INPUT_REQUIRED)
++        adapter._follower.tick()
++        wait_until(lambda: cancels, what="CancelTask sent to C")
++
++    bw._live(adapter, flow)
++    assert not ctx.calls and cancels == [("CancelTask", peer.task_id)]
++    assert not follower.list_records() and follower.find_delivered(peer.task_id)
++
++
++def test_refused_injection_is_retried_and_delivered_once(monkeypatch, peer):
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer}, ctx=FakeCtx(results=[False]))
++
++    def flow():
++        _send(url)
++        event, key = _dispatched(adapter, seen)
++        assert "accepted" in _b_call(event, key)
++        bw._turn(adapter, event, key, "asked C", reply_to=event.message_id, running=False)
++        _finish(peer, "C SAYS 42")
++        fol = adapter._follower
++        fol.tick()
++        wait_until(lambda: ctx.injected.is_set(), what="the retried injection to be accepted")
++        fol.tick()
++        fol.tick()
++
++    bw._live(adapter, flow)
++    assert len(ctx.calls) == 2 and all("C SAYS 42" in c["content"] for c in ctx.calls)
++
++
++def test_injection_waits_while_bs_session_runs_a_turn(monkeypatch, peer):
++    """C answers before B's turn ended: the result waits, so B's reply still sees the call outstanding."""
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        task = _send(url)
++        event, key = _dispatched(adapter, seen)
++        assert "accepted" in _b_call(event, key)
++        _finish(peer, "C SAYS 42")
++        adapter._active_sessions[key] = __import__("asyncio").Event()
++        adapter._follower.tick()
++        assert not ctx.calls
++        bw._turn(adapter, event, key, "asked C", reply_to=event.message_id, running=False)  # guard still held
++        adapter._active_sessions.pop(key, None)
++        assert _state(url, task["id"]) == protocol.STATE_WORKING
++        adapter._follower.tick()
++        wait_until(lambda: ctx.calls, what="C's result injected after B's turn")
++
++    bw._live(adapter, flow)
++    assert len(ctx.calls) == 1
++
++
++def test_restart_retires_calls_of_lost_inbound_tasks(monkeypatch, peer):
++    """connect() retires, before the follower runs, every call whose inbound task this process does not
++    serve (a restart failed it): cancelled at the peer, never injected. A plain record is kept."""
++    import contextvars
++
++    from hermes_constants import get_hermes_home
++
++    adapter, _url, _seen, ctx, cancels = _harness(monkeypatch, {"peer": peer})
++    lost = follower.new_record(peer="peer", rpc_url=peer.url, task_id=peer.task_id, context_id="c1", tenant="",
++                               caller={"session_key": "s", "origin": None, "hop": 1,
++                                       "inbound": {"task_id": "gone", "context_id": "x", "session_key": "s"}})
++    plain = follower.new_record(peer="peer", rpc_url=peer.url, task_id="task-plain", context_id="c2", tenant="",
++                                caller={"session_key": "s", "origin": None})
++    writer = follower.ResultFollower(get_hermes_home(), contextvars.copy_context(), ctx)  # as a stopped gateway left them
++    writer._write(lost)
++    writer._write(plain)
++
++    def flow():
++        wait_until(lambda: cancels, what="CancelTask of the retired call")
++        return [r["task_id"] for r in follower.list_records()]
++
++    assert bw._live(adapter, flow) == ["task-plain"] and cancels == [("CancelTask", peer.task_id)]
++    assert follower.find_delivered(peer.task_id) and not ctx.calls
++
++
++def test_task_completes_only_after_both_outstanding_calls(monkeypatch, peer):
++    peer2 = FakePeer()
++    peer2.task_id = "task-2"
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer, "peer2": peer2})
++    try:
++        def flow():
++            task = _send(url)
++            event, key = _dispatched(adapter, seen)
++            assert "accepted" in _b_call(event, key) and "accepted" in _b_call(event, key, agent="peer2")
++            bw._turn(adapter, event, key, "asked both", reply_to=event.message_id, running=False)
++            _finish(peer, "ONE")
++            adapter._follower.tick()
++            wait_until(lambda: ctx.calls, what="the first result")
++            _injected_turn(adapter, event, key, ctx, 1, "got ONE")
++            first = bw._get_task(url, task["id"])
++            _finish(peer2, "TWO")
++            adapter._follower.tick()
++            wait_until(lambda: len(ctx.calls) == 2, what="the second result")
++            _injected_turn(adapter, event, key, ctx, 2, "got ONE and TWO")
++            return first, bw._wait_terminal(url, task["id"])
++
++        first, done = bw._live(adapter, flow)
++    finally:
++        peer2.close()
++    assert first["status"]["state"] == protocol.STATE_WORKING
++    assert bw._status_text(first) == chain.WAITING_PREFIX + "got ONE"
++    assert protocol.extract_text(done["artifacts"][0]) == "got ONE and TWO"
++
++
++def test_settle_rule_waits_for_calls_then_closes_and_watchdog_leaves_it(monkeypatch, peer):
++    import plugins.platforms.a2a.adapter as mod
++
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        task = _send(url)
++        event, key = _dispatched(adapter, seen)
++        assert "accepted" in _b_call(event, key)
++        bw._turn(adapter, event, key, "asked C", reply_to=event.message_id, running=False)
++        monkeypatch.setattr(mod, "_orphan_timeout", lambda: 0.0)
++        wait_until(lambda: time.time() > adapter._async_tasks[task["id"]][2], what="the task to pass the zero timeout")
++        assert adapter._fail_orphans_once() == []
++        t0 = 1_000_000.0
++        assert adapter._settle_background_once(now=t0) == []
++        assert adapter._settle_background_once(now=t0 + 5000) == []  # the call is outstanding: no clock
++        assert _state(url, task["id"]) == protocol.STATE_WORKING
++        _finish(peer, "C SAYS 42")
++        adapter._follower.tick()
++        wait_until(lambda: ctx.calls, what="C's result injected")
++        assert adapter._settle_background_once(now=t0 + 6000) == []  # first sight with no call
++        assert adapter._settle_background_once(now=t0 + 6000 + 600) == [task["id"]]
++        return bw._wait_terminal(url, task["id"])
++
++    done = bw._live(adapter, flow)
++    assert protocol.extract_text(done["artifacts"][0]) == "asked C"
++
++
++@pytest.mark.parametrize(("hop", "async_call"), [(2, True), (3, False), (99, False)])
++def test_hop_limit(monkeypatch, peer, hop, async_call):
++    adapter, url, seen, _ctx, _ = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        _send(url, metadata={chain.HOP_KEY: hop})
++        event, key = _dispatched(adapter, seen)
++        return _b_call(event, key)
++
++    out = bw._live(adapter, flow)
++    if async_call:
++        assert "accepted" in out and peer.sends[0]["message"]["metadata"] == {chain.HOP_KEY: hop + 1}
++    else:
++        assert "async A2A hops deep" in out and "FULL REPLY TEXT" in out and not follower.list_records()
++
++
++@pytest.mark.parametrize(("raw", "hop"), [(None, 0), ("x", 0), (True, 0), (-4, 0), (2, 2), ("3", 3),
++                                          (10**9, 16), (float("inf"), 0), ([1], 0)])
++def test_peer_supplied_hop_is_clamped(raw, hop):
++    meta = {} if raw is None else {chain.HOP_KEY: raw}
++    assert chain.read_hop({"message": {"metadata": meta}}) == hop
++    assert chain.read_hop({"message": "junk"}) == 0
++
++
++def test_record_without_inbound_is_delivered_as_before(monkeypatch, peer):
++    ctx = FakeCtx()
++    monkeypatch.setattr(tools, "_load_config", lambda: {"a2a_agents": {"peer": {"url": peer.url, "async": True}}})
++    fol = _start(ctx)
++    fol.add(follower.new_record(peer="peer", rpc_url=peer.url, task_id=peer.task_id, context_id=peer.context_id,
++                                tenant="", caller={"session_key": "s", "origin": None}))
++    _finish(peer, "PLAIN")
++    fol.tick()
++    wait_until(lambda: ctx.calls, what="the plain result injected")
++    assert "inbound" not in follower.find_delivered(peer.task_id)[0] and "PLAIN" in ctx.calls[0]["content"]
+-- 
+2.47.3
+

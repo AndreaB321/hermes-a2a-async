@@ -1,0 +1,227 @@
+From 415702a472851c9467f7a6e6028a6433fd67c892 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 02:21:54 +0000
+Subject: [PATCH 45/45] fix(a2a): a resumed turn has its own message id, so the
+ gateway admits it
+
+The gateway admits a message id once. The resumed turn carried the task id of the first turn with other text (the notice and the request) and was refused, so the caller got the gateway's refusal text as the task's result. Its reply and attachments still resolve to the task.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py | 15 +++++++++------
+ plugins/platforms/a2a/resume.py  | 18 +++++++++++++++++-
+ tests/plugins/test_a2a_chain.py  |  9 +++++----
+ tests/plugins/test_a2a_resume.py | 32 +++++++++++++++++++++++++++-----
+ 4 files changed, 58 insertions(+), 16 deletions(-)
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 129b4f2af3..a268c795b5 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -1024,7 +1024,7 @@ class A2AAdapter(BasePlatformAdapter):
+         return self._dispatch(rec, framed, async_mode, chain.read_hop(params))
+ 
+     def _dispatch(self, rec: dict, framed: str, async_mode: bool, hop: int = 0,
+-                  persist: bool = True) -> tuple[Optional[dict], Optional[dict]]:
++                  persist: bool = True, message_id: str = "") -> tuple[Optional[dict], Optional[dict]]:
+         """Hand a recorded local task's turn (``framed``: the text the agent reads) to the gateway as
+         ``_admit_task`` admits it, or as ``resume.py`` resumes it after a restart (``persist`` False:
+         its record is already written) -> as ``_prepare_task``."""
+@@ -1032,7 +1032,7 @@ class A2AAdapter(BasePlatformAdapter):
+         if self._loop is None or self._message_handler is None:
+             return self._end_task(rec, protocol.STATE_FAILED, "Agent gateway not ready to accept A2A tasks.")
+         fut = self._add_pending(task_id, context_id)
+-        event, session_key = self._task_event(task_id, context_id, peer, framed)
++        event, session_key = self._task_event(task_id, context_id, peer, framed, message_id)
+         baseline = _session_processes(session_key)
+         with self._pending_lock:
+             self._task_sessions[task_id] = session_key
+@@ -1066,10 +1066,12 @@ class A2AAdapter(BasePlatformAdapter):
+             _daemon_thread(lambda: scope.run(self._finish_async, pending), f"a2a-async-{task_id[:8]}")
+         return None, pending
+ 
+-    def _task_event(self, task_id: str, context_id: str, peer: str, framed: str) -> tuple[MessageEvent, str]:
++    def _task_event(self, task_id: str, context_id: str, peer: str, framed: str,
++                    message_id: str = "") -> tuple[MessageEvent, str]:
+         """The gateway event of a task's turn and its session key ("" when unknown: the orphan sweep
+         then never fails the task); before dispatch, as handle_message canonicalizes the same event."""
+-        event = MessageEvent(text=framed, message_type=MessageType.TEXT, message_id=task_id,
++        # ``message_id``: a resumed turn's own id (resume.turn_id); the gateway admits a message id once.
++        event = MessageEvent(text=framed, message_type=MessageType.TEXT, message_id=message_id or task_id,
+                              source=self.build_source(chat_id=context_id, chat_name=f"a2a:{peer}", chat_type="dm", user_id=peer, user_name=peer))
+         session_key = ""
+         with contextlib.suppress(Exception):
+@@ -1538,7 +1540,7 @@ class A2AAdapter(BasePlatformAdapter):
+         notify send with no anchor keeps the oldest-task-of-the-context rule. While an async task
+         waits for background work, any notify send on its context is its reply: the turn a process
+         notice starts has its own event id."""
+-        notify = bool((metadata or {}).get("notify"))
++        notify, reply_to = bool((metadata or {}).get("notify")), resume.task_of(reply_to)
+         awaiting = self._awaiting_task_of(chat_id) if notify else ""
+         if not notify:
+             logger.debug("A2A: ignoring non-final send for context %s", chat_id)
+@@ -1599,6 +1601,7 @@ class A2AAdapter(BasePlatformAdapter):
+     def _collect_attachment(self, chat_id: str, path: str, reply_to: Optional[str]) -> SendResult:
+         """An attachment of the running turn (sent with or after its final text) is a result file
+         of that turn's task; it is checked when the task finishes (D9)."""
++        reply_to = resume.task_of(reply_to)
+         task_id = str(reply_to) if reply_to and self._is_pending_in(str(reply_to), chat_id) else ""
+         if not task_id:
+             with self._pending_lock:
+@@ -1653,7 +1656,7 @@ class A2AAdapter(BasePlatformAdapter):
+         HTTP thread returns promptly."""
+         if resume.parked_at_startup(self, event):
+             return  # queued by the gateway's startup restore: the turn runs when the gateway replays it
+-        task_id = str(getattr(event, "message_id", "") or "")
++        task_id = resume.task_of(str(getattr(event, "message_id", "") or ""))
+         _streamed = getattr(event, "_streamed_final_response", "")
+         _streamed = _streamed if isinstance(_streamed, str) else ""
+         if awaiting := self._awaiting_task_of(str(getattr(getattr(event, "source", None), "chat_id", "") or "")):
+diff --git a/plugins/platforms/a2a/resume.py b/plugins/platforms/a2a/resume.py
+index a84008d62b..d2f155ef14 100644
+--- a/plugins/platforms/a2a/resume.py
++++ b/plugins/platforms/a2a/resume.py
+@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
+ _PARKED = "_a2a_parked_at_startup"  # set on an event whose first, parked end was seen
+ 
+ INBOUND_DIR = "a2a_inbound"
++_TURN_SUFFIX = ".resume"
+ SUSPENDED = "suspended"  # not an A2A state: resolves a task's Future when the stop leaves it to the next start
+ NOTICE = ("[A2A task resumed: the gateway restarted while you were working on the request below. Your "
+           "conversation history is intact. Check what you already did before repeating any action, then "
+@@ -198,6 +199,20 @@ def _session_busy(adapter: Any, session_key: str) -> bool:
+                                   or (callable(running) and running(session_key) is True))
+ 
+ 
++def turn_id(task_id: str, resumes: int) -> str:
++    """Message id of a resumed turn. The gateway admits a message id once: the resumed turn (the notice
++    and the request) under the task's own id would be refused as other content under an admitted id."""
++    return f"{task_id}{_TURN_SUFFIX}{resumes}"
++
++
++def task_of(message_id: Any) -> Any:
++    """The task id a turn's message id stands for (``turn_id``); any other value unchanged."""
++    if isinstance(message_id, str) and (cut := message_id.rfind(_TURN_SUFFIX)) > 0 \
++            and message_id[cut + len(_TURN_SUFFIX):].isdigit():
++        return message_id[:cut]
++    return message_id
++
++
+ def parked_at_startup(adapter: Any, event: Any) -> bool:
+     """The gateway parked ``event`` instead of running it: while its startup restore runs, an inbound
+     message is queued and its processing ends at once with no reply; the gateway replays the same
+@@ -268,7 +283,8 @@ def _restore_one(adapter: Any, path: Path, allowed: bool) -> str:
+         logger.info("A2A: async task %s of context %s resumed after a gateway restart", task_id, context_id)
+         _clear_gateway_resume(adapter, session_key)
+         # The stored request is already the framed peer text (wrap_inbound): the notice stands outside it.
+-        _, pending = adapter._dispatch(restored, NOTICE + "\n\n" + rec["text"], True, rec["hop"], persist=False)
++        _, pending = adapter._dispatch(restored, NOTICE + "\n\n" + rec["text"], True, rec["hop"], persist=False,
++                                       message_id=turn_id(task_id, rec["resumes"] + 1))
+         if pending is None:
+             path.unlink(missing_ok=True)
+         return task_id if pending is not None else ""
+diff --git a/tests/plugins/test_a2a_chain.py b/tests/plugins/test_a2a_chain.py
+index a1b08e5ee3..c65b6c995e 100644
+--- a/tests/plugins/test_a2a_chain.py
++++ b/tests/plugins/test_a2a_chain.py
+@@ -15,7 +15,7 @@ from gateway.config import GatewayConfig
+ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+ from gateway.run import GatewayRunner
+ from gateway.session_identity import replace_source
+-from plugins.platforms.a2a import chain, follower, protocol, tools
++from plugins.platforms.a2a import chain, follower, protocol, resume, tools
+ from tests.plugins import test_a2a_background_wait as bw
+ from tests.plugins.test_a2a_async_client import FakeCtx, FakePeer, _in_home, _start
+ from tests.waiting import wait_until
+@@ -68,9 +68,10 @@ def _dispatched(adapter, seen, n: int = 1):
+     wait_until(lambda: len(seen) >= n, what="the task's turn to be dispatched")
+     event = seen[n - 1]
+     key = f"a2a-chain-session-{n}"
+-    adapter._task_sessions[event.message_id] = key
+-    ctx_id, _old, started = adapter._async_tasks[event.message_id]
+-    adapter._async_tasks[event.message_id] = (ctx_id, key, started)
++    task_id = resume.task_of(event.message_id)  # a resumed turn has its own message id
++    adapter._task_sessions[task_id] = key
++    ctx_id, _old, started = adapter._async_tasks[task_id]
++    adapter._async_tasks[task_id] = (ctx_id, key, started)
+     return event, key
+ 
+ 
+diff --git a/tests/plugins/test_a2a_resume.py b/tests/plugins/test_a2a_resume.py
+index 975df1bba0..4f924a5d7f 100644
+--- a/tests/plugins/test_a2a_resume.py
++++ b/tests/plugins/test_a2a_resume.py
+@@ -129,7 +129,7 @@ def test_running_task_is_resumed_with_its_id_and_completed_once_for_the_caller(m
+     def flow():
+         wait_until(lambda: seen, what="the resumed turn")
+         event = seen[0]
+-        assert event.message_id == task["id"] and event.source.chat_id == task["contextId"]
++        assert resume.task_of(event.message_id) == task["id"] and event.source.chat_id == task["contextId"]
+         assert event.text.startswith(resume.NOTICE + "\n\n")
+         assert "write the report" in event.text and event.text[len(resume.NOTICE) + 2:] == _record(task["id"])["text"]
+         assert _record(task["id"])["resumes"] == 1
+@@ -286,7 +286,7 @@ def test_untrusted_records_are_set_aside_and_the_others_still_resume(monkeypatch
+ 
+     task, port = _first_life(monkeypatch, extra=plant)
+     states, seen = _restart(monkeypatch, port)
+-    assert [e.message_id for e in seen] == [task["id"]] and list(states) == [task["id"]]
++    assert [resume.task_of(e.message_id) for e in seen] == [task["id"]] and list(states) == [task["id"]]
+     assert sorted(p.name for p in _folder().iterdir()) == sorted(
+         ["task-broken.json.bad", "task-unsafe.json.bad", "task-renamed.json.bad", f"{task['id']}.json"])
+ 
+@@ -331,7 +331,7 @@ def test_chain_calls_of_a_resumed_task_are_kept_and_delivered_others_retired(mon
+ 
+     def resumed():
+         event, key2 = ch._dispatched(adapter2, seen2)
+-        assert key2 == key and event.message_id == task["id"]
++        assert key2 == key and resume.task_of(event.message_id) == task["id"]
+         wait_until(lambda: cancels, what="CancelTask of the call whose task was not restored")
+         assert [r["task_id"] for r in follower.list_records()] == [peer.task_id]
+         # The follower loads its records in its own thread: the resumed task waits on the call once it has.
+@@ -443,7 +443,7 @@ def test_a_chained_result_arriving_while_suspended_waits_for_the_resumed_task(mo
+ 
+     def resumed():
+         event, _key = ch._dispatched(adapter2, seen2)
+-        assert event.message_id == task["id"]
++        assert resume.task_of(event.message_id) == task["id"]
+         wait_until(lambda: chain.outstanding(adapter2, task["id"]), what="the follower to load the kept call")
+         bw._turn(adapter2, event, key, "still waiting on C", reply_to=event.message_id, running=True)
+         adapter2._follower.tick()
+@@ -601,7 +601,8 @@ def test_the_orphan_sweep_leaves_a_suspended_task_to_the_next_start(monkeypatch)
+ 
+     task, port = _first_life(monkeypatch, drain=True, extra=sweep)
+     states, seen = _restart(monkeypatch, port)
+-    assert states[task["id"]][0] == protocol.STATE_WORKING and [e.message_id for e in seen] == [task["id"]]
++    assert states[task["id"]][0] == protocol.STATE_WORKING
++    assert [resume.task_of(e.message_id) for e in seen] == [task["id"]]
+ 
+ 
+ def _completed_with_a_stuck_record(monkeypatch, *, mark_fails: bool) -> tuple[dict, int]:
+@@ -787,3 +788,24 @@ def test_the_gateway_startup_queue_names_still_exist():
+     from gateway import run_startup
+     source = inspect.getsource(run_startup)
+     assert "self._startup_restore_queue" in source and "event._hermes_startup_restore_replay = True" in source
++
++
++def test_the_resumed_turn_has_its_own_message_id_and_its_reply_completes_the_task(monkeypatch):
++    """The gateway admits a message id once: the resumed turn must not reuse the task's id (its first
++    turn's), and its reply, anchored to the new id, is still the task's."""
++    task, port = _first_life(monkeypatch)
++    adapter, _port, url, seen = _gateway(monkeypatch, port)
++
++    def flow():
++        wait_until(lambda: seen, what="the resumed turn")
++        event = seen[0]
++        assert event.message_id != task["id"] and resume.task_of(event.message_id) == task["id"]
++        bw._on_loop(adapter, adapter.send(task["contextId"], "the report", reply_to=event.message_id,
++                                          metadata={"notify": True}))
++        bw._on_loop(adapter, adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS))
++        done = bw._get_task(url, task["id"])
++        return done["status"]["state"], "the report" in json.dumps(done)
++
++    assert bw._live(adapter, flow) == (protocol.STATE_COMPLETED, True)
++    assert resume.task_of("task-1") == "task-1" and resume.task_of(None) is None
++    assert resume.task_of("task-1.resumex") == "task-1.resumex"
+-- 
+2.47.3
+

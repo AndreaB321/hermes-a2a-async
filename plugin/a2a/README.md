@@ -54,7 +54,33 @@ A peer with `async: true` under `a2a_agents.<peer>`, or a call with
 sends `SendMessage` with `configuration.returnImmediately: true` and returns
 the task id and context id at once. `wait: true` forces a blocking call on an
 async peer; `wait` always wins over the peer's `async` setting (default
-`false`). `a2a_orchestrate` is always blocking.
+`false`).
+
+`a2a_orchestrate` takes the same `wait` argument. It runs async with
+`wait: false`, or without `wait` when every matched peer has `async: true`,
+under the same blocking fallbacks as `a2a_call` (the pending limit counts
+every peer of the fan-out). It returns one line per peer (task id, or the
+send error) and a group id at once; the results arrive later as ONE message
+starting with `[A2A result] group=<id>`: in mode `all` and `best` once every
+peer has finished (each peer's text framed as untrusted, `best` naming the
+longest completed reply), in mode `first` at the first completed peer, the
+others then being cancelled. `a2a_task_list` shows each member's group;
+cancelling one member by hand shows it as cancelled in the combined result.
+
+The combined message waits for every member (in mode `first`, until one
+completes). A member that stays `working`, or reports a state outside the
+known list (shown as `unknown`), holds it with no time limit; a member whose
+peer cannot be reached holds it for 24 hours and then counts as `lost`.
+`a2a_task_cancel` on that member's task id releases the group once the peer
+confirms the cancel (the member then counts as cancelled); an unreachable
+peer cannot confirm it, so its member holds the group until the 24 hours
+have passed. Each member's text in the combined message is cut
+at 64 KB (65,536 characters), with a note saying how much was left out;
+`a2a_task_get` with the member's task id returns its full reply. In mode
+`first`, a peer that answers at once ends the fan-out inside the call: the
+tool returns the combined result and cancels the others. A peer that
+returns a task id still pending for an earlier call counts as not sent
+(that task is left to the earlier call).
 
 The result arrives later as a new message in the session that made the call:
 
@@ -82,7 +108,12 @@ the agent's turn as `/stop` does: the gateway runner's interrupt first (the
 agent thread's tool loop is hard-interrupted, the run invalidated and the
 session slot freed), then the cancel of the session's handler task. Cancelling
 the handler task alone would leave the agent thread running its tools. No
-reply is delivered for the task afterwards.
+reply is delivered for the task afterwards. The cancel also stops the
+background processes the task started (those of its session that were not
+running when its turn started); processes of earlier tasks or other chats are
+left alone. Not covered: processes a subagent handed back to the
+conversation's session id, and processes that already exited but whose
+systemd scope still needs stopping.
 
 Delivery injects the message into the caller's session, which the plugin may
 do only with this grant in the calling profile's `config.yaml` (the gateway
@@ -141,10 +172,30 @@ It uses `hermes/askTask`, a **Hermes extension** to A2A JSON-RPC (params
 `a2a_call` runs blocking instead, and says so in its result, when the A2A
 platform is not connected in this process for the calling profile (e.g. the
 CLI), when `allow_gateway_injection` is not granted, when the call has no
-session to deliver to, when the calling turn is itself serving an A2A task
-or its session cannot be woken later, or when the profile already follows
-50 pending async tasks. A peer that finishes at once has its reply returned
-directly, with no pending record.
+session to deliver to, when its session cannot be woken later, or when the
+profile already follows 50 pending async tasks. A peer that finishes at once
+has its reply returned directly, with no pending record.
+
+Chained calls (A -> B -> C): a turn serving an inbound **async** task may call
+another peer async. The task then stays working: B's reply is shown to A as
+progress (`waiting for peers: ...`), C's result arrives in B's session as a new
+turn, and the reply of the turn after the last outstanding result completes
+A's task. Results arrive one turn at a time, and a result counts as outstanding
+until its turn has ended. If that turn fails or ends without a reply and B's
+task waits for nothing else, A's task fails
+(`[the agent did not produce a reply after its peer's result arrived]`). If the
+calling peer is no longer authorized for injected turns when a result arrives
+(removed from `A2A_ALLOWED_USERS` meanwhile), the result is not delivered, the
+called peer gets CancelTask if it is still working, and A's task fails with that
+cause. Cancelling B's task, or B's task ending otherwise (also a restart that
+does not resume it),
+cancels its outstanding calls at their peers and delivers nothing. Such a call
+runs blocking, with a note saying why, when the inbound task is blocking, when
+the calling peer is not authorized for that later turn (add its name to
+`A2A_ALLOWED_USERS`, or use `A2A_ALLOW_ALL_USERS`, `GATEWAY_ALLOWED_USERS` or
+pairing: the adapter's own bearer-token grant does not cover injected turns),
+or when the task is already 3 async hops deep (message metadata
+`hermes.a2a.hop`). `a2a_orchestrate` inside an A2A task runs blocking.
 
 ### Files (same host only)
 
@@ -197,6 +248,22 @@ answered at once with `TASK_STATE_REJECTED` and the text `context busy: ...`
 (which points the caller to `a2a_task_get` and `a2a_task_cancel`); start a new
 context or wait for the task.
 
+A gateway restart does not fail a running return-immediately task. The task is
+recorded in `<profile home>/a2a_inbound/` while it runs; when the gateway
+stops, its `SubscribeToTask` streams end without a result and it stays
+`TASK_STATE_WORKING` (a task cancelled meanwhile stays cancelled and is not
+resumed; a disconnect that is not a gateway stop fails it as before). At the next start it is back under the same task id and
+context id, and the agent gets one new turn in the same session: a notice that
+the gateway restarted (it is told to check what it already did before
+repeating any action) followed by the original request. That turn's reply
+completes the task as usual, so a caller polling `GetTask` sees one result. A
+task is resumed only once: if the gateway restarts again before it finishes,
+or it is older than 24 hours, it fails with `[interrupted: the agent's gateway
+restarted before the task finished; the work did not complete]`. Blocking
+tasks still fail at a restart. Set
+`plugins.entries.platforms/a2a.resume_after_restart: false` to fail every
+running task at a restart as before.
+
 **Task progress.** While a task runs, each interim message the agent writes
 during its turn (the text it says before calling tools) becomes the task's
 latest status message, in state `TASK_STATE_WORKING`: `GetTask` returns it in
@@ -238,6 +305,10 @@ tool-progress lines and plugin or system messages never become progress.
   also reject unsigned or unfetchable peer cards.
 - Push callbacks are SSRF-guarded and HMAC-SHA256 signed (`X-A2A-Signature`).
 - Every exchange is logged to `~/.hermes/a2a_audit.jsonl`.
+  Each line has `ts`, `direction`, `peer`, `task_id` and `summary`, plus, when known: `event`
+  (`request`, `outcome`, `reply`, `refused`), `message_id`, `mode` (`blocking` or `async`), `state`,
+  `context_id`, `agent` (the addressed agent's slug) and `rpc_id`. The caller's `outcome` line carries
+  the request's JSON-RPC id (`rpc_id`, the `task_id` of its `request` line) and the peer's task id and state.
 - Conversations persist to `~/.hermes/a2a_conversations/` — they survive context
   compaction and restarts (`a2a_history` recalls them).
 

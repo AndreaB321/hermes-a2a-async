@@ -8,6 +8,7 @@ from __future__ import annotations
 import builtins
 import hashlib
 import json
+import logging
 import os
 import queue
 import threading
@@ -17,10 +18,12 @@ from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import Future
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from gateway.platforms._shared import coerce_port as _coerce_int
 from hermes_constants import get_hermes_home, mkdir_under_hermes_home
+
+logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "1.0"
 
@@ -340,6 +343,9 @@ class TaskStore:
         self._watchers: dict[str, list[Future]] = {}
         self._listeners: dict[str, list[queue.Queue]] = {}  # task_id -> progress queues of live streams
         self._lock = threading.Lock()
+        # Called with the task id after every terminal transition (outside the lock): whatever path
+        # ends a task (reply, cancel, orphan sweep, refusal), its resume record goes (adapter.py).
+        self.on_terminal: Optional[Callable[[str], None]] = None
 
     @staticmethod
     def _in_scope(rec: dict, agent_slug: str = "", tenant: str = "", owner: str = "") -> bool:
@@ -441,6 +447,11 @@ class TaskStore:
                 url, rec["push_url"] = rec["push_url"], ""
             return url if rec else ""
 
+    def peek(self, task_id: str) -> Optional[dict]:
+        """A copy of the record of ``task_id`` in any scope: for the adapter's own bookkeeping, never a peer's request."""
+        with self._lock:
+            return dict(rec) if (rec := self._tasks.get(task_id)) else None
+
     def get(self, task_id: str, agent_slug: str = "", tenant: str = "", owner: str = "") -> Optional[dict]:
         with self._lock:
             return dict(rec) if (rec := self._scoped(task_id, agent_slug, tenant, owner)) else None
@@ -459,7 +470,22 @@ class TaskStore:
         for fut in watchers:
             if not fut.done():
                 fut.set_result((state, reply))
+        if self.on_terminal is not None:  # after the watchers: a failing hook must not leave a stream waiting
+            try:
+                self.on_terminal(task_id)
+            except Exception:
+                logger.exception("A2A: terminal hook of task %s failed", task_id)
         return out
+
+    def release(self, task_id: str, result: tuple[str, str]) -> None:
+        """End the live streams of a running task without making it terminal (the gateway stops and
+        the task is resumed after the restart): its watchers resolve with ``result``."""
+        with self._lock:
+            watchers = self._watchers.pop(task_id, [])
+            self._listeners.pop(task_id, None)
+        for fut in watchers:
+            if not fut.done():
+                fut.set_result(result)
 
     def watch(self, task_id: str, agent_slug: str = "", tenant: str = "", owner: str = "") -> Optional[Future]:
         with self._lock:

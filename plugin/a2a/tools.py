@@ -5,18 +5,20 @@ capabilities}}``. Stdlib urllib; wire format is A2A v1.0 ``SendMessage`` (v0.3 r
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import http.client
 import json
 import os
 import logging
 import urllib.error
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Optional
 
 from gateway.platforms._shared import coerce_port as _coerce_int, get_scoped_secret as _get_scoped_secret
 
-from . import exchange, protocol, security
+from . import chain, exchange, protocol, security
 from hermes_cli.urllib_security import open_credentialed_url
 
 logger = logging.getLogger(__name__)
@@ -97,12 +99,14 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
 
 
 def _post_send_message(agent_label: str, peer: dict, message: str, context_id: str,
-                       configuration: Optional[dict] = None,
-                       files: Optional[list[exchange.Outbound]] = None) -> tuple[Any, str, str, str, str]:
+                       configuration: Optional[dict] = None, files: Optional[list[exchange.Outbound]] = None,
+                       metadata: Optional[dict] = None, outcome: bool = True) -> tuple[Any, str, str, str, str]:
     """POST one SendMessage -> (payload, context_id, rpc_url, rpc_id, tenant). Raises urllib errors /
     ValueError for the caller to format; handles redaction, audit, outbound persistence, metrics.
     ``files`` (from ``exchange.check_outbound``): staged into the shared exchange folder of the context and sent as
-    ``file://`` Parts; only to a loopback endpoint and a context id that is one safe path component (D9)."""
+    ``file://`` Parts; only to a loopback endpoint and a context id that is one safe path component (D9).
+    ``outcome=False``: a reply leaves the outcome line to the caller (``_audit_outcome``), which first
+    decides whether the peer's task id can be followed; an error still writes it here."""
     ctx = context_id or protocol.new_context_id()
     if files and not protocol.is_file_safe_context_id(ctx):  # often copied from a peer's reply
         raise ValueError(f"Error: unsafe context id for file transfer: {ctx!r} (only ASCII letters, digits, "
@@ -115,6 +119,8 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
     safe_message = security.redact_outbound(message)
     # v1.0: contextId lives inside the Message, not at the params top level.
     rpc_params: dict[str, Any] = {"message": protocol.text_message(protocol.ROLE_USER, safe_message, context_id=ctx)}
+    if metadata:  # the chain hop of a call made serving an inbound task (chain.py)
+        rpc_params["message"]["metadata"] = metadata
     rpc_body: dict[str, Any] = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "SendMessage", "params": rpc_params}
     staged: list[dict] = []
     if files:
@@ -125,20 +131,57 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
         rpc_body["params"]["tenant"] = tenant
     if configuration:
         rpc_body["params"]["configuration"] = configuration
-    security.audit("outbound", agent_label, rpc_body["id"], safe_message)
-    protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
-    protocol.metrics.outbound_total += 1
-    try:
+    mode = "async" if (configuration or {}).get("returnImmediately") else "blocking"
+    security.audit("outbound", agent_label, rpc_body["id"], safe_message, message_id=rpc_params["message"].get("messageId"),
+                   mode=mode, context_id=ctx, event="request")
+    try:  # from here on every path writes exactly one outcome line
+        protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
+        protocol.metrics.outbound_total += 1
         resp = _http_post_json(rpc_url, rpc_body, headers, timeout)
         if "error" in resp:
             raise ValueError(f"Peer '{agent_label}' returned an error: {resp['error'].get('message', resp['error'])}")
-    except BaseException:  # the send was refused or never arrived: the staged copies would only linger
+        payload = protocol.unwrap_send_message_response(resp.get("result", {}))
+    except BaseException as e:  # the send was refused or never arrived: the staged copies would only linger
+        _audit_outcome(agent_label, rpc_body["id"], mode, ctx, error=str(e))
         exchange.remove_staged(staged, ctx)
         raise
-    payload = protocol.unwrap_send_message_response(resp.get("result", {}))
+    if outcome:
+        _audit_outcome(agent_label, rpc_body["id"], mode, ctx, payload=payload)
     if staged and isinstance(payload, dict) and (payload.get("status") or {}).get("state") == protocol.STATE_REJECTED:
         exchange.remove_staged(staged, ctx)  # busy context, anti-loop...: the peer took no file
     return payload, ctx, rpc_url, rpc_body["id"], tenant
+
+
+def _audit_outcome(agent_label: str, rpc_id: str, mode: str, ctx: str, payload: Any = None, error: str = "",
+                   refused: str = "") -> None:
+    """The caller's outcome line of one SendMessage: the peer's task id and state, or the error (redacted
+    like the request), or state ``refused`` with the reason this side refused the reply's task id. A
+    payload or status of the wrong shape is state ``error``."""
+    task = payload if isinstance(payload, dict) else {}
+    status = task.get("status") or {}
+    if error or not isinstance(payload, dict) or not isinstance(status, dict):
+        state = "error"
+    else:
+        state = "refused" if refused else str(status.get("state") or "")
+    security.audit("outbound", agent_label, "" if error else str(task.get("id") or ""),
+                   security.redact_outbound(error) or refused, rpc_id=rpc_id, state=state, mode=mode, context_id=ctx,
+                   event="outcome")
+
+
+UNUSABLE_TASK_ID = "peer returned an unusable task id"
+
+
+def _usable_task_id(task_id: str) -> bool:
+    """A peer's task id this side can keep and follow: at most 200 characters, no control character or
+    lone surrogate (it names a record and is shown to the model)."""
+    return len(task_id) <= 200 and not any(
+        ord(c) < 32 or 127 <= ord(c) < 160 or "\ud800" <= c <= "\udfff" for c in task_id)
+
+
+def _outcome_verdict(text: str) -> dict[str, str]:
+    """The ``_audit_outcome`` arguments of a reply whose task id was refused with ``text`` (else none)."""
+    from . import follower as _follower
+    return {"error": text} if text == UNUSABLE_TASK_ID else {"refused": text} if text == _follower.REUSED_TASK_ID else {}
 
 
 def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
@@ -250,49 +293,84 @@ def a2a_call(args: dict, **_: Any) -> str:
             files = exchange.check_outbound(args["files"])
         except exchange.ProtectedFile as e:
             for real, category in e.files:
-                security.audit("outbound", agent, "", f"file refused ({category}): {real}")
+                security.audit("outbound", agent, "", f"file refused ({category}): {real}",
+                               event="refused", state="refused")
             return f"Error: {e}; nothing was sent."
         except ValueError as e:
             return f"Error: {e}; nothing was sent."
     wait = _as_bool(args.get("wait"))
     if not (peer.get("async") if wait is None else not wait):
         return _call_blocking(agent, peer, message, context_id, files=files)
-    from . import follower as _follower
-    if (fol := _follower.current_follower()) is None:
-        return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_FOLLOWER, files=files)
-    if not fol.injection_allowed():
-        return _call_blocking(agent, peer, message, context_id,
-                              note=_BLOCKING_NO_INJECTION.format(plugin_id=getattr(fol.ctx, "plugin_id", "platforms/a2a")),
-                              files=files)
-    from gateway.session_context import async_delivery_supported, get_session_env
-    if get_session_env("HERMES_SESSION_PLATFORM", "") == "a2a" or not async_delivery_supported():
-        # Serving an inbound A2A task, this turn's reply completes that task; a later result would
-        # land in a session with no open task and be dropped.
-        return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_WAKE, files=files)
-    if fol.at_capacity():
-        return _call_blocking(agent, peer, message, context_id,
-                              note=_BLOCKING_AT_CAPACITY.format(limit=_follower.MAX_PENDING), files=files)
-    if (caller := _follower.capture_caller()) is None:
-        return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_SESSION, files=files)
+    fol, caller, note = _async_route(1, chained=True)
+    if note:
+        return _call_blocking(agent, peer, message, context_id, note=note, files=files)
     try:
-        payload, ctx, rpc_url, rpc_id, tenant = _post_send_message(
-            agent, peer, message, context_id, configuration={"returnImmediately": True}, files=files)
+        sent = _post_send_message(agent, peer, message, context_id, configuration={"returnImmediately": True},
+                                  files=files, metadata=chain.hop_metadata(caller.get("hop")), outcome=False)
     except Exception as e:  # tool boundary: the model gets the error text
         logger.debug("A2A: call to %s failed", agent, exc_info=True)
         return _call_error(agent, e)
+    payload, ctx, _rpc_url, rpc_id, _tenant = sent
+    verdict = ""
+    try:  # exactly one outcome line: the reply's, or this side's refusal of its task id
+        out, verdict = _follow_reply(fol, caller, agent, peer, sent)
+    finally:
+        _audit_outcome(agent, rpc_id, "async", ctx, payload=payload, **_outcome_verdict(verdict))
+    return out
+
+
+def _follow_reply(fol: Any, caller: dict, agent: str, peer: dict, sent: tuple) -> tuple[str, str]:
+    """(tool text, refusal) of an async call's reply: the answer given at once, or its task followed;
+    the refusal (``UNUSABLE_TASK_ID``, ``REUSED_TASK_ID``) when its task id cannot be followed."""
+    from . import follower as _follower
+    payload, ctx, rpc_url, rpc_id, tenant = sent
     task_id = str(payload.get("id") or "") if isinstance(payload, dict) else ""
     state = _follower._norm_state(((payload.get("status") or {}) if isinstance(payload, dict) else {}).get("state"))
     if not task_id or not state or _follower.is_client_terminal(state):  # answered at once: no pending record
-        return _format_reply(agent, *_record_reply(payload, ctx, rpc_id), note=_BLOCKING_TERMINAL if task_id else "")
+        return _format_reply(agent, *_record_reply(payload, ctx, rpc_id),
+                             note=_BLOCKING_TERMINAL if task_id else ""), ""
+    if not _usable_task_id(task_id):  # no record, no CancelTask: this side cannot name the task safely
+        return (f"Error: peer '{agent}' returned an unusable task id (over 200 characters, or control "
+                f"characters); its result cannot be followed, so none will arrive."), UNUSABLE_TASK_ID
     reply_ctx = str(payload.get("contextId") or ctx)
-    fol.add(_follower.new_record(peer=agent, rpc_url=rpc_url, task_id=task_id, context_id=reply_ctx,
-                                 tenant=tenant, caller=caller, state=state,
-                                 peer_url=str(peer.get("url") or "")))
     shown_task = security.safe_label(task_id)  # the peer chose both ids; the record keeps them raw
+    rec = _follower.new_record(peer=agent, rpc_url=rpc_url, task_id=task_id, context_id=reply_ctx,
+                               tenant=tenant, caller=caller, state=state, peer_url=str(peer.get("url") or ""))
+    if not fol.add(rec):  # still pending for an older call, whose record would absorb this one
+        return (f"Error: peer '{agent}' returned task id {shown_task}, which is still pending for an earlier "
+                f"call; this call's result cannot be followed, so none will arrive. The earlier call is "
+                f"unaffected."), _follower.REUSED_TASK_ID
     return (f"[{agent} · context {security.safe_label(reply_ctx)} · {_follower.short_state(state)}]\n"
             f"Task {shown_task} accepted; the peer is working on it asynchronously. Its result will arrive later "
             f"as a new message starting with '[A2A result] peer={agent} task={shown_task}'. Do not poll or call "
-            f"again for it; carry on with other work.")
+            f"again for it; carry on with other work."), ""
+
+
+def _async_route(adding: int, chained: bool = False) -> tuple[Any, dict, str]:
+    """(follower, caller, "") when ``adding`` new async tasks can be followed and their results
+    delivered to this session; else (None, {}, the note saying why the call runs blocking).
+    ``chained``: a session serving an inbound A2A task may call async (chain.py); its caller then
+    carries ``inbound`` and ``hop``. A fan-out there runs blocking."""
+    from . import follower as _follower
+    if (fol := _follower.current_follower()) is None:
+        return None, {}, _BLOCKING_NO_FOLLOWER
+    if not fol.injection_allowed():
+        return None, {}, _BLOCKING_NO_INJECTION.format(plugin_id=getattr(fol.ctx, "plugin_id", "platforms/a2a"))
+    from gateway.session_context import async_delivery_supported, get_session_env
+    inbound, hop = {}, 0
+    if get_session_env("HERMES_SESSION_PLATFORM", "") == "a2a":
+        # Serving a blocking inbound A2A task, this turn's reply completes that task; a later result
+        # would land in a session with no open task and be dropped.
+        inbound, hop, note = chain.route(fol, _BLOCKING_NO_WAKE) if chained else ({}, 0, _BLOCKING_NO_WAKE)
+        if note:
+            return None, {}, note
+    if not async_delivery_supported():
+        return None, {}, _BLOCKING_NO_WAKE
+    if fol.at_capacity(adding):
+        return None, {}, _BLOCKING_AT_CAPACITY.format(limit=_follower.MAX_PENDING)
+    if (caller := _follower.capture_caller()) is None:
+        return None, {}, _BLOCKING_NO_SESSION
+    return fol, ({**caller, "inbound": inbound, "hop": hop} if inbound else caller), ""
 
 
 _BLOCKING_NO_FOLLOWER = ("ran blocking: no A2A result follower runs for this profile in this process "
@@ -494,7 +572,8 @@ def a2a_task_get(args: dict, **_: Any) -> str:
     if target["pending"]:
         _follower.update_record(target, state=state)
     if _follower.is_client_terminal(state):
-        tail = ("\n\n(The follower still delivers this result as an '[A2A result]' message.)"
+        tail = ("\n\n(The follower still delivers this result as an '[A2A result]' message"
+                + (" (the combined result of its fan-out group)" if target.get("group") else "") + ".)"
                 if target["pending"] else "")
         text = _reply_text_from_result(task)
         body = security.frame_peer_reply(target["peer"], target["task_id"], text) if text else "(no text)"
@@ -547,8 +626,16 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
         return f"{head}\n{_peer_error(target, reason)}" if reason else f"{head} peer answered state {_short_state(state)}."
     if target["pending"]:
         _follower.update_record(target, state=state)
-    return (f"{_task_header(target, task, state)}\nTask cancelled."
-            + (" No '[A2A result]' message will follow for it." if target["pending"] else ""))
+    tail = (" It counts as cancelled in the combined '[A2A result]' message of its fan-out group "
+            f"{security.safe_label(_group_of(target))}." if _group_of(target)
+            else " No '[A2A result]' message will follow for it." if target["pending"] else "")
+    return f"{_task_header(target, task, state)}\nTask cancelled.{tail}"
+
+
+def _group_of(rec: dict) -> str:
+    """The fan-out group id of a pending record, "" when it is a single call."""
+    group = rec.get("group")
+    return str(group.get("id") or "") if isinstance(group, dict) else ""
 
 
 _ASK_METHOD = "hermes/askTask"  # Hermes extension; a non-Hermes peer answers "method not found"
@@ -590,15 +677,17 @@ def a2a_task_list(args: dict | None = None, **_: Any) -> str:
     for rec in recs:
         state = ((rec.get("result") or {}).get("state") if isinstance(rec.get("result"), dict) else "") or rec.get("state") or ""
         note = " (cancelled by you)" if rec.get("caller_cancelled") else ""
+        group = f" group={security.safe_label(_group_of(rec))}" if _group_of(rec) else ""
         lines.append(f"  - peer={rec.get('peer', '?')} task={security.safe_label(rec['task_id'])} "
-                     f"context={security.safe_label(rec.get('context_id'))} age={int(max(0, now - float(rec.get('created_at') or now)))}s state={_short_state(state)}{note}")
+                     f"context={security.safe_label(rec.get('context_id'))} age={int(max(0, now - float(rec.get('created_at') or now)))}s state={_short_state(state)}{group}{note}")
     if done:
         lines.append(f"Delivered in the last 24 h ({len(done)}; a2a_task_get returns the kept result):")
     for rec in done:
         state = (rec.get("result") or {}).get("state") if isinstance(rec.get("result"), dict) else ""
+        group = f" group={security.safe_label(_group_of(rec))}" if _group_of(rec) else ""
         lines.append(f"  - peer={rec.get('peer', '?')} task={security.safe_label(rec['task_id'])} "
                      f"context={security.safe_label(rec.get('context_id'))} delivered {int(max(0, now - float(rec.get('delivered_at') or now)))}s ago "
-                     f"state={_short_state(state or '')}")
+                     f"state={_short_state(state or '')}{group}")
     return "\n".join(lines)
 
 
@@ -619,7 +708,9 @@ def _call_peer_sync(agent_name: str, peer_entry: dict, message: str, context_id:
 
 def a2a_orchestrate(args: dict, **_: Any) -> str:
     """Fan-out a task to peers matching a capability. Modes: ``all``, ``first`` (first successful),
-    ``best`` (longest successful — coarse; use ``all`` to judge yourself)."""
+    ``best`` (longest successful — coarse; use ``all`` to judge yourself). Async (``wait`` false, or
+    every matched peer configured ``async``) under the same rules as ``a2a_call``: the results arrive
+    later as ONE combined '[A2A result]' message."""
     capability = str(args.get("capability") or "").strip()
     message = str(args.get("message") or args.get("task") or "").strip()
     mode = str(args.get("mode") or "all").strip().lower()
@@ -631,9 +722,22 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
         return "Error: 'capability' is required (or use '*' for all peers)."
     if not (matches := _match_peers_by_capability(capability)):
         return f"Error: no configured peers advertise capability '{capability}'."
+    wait = _as_bool(args.get("wait"))
+    if not (all(entry.get("async") is True for _name, entry in matches) if wait is None else not wait):
+        return _orchestrate_blocking(capability, message, mode, context_id, matches)
+    fol, caller, note = _async_route(len(matches))
+    if note:
+        return _orchestrate_blocking(capability, message, mode, context_id, matches) + f"\n\n(Async fan-out {note}.)"
+    return _orchestrate_async(fol, caller, {"id": f"g-{uuid.uuid4().hex[:16]}", "mode": mode, "capability": capability},
+                              message, context_id, matches)
+
+
+def _orchestrate_blocking(capability: str, message: str, mode: str, context_id: str,
+                          matches: list[tuple[str, dict]]) -> str:
     results: list[tuple[str, str]] = []
     with ThreadPoolExecutor(max_workers=min(len(matches), _ORCHESTRATE_MAX_WORKERS)) as pool:
-        futures = {pool.submit(_call_peer_sync, name, entry, message, context_id): name for name, entry in matches}
+        futures = {pool.submit(contextvars.copy_context().run, _call_peer_sync, name, entry, message, context_id): name
+                   for name, entry in matches}  # each call keeps this call's profile and session scope
         for fut in as_completed(futures):
             name = futures[fut]
             try:
@@ -642,7 +746,8 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
                     for f in futures:  # good reply; cancel peers that haven't started
                         f.cancel()
                     break
-            except Exception as e:
+            except Exception as e:  # tool boundary: the model gets the error text
+                logger.debug("A2A: fan-out call to %s failed", name, exc_info=True)
                 results.append((name, f"Error: {e}"))
     results.sort(key=lambda r: r[0])  # deterministic output
     successes = [(name, reply) for name, reply in results if not reply.startswith("Error:")]
@@ -653,6 +758,135 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
         return f"[{mode}: {name}]\n{reply}"
     return "\n".join([f"Orchestrated '{capability}' to {len(matches)} peer(s):"]
                      + [line for name, reply in results for line in (f"\n--- {name} ---", reply)])
+
+
+def _send_async(name: str, entry: dict, message: str, context_id: str) -> tuple[str, Any]:
+    """One returnImmediately SendMessage of a fan-out -> (name, the _post_send_message tuple or an
+    error text)."""
+    try:
+        peer = _peer_from_entry(entry, tenant=str(entry.get("tenant") or ""))
+        return name, _post_send_message(name, peer, message, context_id, configuration={"returnImmediately": True},
+                                        outcome=False)  # written by _orchestrate_async
+    except Exception as e:  # one refusing peer must not abort the others
+        logger.debug("A2A: fan-out send to %s failed", name, exc_info=True)
+        return name, _call_error(name, e)
+
+
+def _orchestrate_async(fol: Any, caller: dict, group: dict, message: str, context_id: str,
+                       matches: list[tuple[str, dict]]) -> str:
+    """Send to every matched peer at once; the pending members go to the follower as one group whose
+    combined result is injected later. A peer that errs or answers at once is an inline member. When
+    the inline members already complete the group (mode first: one answered successfully), the
+    combined result is returned now and the members still working are cancelled (not one whose task id
+    is still pending for an earlier call: that task is the earlier call's)."""
+    with ThreadPoolExecutor(max_workers=min(len(matches), _ORCHESTRATE_MAX_WORKERS)) as pool:
+        futures = [pool.submit(contextvars.copy_context().run, _send_async, name, entry, message, context_id)
+                   for name, entry in matches]  # each send keeps this call's profile and session scope
+        sent = sorted((f.result() for f in futures), key=lambda r: r[0])
+    try:
+        return _start_fanout(fol, caller, group, matches, sent)
+    finally:  # exactly one outcome line per peer that replied: its reply's, or this side's refusal
+        texts = {m["peer"]: (m.get("result") or {}).get("text") for m in group.get("members") or []}
+        for name, out in sent:
+            if not isinstance(out, str):
+                payload, ctx, _rpc_url, rpc_id, _tenant = out
+                _audit_outcome(name, rpc_id, "async", ctx, payload=payload, **_outcome_verdict(texts.get(name) or ""))
+
+
+def _start_fanout(fol: Any, caller: dict, group: dict, matches: list[tuple[str, dict]],
+                  sent: list[tuple[str, Any]]) -> str:
+    """The pending members of a fan-out's sends go to the follower as one group (see _orchestrate_async)."""
+    from . import follower as _follower
+    group["members"], records, lines = _fanout_members(sent, matches, caller)
+    if _follower.group_outcome(group["mode"], _inline_view(group))[0]:
+        with fol._lock:  # a member whose task id is still pending belongs to an older call: never cancelled
+            cancel = fol.drop_reused(group, records)
+        return _fanout_inline(fol, group, cancel)
+    for rec in records:
+        rec["group"] = group
+    try:
+        fol.add_group(records)  # refuses a member whose task id is still pending (group["members"])
+    except (OSError, ValueError) as e:
+        logger.warning("A2A: could not write the pending records of fan-out group %s", group["id"], exc_info=True)
+        kept = {m["peer"] for m in group["members"] if m.get("task_id")}
+        for rec in records:
+            if rec["peer"] in kept:
+                fol._cancel_member(rec)
+        return "\n".join([f"Error: fan-out '{group['capability']}' was not started: its pending records could not "
+                          f"be written ({e}). Every peer that accepted the task was sent CancelTask; no result will "
+                          f"arrive.", *_fanout_lines(group, lines)])
+    if not any(m.get("task_id") for m in group["members"]):
+        return _fanout_inline(fol, group, [])
+    gid = security.safe_label(group["id"])
+    return "\n".join([f"Fan-out '{group['capability']}' (mode {group['mode']}) sent asynchronously to "
+                      f"{len(matches)} peer(s) as group {gid}:", *_fanout_lines(group, lines),
+                      f"The combined result of all of them will arrive later as ONE new message starting with "
+                      f"'[A2A result] group={gid}'. Do not poll or call again for it; carry on with other work."])
+
+
+def _fanout_members(sent: list[tuple[str, Any]], matches: list[tuple[str, dict]],
+                    caller: dict) -> tuple[list[dict], list[dict], dict[str, str]]:
+    """(group members, pending records, one line per peer) of a fan-out's sends."""
+    from . import follower as _follower
+    urls = {name: str(entry.get("url") or "") for name, entry in matches}
+    members: list[dict] = []
+    records: list[dict] = []
+    lines: dict[str, str] = {}
+    for name, out in sent:
+        if isinstance(out, str):
+            members.append({"peer": name, "result": {"state": protocol.STATE_FAILED, "text": out, "not_sent": True}})
+            lines[name] = f"  - {name}: not sent: {out}"
+            continue
+        payload, ctx, rpc_url, rpc_id, tenant = out
+        task_id = str(payload.get("id") or "") if isinstance(payload, dict) else ""
+        state = _follower._norm_state(((payload.get("status") or {}) if isinstance(payload, dict) else {}).get("state"))
+        if not task_id or not state or _follower.is_client_terminal(state):  # answered at once
+            reply, reply_ctx, reply_state = _record_reply(payload, ctx, rpc_id)
+            state = _follower._norm_state(reply_state) or protocol.STATE_COMPLETED
+            members.append({"peer": name, "context_id": str(reply_ctx or ""),
+                            "result": {"state": state, "text": reply, "at": 0}})
+            lines[name] = f"  - {name}: answered at once ({_follower.short_state(state)})"
+            continue
+        if not _usable_task_id(task_id):  # like a send-time error: no record, no CancelTask
+            members.append({"peer": name, "result": {"state": protocol.STATE_FAILED, "text": UNUSABLE_TASK_ID,
+                                                     "not_sent": True}})
+            lines[name] = f"  - {name}: not sent: {UNUSABLE_TASK_ID}"
+            continue
+        reply_ctx = str(payload.get("contextId") or ctx)
+        records.append(_follower.new_record(peer=name, rpc_url=rpc_url, task_id=task_id, context_id=reply_ctx,
+                                            tenant=tenant, caller=caller, state=state, peer_url=urls[name]))
+        members.append({"peer": name, "rpc_url": rpc_url, "task_id": task_id})
+        lines[name] = f"  - {name}: task {security.safe_label(task_id)} accepted ({_follower.short_state(state)})"
+    return members, records, lines
+
+
+def _inline_view(group: dict) -> list[dict]:
+    """The members of ``group`` as ``format_group`` takes them now: a member with a task has no result."""
+    return [{**m, "task_id": m.get("task_id", ""), "context_id": m.get("context_id", "")} for m in group["members"]]
+
+
+def _fanout_lines(group: dict, lines: dict[str, str]) -> list[str]:
+    """The per-peer lines, a member refused by the follower (task id still pending) shown as not sent."""
+    from . import follower as _follower
+    refused = {m["peer"] for m in group["members"] if (m.get("result") or {}).get("text") == _follower.REUSED_TASK_ID}
+    return [f"  - {m['peer']}: not sent: {_follower.REUSED_TASK_ID}" if m["peer"] in refused else lines[m["peer"]]
+            for m in group["members"]]
+
+
+def _fanout_inline(fol: Any, group: dict, cancel: list[dict]) -> str:
+    """The combined result of a fan-out complete at send time; the members in ``cancel`` (still working
+    in mode first) are sent CancelTask and no group is followed."""
+    from . import follower as _follower
+    for rec in cancel:
+        fol._cancel_member(rec)
+    tail = ("(A peer answered at once in mode first; the peers still working on it were sent CancelTask, so no "
+            "async result will follow.)" if cancel else "(No peer is still working on it, so no async result "
+                                                          "will follow.)")
+    refused = [m["peer"] for m in group["members"] if (m.get("result") or {}).get("text") == _follower.REUSED_TASK_ID]
+    if refused:
+        tail += (f"\n(Not sent to {', '.join(refused)}: {_follower.REUSED_TASK_ID}; that task belongs to an earlier "
+                 f"call, which is unaffected.)")
+    return f"{_follower.format_group(group, _inline_view(group))}\n\n{tail}"
 
 
 def _str(description: str) -> dict:
@@ -720,11 +954,16 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
     "a2a_orchestrate": (a2a_orchestrate,
                         "Fan-out a task to multiple peer agents by capability. Peers are matched from config.yaml "
                         "a2a_agents.*.capabilities. Modes: 'all' (return all replies), 'first' (first successful), "
-                        "'best' (longest successful reply).",
+                        "'best' (longest successful reply). An async fan-out (wait=false, or every matched peer "
+                        "configured async) returns task ids at once; the results arrive later as ONE combined "
+                        "message starting with '[A2A result] group='.",
                         {"capability": _str("Capability to match (e.g. 'research', 'code') or '*' for all peers."),
                          "message": _str("The task to send to all matching peers."),
                          "mode": {"type": "string", "enum": ["all", "first", "best"], "description": "How to aggregate results. Default: 'all'."},
-                         "context_id": _str("Optional: shared context id for all peers.")},
+                         "context_id": _str("Optional: shared context id for all peers."),
+                         "wait": {"type": "boolean", "description": "Optional: true waits for every reply "
+                                  "(blocking); false returns at once and delivers one combined result later. "
+                                  "Default: async only when every matched peer is configured async."}},
                         ["capability", "message"]),
 }
 

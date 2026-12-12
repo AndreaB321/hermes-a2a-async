@@ -13,6 +13,7 @@ import pytest
 from plugins.platforms.a2a import follower, protocol, tools
 from tests.plugins.test_a2a_async import _free_port
 from tests.plugins.test_a2a_async_client import SESSION_KEY, FakeCtx, _config, _pending, _record, _start, _until
+from tests.waiting import wait_until
 
 pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
 
@@ -117,3 +118,15 @@ def test_record_unreachable_for_24h_is_delivered_once_as_lost(monkeypatch):
     fol.tick()  # a tick: a second delivery would land here
     assert len(ctx.calls) == 1 and "state=lost" in ctx.calls[0]["content"]
     assert "peer unreachable" in ctx.calls[0]["content"]
+
+
+def test_reply_text_with_a_lone_surrogate_is_kept_and_read_back(monkeypatch, peer):
+    _config(monkeypatch, peer.url)
+    peer.reply, peer.state = "half \ud800 reply", protocol.STATE_COMPLETED
+    ctx = FakeCtx()
+    fol = _start(ctx)
+    tomb = _pending(_record(peer), suffix=".delivered.json")
+    assert fol.add(_record(peer))
+    wait_until(lambda: ctx.calls and tomb.exists(), what="the delivered result kept as a tombstone")
+    assert follower._read(tomb)["result"]["text"] == "half \ud800 reply"
+    assert "half \ud800 reply" in ctx.calls[0]["content"] and not list(tomb.parent.glob(".*.tmp"))

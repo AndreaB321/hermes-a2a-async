@@ -1,0 +1,439 @@
+From 917fcc0e8e4ee4ecd001932ac5b9df73522795b2 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 23:26:41 +0000
+Subject: [PATCH 31/45] fix(a2a): CancelTask also stops the background
+ processes the task started
+
+A successful cancel of a running task (async, or the running blocking task
+of its context) stops, through the registry's kill_process (source
+a2a.cancel, output consumed so no exit notice starts a turn), every
+background process of the task's session that was not running when the
+task was dispatched. Best effort per process; one log line names how many
+stopped. The dispatch-time set now holds every running process of the
+session and is also recorded for a blocking task that is first on its
+context; a queued blocking task gets none and its cancel stops nothing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md            |   6 +-
+ plugins/platforms/a2a/README.md            |   5 +-
+ plugins/platforms/a2a/adapter.py           |  55 ++++-
+ scripts/boundary_lint_baseline.json        |   2 +-
+ tests/plugins/test_a2a_cancel_processes.py | 226 +++++++++++++++++++++
+ 5 files changed, 281 insertions(+), 13 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_cancel_processes.py
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index e3325dafc3..f5bcd5d5ee 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -316,7 +316,11 @@ them (#11025 requirement). The `a2a_history` tool recalls them by context id.
+   task. A blocking task queued behind another one's turn is only marked
+   CANCELED and its waiter resolved: the running turn goes on, and its own
+   turn, if it still runs, completes nothing. The caller's follower injects a
+-  short "cancelled" note for a CANCELED result.
++  short "cancelled" note for a CANCELED result. A cancel that stops the turn
++  also stops, with the registry's `kill_process` (output consumed, so no exit
++  notice starts a turn; best effort per process), the task's background
++  processes: those of its session absent from the set recorded at dispatch,
++  which a blocking task gets only when it is first on its context.
+ - **DID / Ed25519 identity, OAuth2 scopes, x402 micropayments** (#14559
+   bindu) — heavy, niche; revisit if there's real demand.
+ 
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 5effa54be5..1ee3a06399 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -82,7 +82,10 @@ the agent's turn as `/stop` does: the gateway runner's interrupt first (the
+ agent thread's tool loop is hard-interrupted, the run invalidated and the
+ session slot freed), then the cancel of the session's handler task. Cancelling
+ the handler task alone would leave the agent thread running its tools. No
+-reply is delivered for the task afterwards.
++reply is delivered for the task afterwards. The cancel also stops the
++background processes the task started (those of its session that were not
++running when it arrived); processes of earlier tasks or other chats are left
++alone.
+ 
+ Delivery injects the message into the caller's session, which the plugin may
+ do only with this grant in the calling profile's `config.yaml` (the gateway
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 1a35161880..ded31ecc2d 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -106,15 +106,16 @@ _QUEUED_BEHIND_CANCELLED_TEXT = ("[not run: this message was queued behind the t
+                                  "the turn was stopped and this message discarded with it. Send it again.]")
+ 
+ 
+-def _notifying_processes(session_key: str) -> frozenset[str]:
+-    """Registry ids of the running background processes of gateway session ``session_key`` that will
+-    notify the session when they exit (``notify_on_complete``; the per-session listing)."""
++def _session_processes(session_key: str, *, notifying: bool = False) -> frozenset[str]:
++    """Registry ids of the running background processes of gateway session ``session_key`` (the
++    per-session listing); with ``notifying``, only those that will notify the session when they exit
++    (``notify_on_complete``)."""
+     if not session_key:
+         return frozenset()
+     try:
+         from terminal_backends.process_registry import process_registry
+         return frozenset(p["session_id"] for p in process_registry.list_sessions(session_key=session_key)
+-                         if p.get("status") == "running" and p.get("notify_on_complete"))
++                         if p.get("status") == "running" and (p.get("notify_on_complete") or not notifying))
+     except Exception:
+         logger.debug("A2A: process registry unavailable", exc_info=True)
+         return frozenset()
+@@ -434,8 +435,9 @@ class A2AAdapter(BasePlatformAdapter):
+         self._async_contexts: dict[str, str] = {}
+         # context_id -> blocking tasks past the busy check and not yet pending (``_context_busy``).
+         self._admitting: dict[str, set[str]] = {}
+-        # task_id -> notifying processes its session already ran when it was dispatched (an earlier
+-        # task's): the task never waits for them.
++        # task_id -> background processes its session already ran when it was dispatched (an earlier
++        # task's): the task never waits for them and its cancel never stops them. Recorded for an
++        # async task and for a blocking task dispatched first on its context (``_admit_task``).
+         self._bg_baseline: dict[str, frozenset[str]] = {}
+         # D9 result files. task_id -> session key of its turn; final reply text held until the
+         # turn's attachments are in; attachment paths sent during the turn.
+@@ -564,7 +566,7 @@ class A2AAdapter(BasePlatformAdapter):
+                        for tid in self._awaiting_bg]
+         settled = []
+         for tid, session_key, baseline in waiting:
+-            busy = self._session_running(session_key) or bool(_notifying_processes(session_key) - baseline)
++            busy = self._session_running(session_key) or bool(_session_processes(session_key, notifying=True) - baseline)
+             with self._pending_lock:
+                 state = self._awaiting_bg.get(tid)
+                 if state is None or busy or state["idle_since"] is None:
+@@ -755,6 +757,7 @@ class A2AAdapter(BasePlatformAdapter):
+             self._deferred_timers.pop(task_id, None)  # if still armed, it finds nothing to release
+             self._task_files.pop(task_id, None)
+             self._awaiting_bg.pop(task_id, None)
++            self._bg_baseline.pop(task_id, None)
+             entry = self._pending.pop(task_id, None)
+             order = self._pending_order.get(entry[0]) if entry else None
+             if order and task_id in order:
+@@ -794,7 +797,7 @@ class A2AAdapter(BasePlatformAdapter):
+         with self._pending_lock:
+             session_key = self._async_tasks.get(task_id, ("", "", 0.0))[1]
+             baseline = self._bg_baseline.get(task_id, frozenset())
+-        if _notifying_processes(session_key) - baseline:
++        if _session_processes(session_key, notifying=True) - baseline:
+             with self._pending_lock:
+                 entry = self._pending.get(task_id)
+                 waits = entry is not None and not entry[1].done()
+@@ -970,14 +973,18 @@ class A2AAdapter(BasePlatformAdapter):
+         session_key = ""  # unknown => the orphan sweep never fails the task
+         with contextlib.suppress(Exception):  # before dispatch: handle_message canonicalizes the same event
+             session_key = self._event_session_key(event)
++        baseline = _session_processes(session_key)
+         with self._pending_lock:
+             self._task_sessions[task_id] = session_key
++            # Its turn runs next only when it is the context's oldest pending task (an async task always
++            # is: it is admitted only on an idle context). A blocking task queued behind another one's
++            # turn gets no set: processes that turn starts would pass as this task's.
++            if next(iter(self._pending_order.get(context_id, ())), "") == task_id:
++                self._bg_baseline[task_id] = baseline
+         if async_mode:
+             logger.info("A2A: async task %s of context %s recorded with session key %r", task_id, context_id, session_key)
+-            baseline = _notifying_processes(session_key)
+             with self._pending_lock:
+                 self._async_tasks[task_id] = (context_id, session_key, time.time())
+-                self._bg_baseline[task_id] = baseline
+                 self._async_contexts[context_id] = task_id
+         try:
+             asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
+@@ -1251,6 +1258,8 @@ class A2AAdapter(BasePlatformAdapter):
+         with self._pending_lock:  # read first: once the Future resolves, the waiter thread releases it
+             session_key = self._task_sessions.get(task_id, "")
+             queued_behind = self._turn_tasks_locked(rec["context_id"], task_id)
++            # Only the running task's processes are its own: a queued task's would be the running turn's.
++            baseline = self._bg_baseline.get(task_id) if queued_behind is not None else None
+         self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
+         self._turns.reset(rec["context_id"])
+         self._resolve_task(task_id, protocol.STATE_CANCELED, "")
+@@ -1260,6 +1269,8 @@ class A2AAdapter(BasePlatformAdapter):
+             for other in queued_behind:
+                 self._resolve_task(other, protocol.STATE_FAILED, _QUEUED_BEHIND_CANCELLED_TEXT.format(task_id))
+             self._stop_turn(task_id, rec["context_id"], session_key, peer)
++        # In this profile's scope: the registry checkpoints to the profile's home.
++        self._scope_ctx.copy().run(self._stop_task_processes, task_id, session_key, baseline)
+         rec = self.tasks.get(task_id, *self._task_scope(agent, peer)) or rec
+         return _ok(req_id, protocol.TaskStore.to_task(rec))
+ 
+@@ -1332,6 +1343,30 @@ class A2AAdapter(BasePlatformAdapter):
+         logger.info("A2A: task %s cancelled; stopping the turn of session %s", task_id, session_key)
+         return True
+ 
++    @staticmethod
++    def _stop_task_processes(task_id: str, session_key: str, baseline: Optional[frozenset[str]]) -> int:
++        """Stop the background processes of cancelled task ``task_id``: those of its session not
++        running when it was dispatched (``baseline``; None: none can be told apart as its own). The
++        registry's own kill, as ``/stop`` reaches a chat's processes, with the output consumed so a
++        stopped process's exit notice starts no turn. Best effort per process; how many stopped."""
++        owned = sorted(_session_processes(session_key) - baseline) if baseline is not None else []
++        if not owned:
++            return 0
++        from terminal_backends.process_registry import process_registry
++        stopped = 0
++        for pid in owned:
++            try:
++                result = process_registry.kill_process(pid, source="a2a.cancel", consume_output=True)
++            except Exception:
++                logger.exception("A2A: could not stop process %s of cancelled task %s", pid, task_id)
++                continue
++            if result.get("status") in {"killed", "already_exited"} and "scope_stop_failed" not in result:
++                stopped += 1
++            else:
++                logger.warning("A2A: process %s of cancelled task %s not stopped: %s", pid, task_id, result.get("status"))
++        logger.info("A2A: task %s cancelled; stopped %d of its %d background process(es)", task_id, stopped, len(owned))
++        return stopped
++
+     async def _stop_session_turn(self, session_key: str, source) -> None:
+         """``cancel_session_processing`` alone cancels only the asyncio handler; the agent runs in an
+         executor thread, so its tool loop would go on. ``/stop`` (gateway/slash_commands.py) first
+diff --git a/scripts/boundary_lint_baseline.json b/scripts/boundary_lint_baseline.json
+index ef13c10630..737e78c2db 100644
+--- a/scripts/boundary_lint_baseline.json
++++ b/scripts/boundary_lint_baseline.json
+@@ -244,7 +244,7 @@
+     "plugins/platforms/a2a/adapter.py hermes_cli.profiles.get_active_profile_name": 1,
+     "plugins/platforms/a2a/adapter.py hermes_cli.profiles.get_profile_dir": 1,
+     "plugins/platforms/a2a/adapter.py tools.credential_files.to_agent_visible_cache_path": 1,
+-    "plugins/platforms/a2a/adapter.py tools.process_registry.process_registry": 1,
++    "plugins/platforms/a2a/adapter.py tools.process_registry.process_registry": 2,
+     "plugins/platforms/a2a/ask.py agent.interrupt_compat.request_hard_interrupt": 1,
+     "plugins/platforms/a2a/ask.py agent.side_question.answer_side_question": 1,
+     "plugins/platforms/a2a/exchange.py agent.file_safety.HOME_CREDENTIAL_DIRS": 1,
+diff --git a/tests/plugins/test_a2a_cancel_processes.py b/tests/plugins/test_a2a_cancel_processes.py
+new file mode 100644
+index 0000000000..62e9344fd8
+--- /dev/null
++++ b/tests/plugins/test_a2a_cancel_processes.py
+@@ -0,0 +1,226 @@
++"""CancelTask also stops the background processes the cancelled task started: those of its session not
++running when it was dispatched, through the registry's own ``kill_process``, best effort per process.
++A process that was already running, one of another session, one started by another task's turn and
++every process of a task whose cancel is refused are left alone."""
++
++from __future__ import annotations
++
++import concurrent.futures
++import itertools
++import logging
++import time
++
++import pytest
++
++from gateway.platforms.event import MessageEvent, MessageType
++from plugins.platforms.a2a import protocol
++from terminal_backends.process_registry import ProcessRegistry, ProcessSession, process_registry
++from tests.plugins.test_a2a_async import _adapter, _get_task, _live, _rpc, _send
++from tests.plugins.test_a2a_background_wait import INTERIM, _turn
++from tests.waiting import wait_until
++
++pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
++
++_ids = itertools.count()
++_LOGGER = "plugins.platforms.a2a.adapter"
++
++
++def _key() -> str:
++    return f"a2a-cancel-procs-{time.time_ns()}"
++
++
++def _keyed_adapter(monkeypatch, key: str):
++    """A live adapter whose mocked agent never replies by itself; every task runs in session ``key``."""
++    adapter, url, seen = _adapter(monkeypatch, reply=None)
++    adapter._event_session_key = lambda _event: key  # type: ignore[method-assign]
++    return adapter, url, seen
++
++
++def _process(monkeypatch, key: str, *, notify: bool = True) -> ProcessSession:
++    """A running background process of session ``key`` in the real process registry."""
++    proc = ProcessSession(id=f"proc_a2a_cancel_{next(_ids):03d}_{time.time_ns()}", command="sleep 1000",
++                          session_key=key, notify_on_complete=notify, started_at=time.time())
++    monkeypatch.setitem(process_registry._running, proc.id, proc)
++    return proc
++
++
++def _kills(monkeypatch, fail: set[str] | None = None) -> list[tuple[str, str, bool]]:
++    """Replace the registry's kill: each call is recorded as (id, source, consume_output); an id in
++    ``fail`` raises."""
++    calls: list[tuple[str, str, bool]] = []
++
++    def kill_process(_self, session_id, *, source="process.kill", consume_output=True):
++        calls.append((session_id, source, consume_output))
++        if fail and session_id in fail:
++            raise RuntimeError("kill failed")
++        return {"status": "killed", "session_id": session_id}
++
++    monkeypatch.setattr(ProcessRegistry, "kill_process", kill_process)
++    return calls
++
++
++def _cancel_async_task(monkeypatch, key: str, start_processes) -> tuple[dict, list]:
++    """Send a return-immediately task, call ``start_processes()`` once it is dispatched (its turn's
++    processes), cancel it. Returns the CancelTask result and what ``start_processes`` returned."""
++    adapter, url, seen = _keyed_adapter(monkeypatch, key)
++
++    def flow():
++        task = _send(url, "long job")
++        wait_until(lambda: seen, what="the task's turn dispatched")
++        started = start_processes()
++        return _rpc(url, "CancelTask", {"id": task["id"]})["result"], started
++
++    return _live(adapter, flow)
++
++
++def test_cancel_stops_the_task_s_own_processes(monkeypatch, caplog):
++    """Both processes its turn started (one notifying, one silent) are stopped through the registry's
++    kill, output consumed; one log line names how many."""
++    key = _key()
++    calls = _kills(monkeypatch)
++    caplog.set_level(logging.INFO, logger=_LOGGER)
++    cancelled, own = _cancel_async_task(
++        monkeypatch, key, lambda: [_process(monkeypatch, key), _process(monkeypatch, key, notify=False)])
++    assert cancelled["status"]["state"] == protocol.STATE_CANCELED
++    assert calls == [(p.id, "a2a.cancel", True) for p in sorted(own, key=lambda p: p.id)]
++    assert any("stopped 2 of its 2 background process(es)" in r.getMessage() for r in caplog.records)
++
++
++def test_cancel_stops_the_task_s_own_process_not_one_already_running(monkeypatch):
++    key = _key()
++    calls = _kills(monkeypatch)
++    old = _process(monkeypatch, key)
++    cancelled, own = _cancel_async_task(monkeypatch, key, lambda: _process(monkeypatch, key))
++    assert cancelled["status"]["state"] == protocol.STATE_CANCELED
++    assert [c[0] for c in calls] == [own.id]
++    assert old.id not in [c[0] for c in calls]
++
++
++def test_cancel_stops_the_task_s_own_process_not_one_of_another_session(monkeypatch):
++    key = _key()
++    calls = _kills(monkeypatch)
++    cancelled, (own, other) = _cancel_async_task(
++        monkeypatch, key, lambda: (_process(monkeypatch, key), _process(monkeypatch, key + "-other")))
++    assert cancelled["status"]["state"] == protocol.STATE_CANCELED
++    assert [c[0] for c in calls] == [own.id]
++    assert other.id not in [c[0] for c in calls]
++
++
++def test_cancel_of_a_task_waiting_for_its_process_stops_it_and_the_notice_delivers_nothing(monkeypatch):
++    """The task's turn ended and it waits for its background process: the cancel stops that process,
++    and the notice turn's reply afterwards leaves the task CANCELED with no result."""
++    key = _key()
++    calls = _kills(monkeypatch)
++    adapter, url, seen = _keyed_adapter(monkeypatch, key)
++
++    def flow():
++        task = _send(url, "run the long job")
++        event = wait_until(lambda: seen and seen[0], what="the task's turn dispatched")
++        own = _process(monkeypatch, key)
++        _turn(adapter, event, key, INTERIM, reply_to=event.message_id, running=False)
++        waiting = task["id"] in adapter._awaiting_bg
++        cancelled = _rpc(url, "CancelTask", {"id": task["id"]})["result"]
++        notice = MessageEvent(text="[background process exited]", message_type=MessageType.TEXT,
++                              source=event.source, internal=True)
++        _turn(adapter, notice, key, "LATE RESULT", reply_to=None, running=False)
++        wait_until(lambda: task["id"] not in adapter._async_tasks, what="the task's waiter thread to finish")
++        return own, waiting, cancelled, _get_task(url, task["id"])
++
++    own, waiting, cancelled, got = _live(adapter, flow)
++    assert waiting
++    assert cancelled["status"]["state"] == protocol.STATE_CANCELED
++    assert [c[0] for c in calls] == [own.id]
++    assert got["status"]["state"] == protocol.STATE_CANCELED
++    assert "artifacts" not in got and "message" not in got["status"], got
++
++
++def test_refused_cancel_stops_nothing(monkeypatch):
++    """A finished task's process (still running) and an unknown task id: refused, nothing stopped."""
++    key = _key()
++    calls = _kills(monkeypatch)
++    adapter, url, seen = _keyed_adapter(monkeypatch, key)
++
++    def flow():
++        task = _send(url, "quick job")
++        event = wait_until(lambda: seen and seen[0], what="the task's turn dispatched")
++        _process(monkeypatch, key, notify=False)  # silent: the task does not wait for it
++        _turn(adapter, event, key, "DONE", reply_to=event.message_id, running=False)
++        wait_until(lambda: _get_task(url, task["id"])["status"]["state"] == protocol.STATE_COMPLETED,
++                   what="the task completed")
++        return _rpc(url, "CancelTask", {"id": task["id"]}), _rpc(url, "CancelTask", {"id": "no-such-task"})
++
++    finished, unknown = _live(adapter, flow)
++    assert finished["error"]["code"] == protocol.ERR_TASK_NOT_CANCELABLE, finished
++    assert unknown["error"]["code"] == protocol.ERR_TASK_NOT_FOUND, unknown
++    assert calls == []
++
++
++def test_a_failing_stop_does_not_block_the_others_or_the_cancel(monkeypatch, caplog):
++    key = _key()
++    fail: set[str] = set()
++    calls = _kills(monkeypatch, fail)
++    caplog.set_level(logging.INFO, logger=_LOGGER)
++
++    def start():
++        procs = sorted((_process(monkeypatch, key), _process(monkeypatch, key)), key=lambda p: p.id)
++        fail.add(procs[0].id)  # the first one tried
++        return procs
++
++    cancelled, (broken, fine) = _cancel_async_task(monkeypatch, key, start)
++    assert cancelled["status"]["state"] == protocol.STATE_CANCELED
++    assert [c[0] for c in calls] == [broken.id, fine.id]
++    logged = [r for r in caplog.records if broken.id in r.getMessage()]
++    assert logged and logged[0].exc_info is not None
++    assert any("stopped 1 of its 2 background process(es)" in r.getMessage() for r in caplog.records)
++
++
++def test_cancel_of_the_running_blocking_task_stops_its_own_process(monkeypatch):
++    key = _key()
++    calls = _kills(monkeypatch)
++    adapter, url, seen = _keyed_adapter(monkeypatch, key)
++    old = _process(monkeypatch, key)
++    ctx = f"ctx-cancel-procs-{time.time_ns()}"
++
++    def flow():
++        with concurrent.futures.ThreadPoolExecutor(1) as pool:
++            blocking = pool.submit(_send, url, "long job", ctx, immediate=False)
++            event = wait_until(lambda: seen and seen[0], what="the task's turn dispatched")
++            own = _process(monkeypatch, key)
++            cancelled = _rpc(url, "CancelTask", {"id": event.message_id})["result"]
++            return own, cancelled, blocking.result(10)
++
++    own, cancelled, done = _live(adapter, flow)
++    assert cancelled["status"]["state"] == protocol.STATE_CANCELED
++    assert done["status"]["state"] == protocol.STATE_CANCELED, done
++    assert [c[0] for c in calls] == [own.id]
++    assert old.id not in [c[0] for c in calls]
++
++
++def test_cancel_of_a_queued_blocking_task_stops_no_process_of_the_running_turn(monkeypatch):
++    """Task B waits behind task A's turn on the same context: a process started after B was
++    dispatched is A's turn's, and B's cancel leaves it alone."""
++    key = _key()
++    calls = _kills(monkeypatch)
++    adapter, url, seen = _keyed_adapter(monkeypatch, key)
++    ctx = f"ctx-cancel-procs-queued-{time.time_ns()}"
++
++    def flow():
++        with concurrent.futures.ThreadPoolExecutor(2) as pool:
++            first = pool.submit(_send, url, "task A", ctx, immediate=False)
++            wait_until(lambda: len(seen) == 1, what="task A dispatched")
++            second = pool.submit(_send, url, "task B", ctx, immediate=False)
++            wait_until(lambda: len(seen) == 2, what="task B dispatched")
++            a_id, b_id = seen[0].message_id, seen[1].message_id
++            try:
++                _process(monkeypatch, key)
++                cancelled = _rpc(url, "CancelTask", {"id": b_id})["result"]
++                b_done = second.result(10)
++            finally:
++                adapter._resolve_task(a_id, protocol.STATE_COMPLETED, "A ANSWER")
++            return cancelled, b_done, first.result(10)
++
++    cancelled, b_done, a_done = _live(adapter, flow)
++    assert cancelled["status"]["state"] == protocol.STATE_CANCELED
++    assert b_done["status"]["state"] == protocol.STATE_CANCELED, b_done
++    assert a_done["status"]["state"] == protocol.STATE_COMPLETED, a_done
++    assert calls == []
+-- 
+2.47.3
+

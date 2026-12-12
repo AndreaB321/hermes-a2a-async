@@ -1,7 +1,7 @@
 From b93ff8b73175f7c56540082e0df19b174714e6dd Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:52:45 +0000
-Subject: [PATCH 21/30] docs(a2a): bring README, DESIGN and manifest in line
+Subject: [PATCH 21/45] docs(a2a): bring README, DESIGN and manifest in line
  with the code
 
 Nine tools, files are copied not hard-linked, what the sender checks,

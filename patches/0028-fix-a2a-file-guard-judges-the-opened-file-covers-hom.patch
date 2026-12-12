@@ -1,7 +1,7 @@
 From d3e45511f8927e9b9613f3df281518ab1d049ccc Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 22:29:34 +0000
-Subject: [PATCH 28/30] fix(a2a): file guard judges the opened file, covers
+Subject: [PATCH 28/45] fix(a2a): file guard judges the opened file, covers
  home credential files and audits every protected file
 
 - check_outbound opens each file (O_NOFOLLOW) and judges what was opened: type, size, identity

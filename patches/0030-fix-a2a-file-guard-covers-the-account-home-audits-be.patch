@@ -1,7 +1,7 @@
 From 36784caa0cf3712150eb6cdb9fca3269c92a9df7 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 22:49:13 +0000
-Subject: [PATCH 30/30] fix(a2a): file guard covers the account home, audits
+Subject: [PATCH 30/45] fix(a2a): file guard covers the account home, audits
  before list checks and pins its remaining rules
 
 - The home credential stores of the account's passwd home are refused also when $HOME points

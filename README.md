@@ -34,10 +34,13 @@ same host.
 | **Async calls**: the caller's turn ends at once and the result arrives later as a new message in the same chat, as with Kanban. | `a2a_call` with `wait=false`, or `async: true` on the peer in `a2a_agents`. The peer answers `SendMessage` with `returnImmediately` and the task id in `WORKING`. A per-profile follower keeps a `SubscribeToTask` stream open, polls `GetTask` every 30 s as a safety net, and injects the result with `ctx.inject_message`. Pending tasks are saved in `<profile home>/a2a_pending/` and survive a gateway restart. Delivered results are kept for 7 days as `*.delivered.json`. |
 | **Long tasks** | An async task has no reply window. If the agent moves a long command to a background process, the task stays open until the process-completion turn replies. A safety net closes it 10 minutes after the processes have ended. |
 | **Status and progress** | `a2a_task_get`, `a2a_task_list`. The agent's interim text becomes the task's progress. |
-| **Cancel** | `a2a_task_cancel` stops the running turn the same way `/stop` does. Command replies no longer complete a task. |
+| **Cancel** | `a2a_task_cancel` stops the running turn the same way `/stop` does, and the background processes the task's turns started. Command replies no longer complete a task. |
+| **Chained calls** | An agent serving an async task may call another peer async (A calls B, B calls C). B's task stays open until C's result has reached B's session and B has answered. At most 3 hops; deeper calls run blocking. B's gateway must authorise the caller (`A2A_ALLOWED_USERS` or equivalent), otherwise the call runs blocking and says why. |
+| **Resume after a restart** | An async task interrupted by a gateway stop is recorded in `<profile home>/a2a_inbound/` and run again once at the next start, with a notice. It fails as interrupted when already resumed once, older than 24 hours, or with `resume_after_restart: false` on the plugin entry. |
+| **Async fan-out** | `a2a_orchestrate` with `wait=false`, or when every matched peer is async, sends to all peers at once and delivers one combined result (modes `all`, `first`, `best`). Mode `first` cancels the others once one has succeeded. |
 | **Side question** | `a2a_ask` asks a busy agent about its running task without disturbing it. It uses the Hermes extension method `hermes/askTask`, built on core's `/btw` side-question engine, and the question carries the task's own request and progress. |
 | **Files (same host only)** | `a2a_call(files=[...])`. Files are copied into `<root>/a2a_exchange/<context>/` after a check of each path (regular file, last component not a symlink, at most 10 files of 100 MB); the receiver checks path, symlinks, size and sha256. A guard refuses protected files before anything is copied: credential stores (`.env`, `auth.json`, `config.yaml`, `~/.ssh`, `~/.netrc` and the like, in the user's home and in every Hermes home), system paths, files with more than one hard link, and everything inside a Hermes home except its work areas (`workspace/`, `home/`, `cache/`, `a2a_files/`, `a2a_exchange/` and the media cache folders), so `SOUL.md`, memories, skills, logs and config backups cannot be sent. The decision is made on the opened file, one protected file refuses the whole call, and every refusal is written to `a2a_audit.jsonl`. The guard cannot be switched off. The peer returns files with `[A2A_FILE] <path>` from the task's own context folder. They arrive in `<caller home>/a2a_files/<context>/`. File transfer with remote peers is refused. Exchange files are cleaned up after 7 days. |
-| **Safety** | Peer text injected into a session is framed as untrusted and its delimiters are neutralised, also in variant spellings. Peer-chosen states and ids are shown only as known states and safe labels. An async call made from inside an A2A task, or from a session that cannot be woken later, runs blocking. Returned files can only come from the task's own folder. Remote peers can send no files. |
+| **Safety** | Peer text injected into a session is framed as untrusted and its delimiters are neutralised, also in variant spellings. Peer-chosen states and ids are shown only as known states and safe labels. An async call made from a session that cannot be woken later runs blocking, and so does a fan-out made from inside an A2A task. Returned files can only come from the task's own folder. Remote peers can send no files. |
 
 Full design: `plugin/a2a/README.md` and `plugin/a2a/DESIGN.md`.
 
@@ -70,7 +73,7 @@ over A2A.
 
 ## Compatibility and plans
 
-- **Tested with** hermes-agent `8a257b680e` (the commit in `BASE_COMMIT`), `7e0c21cc20`, `19ff1bea80` and `28e99c8c` (tests only). Other
+- **Tested with** hermes-agent `8a257b680e` (the commit in `BASE_COMMIT`), `7e0c21cc20`, `19ff1bea80`, `28e99c8c`, `9c2fd4d5c0` and `1ff481fcaa` (tests only). Other
   versions are not covered.
 - **It replaces the bundled plugin** in every profile where it is installed, and it calls two private functions
   of the Hermes gateway for the side question (`a2a_ask`). Hermes Agent changes quickly, so check after every
@@ -199,6 +202,57 @@ cp tests/*.py "$tmp/tests/plugins/"
     tests/plugins/test_a2a_*.py -q -p no:cacheprovider)
 rm -rf "$tmp"
 ```
+
+## Seeing what the agents are doing
+
+`scripts/a2a_tasks.py` reads the audit log (`a2a_audit.jsonl`) and the async records (`a2a_pending/`) of
+every profile under a Hermes root and prints one row per task: who asked whom, what, the state, the duration
+and the error. It writes nothing. `--help` explains how each state is derived and how the caller's and the
+peer's lines are joined. Python 3 standard library only.
+
+```bash
+scripts/a2a_tasks.py --since 24h                    # the last day, newest first, with a footer
+scripts/a2a_tasks.py --problems --caller alpha --json   # failures of one caller, as JSON
+```
+
+Sample (synthetic):
+
+```
+START                CALLER  PEER        MODE      STATE       DURATION  REQUEST
+2026-12-12 02:29:33  alpha   beta        -         refused            -  file refused (credentials): /home/user/.env
+2026-12-12 02:27:34  alpha   beta        async     open               -  Rotate the logs of the web service
+2026-12-12 02:19:33  remote  beta        -         rejected           -  -
+                     error: Empty task — nothing to do.
+2026-12-12 02:09:33  alpha   peer-agent  blocking  failed         30.0s  Draft the weekly status note
+                     error: Peer 'peer-agent' returned an error: busy
+2026-12-12 01:59:33  alpha   beta        async     completed*     5m00s  Summarise yesterday's backup log
+2026-12-12 01:49:33  alpha   beta        -         replied        47.0s  Check the disk usage of /srv and report the largest directories
+
+6 tasks shown of 6 matching, since 2026-12-11 02:37:33 (3 profiles read under /home/user/.hermes)
+States: refused 1, open 1, rejected 1, failed 1, completed 1, replied 1; problems 3; duration median 47.0s, max 5m00s
+Resumed after a gateway restart (state marked *): 1 of the rows shown
+Caller -> peer: tasks, problems, median, max duration
+  alpha -> beta: 4, 1 problems, median 2m53s, max 5m00s
+  alpha -> peer-agent: 1, 1 problems, median 30.0s, max 30.0s
+  remote -> beta: 1, 1 problems, median -, max -
+Open now (a2a_pending): 1
+  alpha -> beta  age 9m58s  task task-5  Rotate the logs of the web service
+Skipped: 0
+```
+
+The plugin's audit lines name their event and carry the ids that join a task's lines exactly: the caller's
+request line and the peer's request line share the A2A message id (link `message_id`), the caller's outcome
+line names its request's JSON-RPC id (link `rpc_id`) and the peer's task id, and that task id joins the peer's
+reply, resume and chain lines and the caller's async record (link `task_id`). MODE and STATE come from these
+lines: `async` or `blocking` as the request logged it, the final state of the peer's reply line, the error
+or refusal of the caller's outcome line; `*` marks a task resumed after a gateway restart, and a chain line
+that failed or canceled a task shows as a `note:` under its row. `--json` adds `message_id`, `context_id`,
+`mode`, `resumed` and `notes` to each row.
+
+Lines written by older versions of the plugin carry none of these fields. For those lines only, the caller's
+and the peer's lines are joined by identical text within 30 s (link `text+time`) or a record by peer and time
+(link `peer+time`), each only when unique; `replied`, `sent` and `-` then mark what those lines cannot tell.
+Tests: `python3 scripts/test_a2a_tasks.py`.
 
 ## Tests
 

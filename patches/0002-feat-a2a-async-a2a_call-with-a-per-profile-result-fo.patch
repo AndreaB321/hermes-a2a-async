@@ -1,7 +1,7 @@
 From b54ded7627f503fd1c4d82cb1a86087cb8a12f51 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:08:40 +0000
-Subject: [PATCH 02/30] feat(a2a): async a2a_call with a per-profile result
+Subject: [PATCH 02/45] feat(a2a): async a2a_call with a per-profile result
  follower (async stage 2, client)
 
 a2a_call takes `wait` (bool) and peers take `a2a_agents.<peer>.async`

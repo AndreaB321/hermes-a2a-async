@@ -1,7 +1,7 @@
 From dc10f2487ebd282a7753af758a4d476d7232772c Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:33:43 +0000
-Subject: [PATCH 06/30] feat(a2a): side question on a running task
+Subject: [PATCH 06/45] feat(a2a): side question on a running task
  (hermes/askTask, a2a_ask) and /stop-equivalent cancel (async stage 2, D8 +
  D7)
 
