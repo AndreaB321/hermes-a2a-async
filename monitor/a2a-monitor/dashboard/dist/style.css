@@ -43,7 +43,7 @@
 
 .a2a-stats {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));  /* 5 stats, 6 with an unknown outcome */
   gap: calc(0.75rem * var(--theme-spacing-mul, 1));
 }
 @media (max-width: 900px) { .a2a-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

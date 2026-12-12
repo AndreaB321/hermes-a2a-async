@@ -28,6 +28,9 @@
   const LIMIT = 200;
   const OK_STATES = new Set(["completed", "working", "submitted", "open", "replied", "sent"]);
   const LIVE_STATES = new Set(["open", "working", "submitted"]);
+  // Not a problem and not a success: the request was sent, its outcome is not on record.
+  const UNKNOWN_STATES = new Set(["sent"]);
+  const DETAIL_POLL_MS = 5000;
   const WINDOWS = [["1h", "Last hour"], ["24h", "Last 24 hours"], ["7d", "Last 7 days"]];
 
   // ── formatting ─────────────────────────────────────────────────────────────
@@ -51,8 +54,11 @@
     return (withDate || !today) ? d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " + time : time;
   }
 
+  function stateLabel(state) { return UNKNOWN_STATES.has(state) ? "unknown outcome" : state; }
+
   function stateTone(state) {
     if (isProblem(state)) return "destructive";
+    if (UNKNOWN_STATES.has(state)) return "outline";
     if (LIVE_STATES.has(state)) return "warning";
     if (state === "completed" || state === "replied") return "success";
     return "outline";
@@ -108,21 +114,28 @@
     return state;
   }
 
-  /** The detail of one task, fetched again whenever ``version`` (the row's state) changes. */
-  function useTask(key, version) {
+  /** The detail of one task, fetched again whenever ``version`` (the row's state) changes and, while
+   *  ``live`` (the task is not finished), every DETAIL_POLL_MS while the document is visible. */
+  function useTask(key, version, live) {
     const [state, setState] = useState({ key: null, data: null, error: null });
     useEffect(function () {
       if (!key) return undefined;
-      let alive = true;
-      Promise.resolve().then(function () {
-        return SDK.fetchJSON(API + "/task?key=" + encodeURIComponent(key));
-      }).then(function (data) {
-        if (alive) setState({ key: key, data: data, error: data && data.ok ? null : String((data && data.error) || "unknown") });
-      }, function (err) {
-        if (alive) setState({ key: key, data: null, error: String((err && err.message) || err) });
-      });
-      return function () { alive = false; };
-    }, [key, version]);
+      let alive = true, inFlight = false, timer = null;
+      function fetchOnce() {
+        if (inFlight) return;
+        inFlight = true;
+        Promise.resolve().then(function () {
+          return SDK.fetchJSON(API + "/task?key=" + encodeURIComponent(key));
+        }).then(function (data) {
+          if (alive) setState({ key: key, data: data, error: data && data.ok ? null : String((data && data.error) || "unknown") });
+        }, function (err) {
+          if (alive) setState({ key: key, data: null, error: String((err && err.message) || err) });
+        }).then(function () { inFlight = false; });
+      }
+      fetchOnce();
+      if (live) timer = setInterval(function () { if (alive && !document.hidden) fetchOnce(); }, DETAIL_POLL_MS);
+      return function () { alive = false; clearInterval(timer); };
+    }, [key, version, live]);
     return state.key === key ? state : { key: key, data: null, error: null };
   }
 
@@ -149,6 +162,7 @@
     return h("div", { className: "a2a-stats" },
       h(Stat, { label: "Calls, " + windowLabel(props.since), value: String(s.matching) }),
       h(Stat, { label: "Problems", value: String(s.problems), tone: s.problems ? "problem" : null }),
+      s.unknown ? h(Stat, { label: "Unknown outcome", value: String(s.unknown) }) : null,
       h(Stat, { label: "Open now", value: String(s.open.length), tone: s.open.length ? "live" : null }),
       h(Stat, { label: "Refused files", value: String(props.data.refused_files) }),
       h(Stat, { label: "Median duration", value: fmtDuration(s.median_duration_s) }));
@@ -157,7 +171,7 @@
   function StateBadge(props) {
     const row = props.row;
     return h("span", { className: "a2a-state" },
-      h(Badge, { tone: stateTone(row.state) }, row.state),
+      h(Badge, { tone: stateTone(row.state) }, stateLabel(row.state)),
       row.resumed ? h("span", { className: "a2a-resumed", title: "Resumed after a gateway restart" }, "*") : null);
   }
 
@@ -304,7 +318,8 @@
   }
 
   function DetailPanel(props) {
-    const detail = useTask(props.row.key, props.row.state + "|" + props.row.duration_s + "|" + props.row.notes.length);
+    const detail = useTask(props.row.key, props.row.state + "|" + props.row.duration_s + "|" + props.row.notes.length,
+      LIVE_STATES.has(props.row.state));
     const row = (detail.data && detail.data.ok && detail.data.row) || props.row;
     const events = (detail.data && detail.data.ok && detail.data.events) || null;
     return h(Card, { className: "a2a-detail" },
@@ -336,7 +351,7 @@
               h("span", { className: "a2a-mono a2a-event-time" }, fmtTime(ev.ts, true)),
               h("span", { className: "a2a-event-name" }, ev.event),
               h("span", { className: "a2a-muted" }, ev.profile ? ev.side + " " + ev.profile : ev.side || ""),
-              ev.state ? h(Badge, { tone: stateTone(ev.state) }, ev.state) : null,
+              ev.state ? h(Badge, { tone: stateTone(ev.state) }, stateLabel(ev.state)) : null,
               ev.text ? h("div", { className: "a2a-event-text" }, ev.text) : null);
           }))));
   }

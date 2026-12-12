@@ -5,6 +5,7 @@ Run: ~/.hermes/hermes-agent/venv/bin/python -m pytest monitor/tests -q -p no:cac
 
 import importlib.util
 import json
+import logging
 import os
 import shutil
 import sys
@@ -145,6 +146,19 @@ class MonitorApiTest(unittest.TestCase):
         self.assertAlmostEqual(ab["last_start_ts"], self.now - 400, delta=1)
         self.assertTrue(ab["last_start"])
 
+    def test_sent_counts_as_unknown_not_as_a_problem(self):
+        self.traffic()
+        t = self.now - 120
+        self.root.audit("gamma", line(t, "outbound", "far-peer", "rpc-s1", "no peer line one"),
+                        line(t + 1, "outbound", "far-peer", "rpc-s2", "no peer line two"))
+        doc = self.get("/tasks")
+        self.assertEqual((doc["summary"]["matching"], doc["summary"]["problems"], doc["summary"]["unknown"]), (6, 2, 2))
+        edges = {(e["caller"], e["peer"]): e for e in doc["edges"]}
+        self.assertEqual({k: (e["total"], e["problems"], e["unknown"]) for k, e in edges.items()},
+                         {("alpha", "beta"): (3, 1, 0), ("gamma", "beta"): (1, 1, 0), ("gamma", "far-peer"): (2, 0, 2)})
+        problems = self.get("/tasks", problems="1")
+        self.assertEqual((problems["summary"]["unknown"], {e["peer"] for e in problems["edges"]}), (0, {"beta"}))
+
     def test_open_task_older_than_the_window_stays_in_view(self):
         t = self.now - 2 * 86400
         self.root.audit("beta", line(t, "inbound", "alpha", "task-x", "long job", "request", mode="async"))
@@ -252,6 +266,26 @@ class MonitorApiTest(unittest.TestCase):
         self.get("/task", key=doc["rows"][0]["key"])
         self.get("/tasks", problems="1", since="7d")
         self.assertEqual(self.root.listing(), before)
+
+
+def test_a_failing_load_is_logged_and_the_answer_unchanged(tmp_path, monkeypatch, caplog):
+    secret = "a request text that must stay out of the log"
+    monkeypatch.setenv("HERMES_ROOT", str(tmp_path))
+    plugin_api._cache.update(signature=None, snapshot=None)
+    plugin_api._load_tasks_module()
+    app = FastAPI()
+    app.include_router(plugin_api.router, prefix="/api/plugins/a2a-monitor")
+    client = TestClient(app)
+    monkeypatch.setattr(plugin_api.tasks, "load", mock.Mock(side_effect=OSError(5, "boom")))
+    with caplog.at_level(logging.ERROR, logger=plugin_api.__name__):
+        answers = [client.get("/api/plugins/a2a-monitor/tasks").json(),
+                   client.get("/api/plugins/a2a-monitor/task", params={"key": secret}).json()]
+    plugin_api._cache.update(signature=None, snapshot=None)
+    assert answers == [{"ok": False, "error": "OSError"}, {"ok": False, "error": "OSError"}]
+    records = [r for r in caplog.records if r.name == plugin_api.__name__]
+    assert [r.levelno for r in records] == [logging.ERROR, logging.ERROR]
+    assert all(r.exc_info and r.exc_info[0] is OSError for r in records)
+    assert secret not in caplog.text
 
 
 if __name__ == "__main__":

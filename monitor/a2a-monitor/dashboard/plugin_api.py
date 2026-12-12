@@ -8,6 +8,7 @@ read changes (its mtime or size), a file appears or one goes away."""
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import threading
@@ -21,6 +22,7 @@ from typing import Optional
 from fastapi import APIRouter
 
 router = APIRouter()
+log = logging.getLogger(__name__)
 
 _HERE = Path(__file__).resolve().parent
 _MODULE = "a2a_monitor_tasks"
@@ -155,12 +157,13 @@ def _iso(ts: float) -> str:
 
 
 def _edges(matching: list[dict], open_now: list[dict]) -> list[dict]:
-    edges: dict = defaultdict(lambda: {"total": 0, "open": 0, "problems": 0, "last_state": None,
+    edges: dict = defaultdict(lambda: {"total": 0, "open": 0, "problems": 0, "unknown": 0, "last_state": None,
                                        "last_start": None, "last_start_ts": None})
     for row in matching:  # newest first: the first row of a pair is its last task
         edge = edges[(row["caller"], row["peer"])]
         edge["total"] += 1
         edge["problems"] += row["state"] not in tasks.OK_STATES
+        edge["unknown"] += row["state"] in tasks.UNKNOWN_STATES
         if edge["last_start_ts"] is None:
             edge.update(last_state=row["state"], last_start=row["start"], last_start_ts=row["start_ts"])
     for item in open_now:
@@ -210,6 +213,7 @@ def get_tasks(since: str = DEFAULT_SINCE, limit: str = str(DEFAULT_LIMIT), probl
         _load_tasks_module()
         return tasks_payload(hermes_root(), since, limit, problems, time.time())
     except Exception as exc:  # the dashboard shows the error; a handler never raises to the client
+        log.exception("a2a-monitor: GET /tasks failed")  # the traceback, never a request text
         return {"ok": False, "error": type(exc).__name__}
 
 
@@ -220,4 +224,5 @@ def get_task(key: str = "") -> dict:
         _load_tasks_module()
         return task_payload(hermes_root(), key)
     except Exception as exc:
+        log.exception("a2a-monitor: GET /task failed")
         return {"ok": False, "error": type(exc).__name__}

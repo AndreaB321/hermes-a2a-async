@@ -47,6 +47,8 @@ PLUGIN_STATES = ("submitted", "working", "input-required", "auth-required", "com
 DERIVED_STATES = ("open", "replied", "sent", "no-reply", "refused", "undelivered")
 ALL_STATES = PLUGIN_STATES + DERIVED_STATES
 OK_STATES = frozenset({"completed", "working", "submitted", "open", "replied", "sent"})
+# Not a problem, yet not a success either: the outcome is not on record (a subset of OK_STATES).
+UNKNOWN_STATES = frozenset({"sent"})
 
 EPILOG = """\
 How the rows are built:
@@ -104,6 +106,7 @@ States (plugin names where a line or record gives them, derived otherwise), firs
                  host matches it.
   refused        also: the caller's file guard refused a file; nothing was sent.
   --problems selects every state except completed, working, submitted, open, replied, sent.
+  sent is not a problem, but it is no success either: the footer counts it as "unknown outcome".
 
 The open list in the footer shows every a2a_pending/ record of the selected callers and
 peers, whatever --since, --state and --limit say. Peer-controlled text is shown without
@@ -739,6 +742,7 @@ def summarize(matching: list[dict], shown: int, data: Data, args, now: float) ->
         "matching": len(matching),
         "states": dict(Counter(r["state"] for r in matching).most_common()),
         "problems": sum(r["state"] not in OK_STATES for r in matching),
+        "unknown": sum(r["state"] in UNKNOWN_STATES for r in matching),
         "median_duration_s": round(statistics.median(durations), 3) if durations else None,
         "max_duration_s": max(durations) if durations else None,
         "pairs": [{"caller": c, "peer": p, "count": v["count"], "problems": v["problems"],
@@ -795,7 +799,8 @@ def print_table(rows: list[dict], summary: dict, root: Path, args, out) -> None:
           f"({summary['homes_read']} profiles read under {clean(str(root))})", file=out)
     if summary["states"]:
         print("States: " + ", ".join(f"{k} {v}" for k, v in summary["states"].items())
-              + f"; problems {summary['problems']}; duration median {fmt_duration(summary['median_duration_s'])}, "
+              + f"; problems {summary['problems']}; unknown outcome {summary['unknown']}; "
+              f"duration median {fmt_duration(summary['median_duration_s'])}, "
               f"max {fmt_duration(summary['max_duration_s'])}", file=out)
     if resumed := sum(r["resumed"] for r in rows):
         print(f"Resumed after a gateway restart (state marked *): {resumed} of the rows shown", file=out)

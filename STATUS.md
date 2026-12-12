@@ -8,7 +8,9 @@ Built on hermes-agent `8a257b680e`. Installed as an override in every Hermes hom
 on hermes-agent `9c2fd4d5c0` and on `1ff481fcaa` (2026-12-12). The series is 45 patches.
 `python scripts/check`, the lint that hermes-agent's CI runs, passes on the patch series (25 checks). Two advisory
 notes remain, on the two places that start a plain thread (`ask.py`, `follower.py`).
-`bash scripts/test_a2a_override.sh` gives 45 checks and `python3 scripts/test_a2a_tasks.py` 30 tests, all passing.
+`bash scripts/test_a2a_override.sh` gives 93 checks, `python3 scripts/test_a2a_tasks.py` 33 tests and
+`python -m pytest monitor/tests` 15 tests, all passing. GitHub Actions runs these three suites on every pull
+request and every push to `main` (`.github/workflows/tests.yml`).
 
 ## Live tests (2026-12-11, first version, before the review fixes below)
 
@@ -122,6 +124,21 @@ session authority (the result turn's reply was not recognised); a resumed turn w
 reply" because the gateway queues inbound messages while it starts; the resumed turn reused the message id of
 the first turn, which the gateway refuses.
 
+## Live view (2026-12-12)
+
+The `a2a-monitor` package (`monitor/a2a-monitor/`) shows the tasks of `scripts/a2a_tasks.py` live:
+
+- read-only data routes, `GET /api/plugins/a2a-monitor/tasks` and `/task`, mounted by the gateway; they read
+  the audit logs and async records and keep the joined tasks until one of those files changes;
+- a page for the Webapp and the Desktop app (`desktop/plugin.js`), which polls the data routes every 2 seconds
+  while it is on screen;
+- the older tab for `hermes dashboard` (`dashboard/dist/`);
+- the installer option `--monitor app|page|none`: `app` installs the data routes and the page on the Hermes
+  host, `page` only the page (a Desktop app on another computer), `none` nothing.
+
+Measured on the operator's host: a full rebuild of 604 tasks from a 762 KB audit log takes 20 ms, a poll with
+no file changed 0.15 ms, and the payload for 24 hours is 13 KB. The data routes answer 401 without a login.
+
 ## Known limits
 
 - Remote peers (another host): no file transfer, and calls default to blocking.
@@ -144,3 +161,5 @@ the first turn, which the gateway refuses.
 - A deferred empty `send(..., notify=True)` still completes a task with empty text.
 - `a2a_ask` depends on two private gateway-runner methods; `tests/test_a2a_ask.py` fails loudly if core renames them.
 - Delimiter neutralisation does not cover look-alike letters from other alphabets.
+- The first install of the monitor needs a gateway restart: the data routes are mounted only at start.
+- Audit logs are never rotated.
