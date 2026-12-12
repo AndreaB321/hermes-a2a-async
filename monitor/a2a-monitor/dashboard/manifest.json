@@ -1,0 +1,14 @@
+{
+  "name": "a2a-monitor",
+  "label": "A2A",
+  "description": "Live view of the A2A calls between the agent profiles of this host (read-only).",
+  "icon": "Activity",
+  "version": "0.1.0",
+  "tab": {
+    "path": "/a2a",
+    "position": "after:kanban"
+  },
+  "entry": "dist/index.js",
+  "css": "dist/style.css",
+  "api": "plugin_api.py"
+}

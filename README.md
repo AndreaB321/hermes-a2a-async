@@ -180,6 +180,8 @@ over A2A.
 | `patches/` | The same change as `git format-patch` commits against `BASE_COMMIT`, ready for an upstream PR. |
 | `BASE_COMMIT` | The hermes-agent commit the plugin was built and tested on. |
 | `scripts/a2a_override.sh` | Installs, removes and reports on the override. |
+| `scripts/a2a_tasks.py` | The task view: one row per A2A task, read from the audit logs and records. |
+| `monitor/a2a-monitor/` | The live A2A view: the data package and the page for the Webapp and the Desktop app (plus a tab for the deprecated `hermes dashboard`). |
 | `docs/` | The chart used in this README. |
 
 ## Install
@@ -202,8 +204,24 @@ scripts/a2a_override.sh status       # installed revision per home, and upstream
 ```
 
 When `install` or `remove` edits a `config.yaml`, it keeps the previous file as
-`config.yaml.a2a-override.bak`. A config it cannot edit safely is left unchanged, with a warning.
-`bash scripts/test_a2a_override.sh` tests the script against temporary roots.
+`config.yaml.a2a-override.bak` (`config.yaml.a2a-monitor.bak` for the monitor's entry). A config it cannot edit
+safely is left unchanged, with a warning. `bash scripts/test_a2a_override.sh` tests the script against
+temporary roots.
+
+`install` can also set up the [live view](#live-view), in the root home only:
+
+```bash
+scripts/a2a_override.sh install --monitor app    # data package in <root>/plugins/a2a-monitor (enabled in the root config) and the page in <root>/desktop-plugins/a2a-monitor
+scripts/a2a_override.sh install --monitor page   # only the page, for a Desktop app on another computer
+scripts/a2a_override.sh install --monitor none   # no live view
+```
+
+Without `--monitor`, `install` updates the monitor pieces it installed before. If there are none and it runs on
+a terminal, it asks once: `1) app: data and page for the Webapp and the Desktop app on this machine`,
+`2) page only: for a Desktop app on another computer`, `3) none` (the default on an empty answer). Run without
+a terminal, it installs no monitor and prints the option to add it. With `--monitor app|page` and no override
+installed anywhere yet, the override is left out unless `--all` or `--profile` is also given, so the monitor can
+be installed on its own.
 
 Once the override is installed somewhere, `install` only updates the homes that already have it. A profile
 created later is left alone and listed as `skipped`. To add it:
@@ -267,6 +285,8 @@ scripts/a2a_override.sh remove && systemctl --user restart hermes-gateway.servic
 ```
 
 `remove` deletes the installed copy and also removes `platforms/a2a` from `plugins.enabled` in that home's `config.yaml` (the original is kept as `config.yaml.a2a-override.bak`).
+It also removes the monitor pieces it installed and `a2a-monitor` from the root `plugins.enabled`; a page folder
+that is not ours, including one managed by the Desktop app, is left alone.
 
 ## After every `hermes update`
 
@@ -341,6 +361,45 @@ Lines written by older versions of the plugin carry none of these fields. For th
 and the peer's lines are joined by identical text within 30 s (link `text+time`) or a record by peer and time
 (link `peer+time`), each only when unique; `replied`, `sent` and `-` then mark what those lines cannot tell.
 Tests: `python3 scripts/test_a2a_tasks.py`.
+
+### Live view
+
+`monitor/a2a-monitor/` is the live A2A view. It shows the same tasks as `scripts/a2a_tasks.py` and refreshes every 2 seconds while visible:
+
+- a summary strip: calls and problems in the chosen window, async tasks open now, refused files, median
+  duration;
+- an agent map: one node per profile, one arrow per caller and peer, animated while a task on it is open and
+  red when its last task was a problem; hovering an arrow shows its counts, clicking a node filters the table;
+- the task table: open tasks first with their elapsed time, then finished ones newest first, with filters for
+  agent, state, problems only and the window (1 hour, 24 hours, 7 days);
+- a detail panel for the selected task: its lines and records in order with their times, the full error and
+  the chain notes.
+
+The monitor is read-only: its data routes (`GET /api/plugins/a2a-monitor/tasks` and `/task`) read the audit logs and
+async records under the Hermes root (`$HERMES_ROOT`, else the root of `$HERMES_HOME`, else `~/.hermes`),
+writes nothing and calls no gateway. The page (`monitor/a2a-monitor/desktop/plugin.js`) adds an **A2A** entry to
+the sidebar of the Webapp and of the native Desktop app, and polls those two routes every 2 seconds while it is
+on screen. Install both on the Hermes host, restart the gateway (it mounts data routes only at start), then
+reload the app:
+
+```bash
+scripts/a2a_override.sh install --monitor app     # package, scripts/a2a_tasks.py, a2a-monitor enabled, and the page
+systemctl --user restart hermes-gateway.service
+```
+
+The installer places the page itself, with no `.hermes-package.json`, because a page the Desktop app copies out of
+a package starts switched off in every browser, while a page placed by hand starts switched on. For the same
+reason the installed package has no `desktop/` folder, and a copy the app made from an older install of this
+package is replaced by ours; a folder the app manages for any other package is left alone. The package still
+carries a tab for the deprecated `hermes dashboard`, which shows there without further steps.
+
+`status` prints `monitor data:` (path, revision, whether `a2a-monitor` is enabled) and `monitor page:` (ours with
+revision, managed by the Desktop app, or absent); `remove` deletes what the installer placed. Tests:
+`~/.hermes/hermes-agent/venv/bin/python -m pytest monitor/tests -q -p no:cacheprovider`.
+
+When the Desktop app runs on another computer against a remote backend, clone this repository there and run
+`scripts/a2a_override.sh install --monitor page` (again to update it); it places only the page and installs no
+override. Its data comes from `install --monitor app` on the Hermes host it connects to.
 
 ## Tests
 
