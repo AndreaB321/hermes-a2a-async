@@ -377,7 +377,7 @@
       h("div", null,
         h("h2", { className: "a2a-title" }, "A2A calls"),
         h("div", { className: "a2a-muted" }, data
-          ? data.root + " ·\u00a0" + fmtTime(data.generated_ts)
+          ? "Profiles: " + data.root + " ·\u00a0" + fmtTime(data.generated_ts)
           : "Calls between the agent profiles of this host")),
       data ? h("span", { className: "a2a-live", title: "Refreshed every 2 seconds while this tab is visible" }, "live") : null);
 
