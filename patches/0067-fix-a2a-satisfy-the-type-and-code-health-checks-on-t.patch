@@ -1,0 +1,156 @@
+From 76e643806471fb170a0cf379429a34783a1cdeae Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:56:55 +0000
+Subject: [PATCH 67/69] fix(a2a): satisfy the type and code-health checks on
+ the review-3 fixes
+
+The read bucket is passed as explicit arguments, the limiter's deque no
+longer shadows its bucket name, the tick's GetTask timeout is an int, a
+push that raises logs its traceback, and the slow-callback test holds
+the callback on an event instead of sleeping.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py       |  8 +++++---
+ plugins/platforms/a2a/follower.py      |  2 +-
+ plugins/platforms/a2a/protocol.py      | 10 +++++-----
+ tests/plugins/test_a2a_push_outcome.py | 23 ++++++++++++-----------
+ 4 files changed, 23 insertions(+), 20 deletions(-)
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 5e689be6cc..ca68eeade8 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -369,14 +369,15 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
+         version = (self.headers.get("A2A-Version") or "").strip()
+         route = adapter._route_for_request(self.path, params) if isinstance(params, dict) else {}
+         handler_name, is_v1 = _METHODS.get(method, ("", False))
+-        read_bucket = {"bucket": "read", "multiplier": _READ_RATE_MULTIPLIER} if handler_name in _READ_ONLY_HANDLERS else {}
++        reads = handler_name in _READ_ONLY_HANDLERS
+         # Ordered, lazily-evaluated checks -> (http status, error code, message); first failure wins
+         # (the rate limiter must not be consulted for requests rejected before it).
+         checks = (
+             (lambda: not isinstance(params, dict), 200, protocol.ERR_INVALID_PARAMS, "params must be an object"),
+             (lambda: version and version not in {"1.0", "1.0.0"}, 200, protocol.ERR_INVALID_PARAMS, f"unsupported A2A-Version: {version}"),
+             (lambda: route.get("error"), 400, protocol.ERR_INVALID_PARAMS, route.get("error")),
+-            (lambda: not adapter._rate_limiter.allow(identity, **read_bucket), 429, protocol.ERR_RATE_LIMITED, "rate limit exceeded"),
++            (lambda: not adapter._rate_limiter.allow(
++                identity, bucket="read" if reads else "", multiplier=_READ_RATE_MULTIPLIER if reads else 1), 429, protocol.ERR_RATE_LIMITED, "rate limit exceeded"),
+             (lambda: not adapter._security_context.is_trusted_peer(identity), 403, protocol.ERR_UNTRUSTED_PEER, f"peer '{identity}' not trusted"),
+             (lambda: not handler_name, 200, protocol.ERR_METHOD_NOT_FOUND, f"method not found: {method}"),
+         )
+@@ -1571,7 +1572,8 @@ class A2AAdapter(BasePlatformAdapter):
+         try:
+             status = scope.run(security.post_callback, callback_url, json.dumps(payload).encode("utf-8"), headers,
+                                localhost_mode=localhost_mode)
+-        except Exception as e:
++        except Exception as e:  # thread boundary: any failure of the callback is a failed push, with its traceback
++            logger.debug("A2A: push notification for task %s raised", task_id, exc_info=True)
+             return fail("failed: %s", e)
+         if not 200 <= status < 300:
+             return fail("got HTTP %d", status)
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index 3bf2fd5aa1..54dc2d84ce 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -625,7 +625,7 @@ class ResultFollower:
+         headers, params = task_request(rec)
+         body = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "GetTask", "params": params}
+         try:
+-            resp = tools._http_post_json(rec["rpc_url"], body, headers, timeout)
++            resp = tools._http_post_json(rec["rpc_url"], body, headers, int(timeout))
+         except Exception as e:  # a poll must never kill the follower thread
+             logger.debug("A2A: GetTask %s at %s failed: %s", rec["task_id"], rec["rpc_url"], e, exc_info=True)
+             return self._unreachable(rec)
+diff --git a/plugins/platforms/a2a/protocol.py b/plugins/platforms/a2a/protocol.py
+index 8820e9e79d..1d248f342b 100644
+--- a/plugins/platforms/a2a/protocol.py
++++ b/plugins/platforms/a2a/protocol.py
+@@ -296,12 +296,12 @@ class RateLimiter:
+         with self._lock:
+             limit = max(1, _env_int("A2A_RATE_LIMIT", _RATE_LIMIT_DEFAULT)) * multiplier
+             now = time.time()
+-            bucket = self._buckets[(identity, bucket)]
+-            while bucket and now - bucket[0] > _RATE_WINDOW:
+-                bucket.popleft()
+-            if len(bucket) >= limit:
++            stamps = self._buckets[(identity, bucket)]
++            while stamps and now - stamps[0] > _RATE_WINDOW:
++                stamps.popleft()
++            if len(stamps) >= limit:
+                 return False
+-            bucket.append(now)
++            stamps.append(now)
+             return True
+ 
+ 
+diff --git a/tests/plugins/test_a2a_push_outcome.py b/tests/plugins/test_a2a_push_outcome.py
+index 0aef242e06..62caee17e4 100644
+--- a/tests/plugins/test_a2a_push_outcome.py
++++ b/tests/plugins/test_a2a_push_outcome.py
+@@ -10,7 +10,6 @@ from __future__ import annotations
+ 
+ import json
+ import threading
+-import time
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ 
+ import pytest
+@@ -29,7 +28,7 @@ class _Hook(BaseHTTPRequestHandler):
+     def do_POST(self):
+         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+         self.server.pushes.append(json.loads(body.decode()))
+-        time.sleep(self.server.delay)  # the slow callback under test
++        self.server.release.wait(timeout=10)  # a held callback is the slow callback under test
+         self.send_response(200)
+         self.send_header("Content-Length", "0")
+         self.end_headers()
+@@ -40,12 +39,14 @@ class _Hook(BaseHTTPRequestHandler):
+ 
+ @pytest.fixture
+ def hook():
+-    """A loopback push callback; ``hook.delay``: how long it takes to answer."""
++    """A loopback push callback; it answers once ``hook.release`` is set (set by default)."""
+     server = ThreadingHTTPServer(("127.0.0.1", 0), _Hook)
+-    server.pushes, server.delay = [], 0.0
++    server.pushes, server.release = [], threading.Event()
++    server.release.set()
+     server.url = f"http://127.0.0.1:{server.server_port}/hook"
+     threading.Thread(target=server.serve_forever, daemon=True).start()
+     yield server
++    server.release.set()
+     server.shutdown()
+     server.server_close()
+ 
+@@ -61,21 +62,21 @@ def _blocking_send(url: str, text: str, hook_url: str) -> dict:
+ 
+ 
+ def test_a_slow_push_callback_does_not_hold_the_blocking_reply(monkeypatch, hook):
+-    """G1: the callback takes 3 s; the blocking caller has its reply at once, the push arrives once."""
+-    hook.delay = 3.0
++    """G1: the callback is held; the blocking caller has its reply before it answers, the push arrives once."""
++    hook.release.clear()
+     adapter, url, _seen = _adapter(monkeypatch)
+     sent = protocol.metrics.push_sent
+ 
+     def flow():
+-        t0 = time.monotonic()
+         task = _blocking_send(url, "quick job", hook.url)
+-        elapsed = time.monotonic() - t0
++        answered_first = protocol.metrics.push_sent == sent  # the callback has not answered yet
++        hook.release.set()
+         wait_until(lambda: protocol.metrics.push_sent > sent, what="the push to be delivered")
+-        return task, elapsed
++        return task, answered_first
+ 
+-    task, elapsed = _live(adapter, flow)
++    task, answered_first = _live(adapter, flow)
+     assert task["status"]["state"] == protocol.STATE_COMPLETED
+-    assert elapsed < 1.0, elapsed
++    assert answered_first
+     assert [_push_state(p) for p in hook.pushes] == [protocol.STATE_COMPLETED]
+     assert protocol.metrics.push_sent == sent + 1
+ 
+-- 
+2.47.3
+

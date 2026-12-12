@@ -1,0 +1,334 @@
+From 41cb64f935715d29544c73b3efaeab855c62f97b Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:15:05 +0000
+Subject: [PATCH 49/69] fix(a2a): a force reload of the plugin keeps async
+ calls on the running follower
+
+The gateway's reload-plugins evicts the plugin's modules and executes them again, so
+register(ctx) and every later tool call ran in new modules whose registries were empty,
+while the connected adapter and its follower (objects of the old modules) kept running.
+current_follower() returned None and every a2a_call of the profile ran blocking until a
+restart; chain.adapter_of found no adapter.
+
+The module-level registries both generations read (follower contexts and followers, live
+adapters, resume's sets, the metrics) are now created once per process through
+process_state.survive_reload, in a holder outside the module prefix the loader evicts and
+keyed by the package name, so each profile's copy of the plugin keeps its own. register()
+hands the new PluginContext to the running follower; no second follower starts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py        |   6 +-
+ plugins/platforms/a2a/follower.py       |  20 ++--
+ plugins/platforms/a2a/process_state.py  |  33 ++++++
+ plugins/platforms/a2a/protocol.py       |   5 +-
+ plugins/platforms/a2a/resume.py         |   7 +-
+ tests/plugins/test_a2a_plugin_reload.py | 131 ++++++++++++++++++++++++
+ 6 files changed, 191 insertions(+), 11 deletions(-)
+ create mode 100644 plugins/platforms/a2a/process_state.py
+ create mode 100644 tests/plugins/test_a2a_plugin_reload.py
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 28d9e76761..dd047a28fa 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -33,6 +33,7 @@ from gateway.config import Platform
+ from gateway.platforms._shared import coerce_port as _to_int, get_scoped_secret as _get_scoped_secret
+ 
+ from . import ask, chain, exchange, follower, protocol, resume, security
++from .process_state import survive_reload
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -59,8 +60,9 @@ _ATTACHMENT_GRACE = 30.0
+ _BACKGROUND_SETTLE = 600.0
+ _BACKGROUND_PREFIX = "waiting for background process: "
+ 
+-# Connected adapters of this process, for the on_interim_message hook (one per served profile).
+-_live_adapters: weakref.WeakSet[A2AAdapter] = weakref.WeakSet()
++# Connected adapters of this process, for the on_interim_message hook (one per served profile) and
++# chain.adapter_of; shared with an earlier execution of this package (process_state.py).
++_live_adapters: weakref.WeakSet[A2AAdapter] = survive_reload("adapter.live_adapters", weakref.WeakSet)
+ 
+ 
+ def on_interim_message(text: str = "", **_: Any) -> None:
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index 3b0f8cdde2..d527d6be58 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -25,7 +25,8 @@ injected, and on acceptance every member becomes a tombstone: no state lives onl
+ 
+ Registries are keyed by profile home (``hermes_home_key``): ``register(ctx)`` runs under the
+ plugin manager's home scope, the adapter under its profile's runtime scope, and a tool call under
+-its session's profile scope, so each finds its own profile's entries."""
++its session's profile scope, so each finds its own profile's entries. They outlive a force reload of the
++plugin (``process_state.py``): the running follower stays this profile's, with the newly registered context."""
+ 
+ from __future__ import annotations
+ 
+@@ -45,6 +46,7 @@ from typing import Any, Optional
+ from hermes_constants import get_hermes_home, hermes_home_key, mkdir_under_hermes_home
+ 
+ from . import exchange, protocol, security
++from .process_state import survive_reload
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -100,9 +102,10 @@ def cleanup_files(now: Optional[float] = None) -> int:
+                     removed += 1
+     return removed
+ 
+-_registry_lock = threading.Lock()
+-_contexts: dict[str, Any] = {}  # profile home key -> PluginContext
+-_followers: dict[str, ResultFollower] = {}  # profile home key -> running follower
++# Shared with the adapter and follower of an earlier execution of this package (process_state.py).
++_registry_lock = survive_reload("follower.registry_lock", threading.Lock)
++_contexts: dict[str, Any] = survive_reload("follower.contexts", dict)  # profile home key -> PluginContext
++_followers: dict[str, ResultFollower] = survive_reload("follower.followers", dict)  # profile home key -> running follower
+ 
+ 
+ def _home_key(home: Path | str | None = None) -> str:
+@@ -110,9 +113,14 @@ def _home_key(home: Path | str | None = None) -> str:
+ 
+ 
+ def register_context(ctx: Any) -> None:
+-    """Remember the PluginContext of the profile whose plugin manager is calling ``register``."""
++    """Remember the PluginContext of the profile whose plugin manager is calling ``register``. After a
++    force reload the follower the adapter started keeps running (process_state.py) and delivers with
++    this new context, the one the plugin manager now holds for the plugin."""
++    key = _home_key()
+     with _registry_lock:
+-        _contexts[_home_key()] = ctx
++        _contexts[key] = ctx
++        if (running := _followers.get(key)) is not None:
++            running.ctx = ctx
+     plugin_id = getattr(ctx, "plugin_id", "?")
+     logger.info("A2A: plugin id %s; async a2a_call results need plugins.entries.%s.allow_gateway_injection: true",
+                 plugin_id, plugin_id)
+diff --git a/plugins/platforms/a2a/process_state.py b/plugins/platforms/a2a/process_state.py
+new file mode 100644
+index 0000000000..d2c21577fd
+--- /dev/null
++++ b/plugins/platforms/a2a/process_state.py
+@@ -0,0 +1,33 @@
++"""Module-level state of this package that must outlive a force reload of its modules.
++
++The gateway's ``reload-plugins`` (``discover_plugins(force=True)``) evicts this package's modules from
++``sys.modules`` and executes them again, so ``register(ctx)`` and every tool call afterwards run in new
++module objects, while the connected ``A2AAdapter`` and its ``ResultFollower`` (objects of the old modules)
++go on running: core keeps the adapter and only re-wires it. A registry both generations read (the
++follower registry, the live adapters, the metrics) would otherwise be two: the new tools would find no
++follower and run every ``a2a_call`` blocking until a restart.
++
++Each such registry is created through ``survive_reload``: the first execution of the package creates it
++and keeps it in one holder module in ``sys.modules``; a re-execution gets the same object back. The
++holder is named ``<package>__process_state``, outside the ``<package>.`` prefix the loader evicts, and
++per package name, so each profile's copy of the plugin (``hermes_plugins.<slug>__home_<digest>``) keeps
++its own state as before. The holder lives as long as the process, as module globals did. A reload does
++not replace the code of the adapter and follower already running: that takes a gateway restart.
++"""
++
++from __future__ import annotations
++
++import sys
++import types
++from typing import Callable, TypeVar
++
++_T = TypeVar("_T")
++_HOLDER = f"{__name__.rpartition('.')[0]}__process_state"
++
++
++def survive_reload(name: str, factory: Callable[[], _T]) -> _T:
++    """The process-wide value ``name`` of this package, created by ``factory`` on first use."""
++    values = vars(sys.modules.setdefault(_HOLDER, types.ModuleType(_HOLDER, __doc__)))
++    if name not in values:
++        values.setdefault(name, factory())
++    return values[name]
+diff --git a/plugins/platforms/a2a/protocol.py b/plugins/platforms/a2a/protocol.py
+index 34dce161a8..ea7c72f559 100644
+--- a/plugins/platforms/a2a/protocol.py
++++ b/plugins/platforms/a2a/protocol.py
+@@ -23,6 +23,8 @@ from typing import Any, Callable, Optional
+ from gateway.platforms._shared import coerce_port as _coerce_int
+ from hermes_constants import get_hermes_home, mkdir_under_hermes_home
+ 
++from .process_state import survive_reload
++
+ logger = logging.getLogger(__name__)
+ 
+ PROTOCOL_VERSION = "1.0"
+@@ -330,7 +332,8 @@ class Metrics:
+                 "avg_latency_ms": round(self.avg_latency() * 1000, 1)}
+ 
+ 
+-metrics = Metrics()
++# One set of counters for the adapter and the tools, also across a force reload (process_state.py).
++metrics = survive_reload("protocol.metrics", Metrics)
+ 
+ 
+ class TaskStore:
+diff --git a/plugins/platforms/a2a/resume.py b/plugins/platforms/a2a/resume.py
+index d2f155ef14..3507077223 100644
+--- a/plugins/platforms/a2a/resume.py
++++ b/plugins/platforms/a2a/resume.py
+@@ -37,6 +37,7 @@ from typing import Any, Optional
+ from hermes_constants import get_hermes_home, mkdir_under_hermes_home
+ 
+ from . import follower, protocol, security
++from .process_state import survive_reload
+ 
+ logger = logging.getLogger(__name__)
+ _PARKED = "_a2a_parked_at_startup"  # set on an event whose first, parked end was seen
+@@ -64,8 +65,10 @@ def _folder(adapter: Any) -> Path:
+     return Path(_run(adapter, get_hermes_home)) / INBOUND_DIR
+ 
+ 
+-_refused: set[str] = set()  # symlinked folders already logged
+-_not_resumable: set[str] = set()  # ended tasks whose record could neither be removed nor marked done
++# Shared with an earlier execution of this package (process_state.py).
++_refused: set[str] = survive_reload("resume.refused", set)  # symlinked folders already logged
++# Ended tasks whose record could neither be removed nor marked done.
++_not_resumable: set[str] = survive_reload("resume.not_resumable", set)
+ 
+ 
+ def _usable(folder: Path) -> bool:
+diff --git a/tests/plugins/test_a2a_plugin_reload.py b/tests/plugins/test_a2a_plugin_reload.py
+new file mode 100644
+index 0000000000..e58e31abc9
+--- /dev/null
++++ b/tests/plugins/test_a2a_plugin_reload.py
+@@ -0,0 +1,131 @@
++"""A force reload of the plugin (the gateway's ``reload-plugins``) executes this package again in new
++module objects while the connected adapter and its result follower, objects of the first execution, go
++on running (``process_state.py``): the new tools must still route async calls to that follower, and the
++results it holds must be delivered once, with the plugin context the reload registered."""
++
++from __future__ import annotations
++
++import asyncio
++import contextvars
++import json
++import socket
++import sys
++from pathlib import Path
++from types import ModuleType, SimpleNamespace
++
++import pytest
++
++import plugins.platforms.a2a as a2a_package
++from hermes_cli.plugins_loader import PluginLoaderMixin
++from tests.plugins.test_a2a_async_client import SESSION_KEY, FakeCtx
++from tests.waiting import wait_until
++
++pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
++
++NAME = "hermes_plugins.a2a_reload_probe"  # a directory plugin's import name, as the loader gives it
++
++
++class PluginCtx(FakeCtx):
++    """What ``register(ctx)`` uses of a PluginContext; the tools it registers are kept by name."""
++
++    def __init__(self):
++        super().__init__()
++        self.tools: dict = {}
++
++    def register_tool(self, name, handler, **_kw):
++        self.tools[name] = handler
++
++    def register_hook(self, *_a, **_kw):
++        pass
++
++    def register_platform(self, **_kw):
++        pass
++
++
++@pytest.fixture
++def load_plugin():
++    """Execute the package under ``NAME`` with the loader's own code, which evicts ``NAME`` and every
++    ``NAME.*`` module first: a second call is what a force reload does to a loaded plugin."""
++    had_parent = "hermes_plugins" in sys.modules
++    manifest = SimpleNamespace(path=str(Path(a2a_package.__file__).parent))
++
++    def load(ctx: PluginCtx) -> dict[str, ModuleType]:
++        package = PluginLoaderMixin._load_directory_module(None, manifest, module_name=NAME)  # type: ignore[arg-type]
++        package.register(ctx)
++        return {sub: sys.modules[f"{NAME}.{sub}"] for sub in ("adapter", "chain", "follower", "protocol", "tools")}
++
++    yield load
++    for name in [n for n in sys.modules if n == NAME or n.startswith((f"{NAME}.", f"{NAME}__"))]:
++        sys.modules.pop(name, None)
++    if not had_parent:
++        sys.modules.pop("hermes_plugins", None)
++
++
++def _free_port() -> int:
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++def _in_session(fn):
++    from gateway.session_context import clear_session_vars, set_session_vars
++
++    def run():
++        tokens = set_session_vars(platform="telegram", chat_id="123", chat_type="dm", session_key=SESSION_KEY)
++        try:
++            return fn()
++        finally:
++            clear_session_vars(tokens)
++    return contextvars.copy_context().run(run)
++
++
++def test_force_reload_keeps_async_calls_on_the_running_follower(monkeypatch, peer, load_plugin):
++    from gateway.config import PlatformConfig
++    from hermes_constants import get_hermes_home
++    from plugins.platforms.a2a import protocol
++
++    # The profile's config file, read alike by both executions of the package (JSON is YAML).
++    (Path(get_hermes_home()) / "config.yaml").write_text(json.dumps({
++        "a2a_agents": {"peer": {"url": peer.url, "async": True}},
++        "plugins": {"entries": {"platforms/a2a": {"allow_gateway_injection": True}}}}), encoding="utf-8")
++    first_ctx, reload_ctx = PluginCtx(), PluginCtx()
++    first = load_plugin(first_ctx)
++    port = _free_port()
++    monkeypatch.setenv("A2A_PORT", str(port))
++    adapter = first["adapter"].A2AAdapter(PlatformConfig(enabled=True, extra={"port": port}))
++
++    def scenario():
++        answer = _in_session(lambda: first_ctx.tools["a2a_call"]({"agent": "peer", "message": "do the thing"}))
++        assert "asynchronously" in answer, answer  # pending at the peer when the reload comes
++        fol = adapter._follower
++
++        reloaded = load_plugin(reload_ctx)
++        assert reloaded["follower"] is not first["follower"]  # the package really ran again
++
++        assert reloaded["follower"].current_follower() is fol and fol.running
++        route, caller, note = _in_session(lambda: reloaded["tools"]._async_route(1))
++        assert (route, note) == (fol, "") and caller["session_key"] == SESSION_KEY
++        assert reloaded["chain"].adapter_of(fol) is adapter
++        assert list(reloaded["follower"]._followers.values()) == [fol]  # no second follower
++
++        peer.state = protocol.STATE_COMPLETED
++        fol.tick()
++        wait_until(lambda: list(fol.pending_dir.glob("*.delivered.json")), what="the pre-reload task delivered")
++        fol.tick()  # a later poll finds nothing left to deliver
++        assert [p.name.endswith(".delivered.json") for p in fol.pending_dir.glob("*.json")] == [True]
++        assert [c["session_key"] for c in reload_ctx.calls] == [SESSION_KEY]
++        assert "FULL REPLY TEXT" in reload_ctx.calls[0]["content"]
++        assert first_ctx.calls == []  # delivered with the context the reload registered
++        assert reloaded["protocol"].metrics.snapshot()["inbound_total"] >= 1  # a2a_list sees the adapter's counters
++        return fol, reloaded
++
++    async def run():
++        assert await adapter.connect() is True
++        try:
++            return await asyncio.to_thread(scenario)
++        finally:
++            await adapter.disconnect()
++
++    fol, reloaded = asyncio.run(run())
++    assert not fol.running and reloaded["follower"].current_follower() is None
++    assert adapter not in reloaded["adapter"]._live_adapters
+-- 
+2.47.3
+

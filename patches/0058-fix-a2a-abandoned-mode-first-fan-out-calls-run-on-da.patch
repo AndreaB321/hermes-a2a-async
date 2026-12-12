@@ -1,0 +1,152 @@
+From 0b08016f5f34792eca40c0f2ae4e4580d01585d1 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:30:25 +0000
+Subject: [PATCH 58/69] fix(a2a): abandoned mode-first fan-out calls run on
+ daemon threads
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/tools.py           | 38 +++++++++++++-------
+ tests/plugins/test_a2a_fanout_no_wait.py | 44 ++++++++++++++++++++++++
+ 2 files changed, 70 insertions(+), 12 deletions(-)
+
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 3dcbb3bdf8..84467bd3b0 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -10,13 +10,14 @@ import http.client
+ import json
+ import os
+ import logging
++import queue
+ import threading
+ import time
+ import urllib.error
+ import urllib.request
+ import uuid
+ from collections import OrderedDict
+-from concurrent.futures import ThreadPoolExecutor, as_completed
++from concurrent.futures import ThreadPoolExecutor
+ from typing import Any, Callable, Optional
+ 
+ from gateway.platforms._shared import coerce_port as _coerce_int, get_scoped_secret as _get_scoped_secret
+@@ -887,23 +888,36 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
+     replies are discarded (``_call_peer_sync``) and each thread ends when its HTTP call does."""
+     results: list[tuple[str, str]] = []
+     gate = _FanoutGate()
+-    pool = ThreadPoolExecutor(max_workers=min(len(matches), _ORCHESTRATE_MAX_WORKERS), thread_name_prefix="a2a-fanout")
+-    try:
+-        futures = {pool.submit(contextvars.copy_context().run, _gated_call, gate, name, entry, message, context_id): name
+-                   for name, entry in matches}  # each call keeps this call's profile and session scope
+-        for fut in as_completed(futures):
+-            name = futures[fut]
++    calls: queue.SimpleQueue = queue.SimpleQueue()
++    done: queue.SimpleQueue = queue.SimpleQueue()
++    for name, entry in matches:  # each call keeps this call's profile and session scope
++        calls.put((name, contextvars.copy_context(), entry))
++
++    def work() -> None:
++        while True:
++            with gate.lock:  # a closed gate: the calls not yet started never start
++                if gate.closed:
++                    return
++                try:
++                    name, scope, entry = calls.get_nowait()
++                except queue.Empty:
++                    return
+             try:
+-                results.append(fut.result())
+-                if mode == "first" and not results[-1][1].startswith("Error:"):
+-                    break
++                done.put(scope.run(_gated_call, gate, name, entry, message, context_id))
+             except Exception as e:  # tool boundary: the model gets the error text
+                 logger.debug("A2A: fan-out call to %s failed", name, exc_info=True)
+-                results.append((name, f"Error: {e}"))
++                done.put((name, f"Error: {e}"))
++
++    try:
++        for i in range(min(len(matches), _ORCHESTRATE_MAX_WORKERS)):  # daemon: never held up at exit
++            threading.Thread(target=work, name=f"a2a-fanout-{i}", daemon=True).start()
++        for _ in matches:
++            results.append(done.get())
++            if mode == "first" and not results[-1][1].startswith("Error:"):
++                break
+     finally:
+         with gate.lock:  # a reply recording now finishes first; none is recorded after this
+             gate.closed = True
+-        pool.shutdown(wait=False, cancel_futures=True)  # calls not started never start
+     results.sort(key=lambda r: r[0])  # deterministic output
+     successes = [(name, reply) for name, reply in results if not reply.startswith("Error:")]
+     if mode in ("best", "first"):
+diff --git a/tests/plugins/test_a2a_fanout_no_wait.py b/tests/plugins/test_a2a_fanout_no_wait.py
+index e37d871662..4ecb9f7fe3 100644
+--- a/tests/plugins/test_a2a_fanout_no_wait.py
++++ b/tests/plugins/test_a2a_fanout_no_wait.py
+@@ -7,6 +7,7 @@ from __future__ import annotations
+ import contextvars
+ import json
+ import logging
++import re
+ import threading
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ 
+@@ -137,6 +138,9 @@ def test_blocking_first_returns_at_the_first_success_and_discards_the_late_reply
+         wait_until(lambda: out, timeout=5, what="the tool's return while the slow peer still works")
+         wait_until(lambda: slow.sends, what="the slow peer's call in flight")
+         assert not slow.answered.is_set()
++        live = _fanout_threads()
++        assert live and all(re.fullmatch(r"a2a-fanout-\d+", t.name) and t.daemon for t in live), [
++            (t.name, t.daemon) for t in live]  # own daemon threads: an abandoned call never holds up exit
+     finally:
+         slow.release.set()
+     assert out == ["[first: fast]\nFAST REPLY"]
+@@ -149,6 +153,46 @@ def test_blocking_first_returns_at_the_first_success_and_discards_the_late_reply
+     assert sorted(r["event"] for r in audit if r["peer"] == "slow") == ["outcome", "request"]
+ 
+ 
++def test_blocking_fanout_is_bounded_and_a_queued_call_never_starts_after_first_answered(monkeypatch):
++    n = tools._ORCHESTRATE_MAX_WORKERS + 3
++    names = [f"p{i:02d}" for i in range(n)]
++    cfg = {"a2a_agents": {name: {"url": "http://127.0.0.1:9/", "capabilities": ["research"]} for name in names}}
++    monkeypatch.setattr(tools, "_load_config", lambda: cfg)
++    lock = threading.Lock()
++    started: list[str] = []
++    live = [0]
++    peak = [0]
++    after_answer: list[str] = []
++    release = threading.Event()
++
++    def call(name, *a):
++        with lock:
++            started.append(name)
++            if tools._FANOUT_GATE.get().closed:
++                after_answer.append(name)
++            live[0] += 1
++            peak[0] = max(peak[0], live[0])
++        try:
++            if name == names[0]:
++                return name, "FIRST REPLY"
++            release.wait(10)  # the slow fake peers
++            return name, "late"
++        finally:
++            with lock:
++                live[0] -= 1
++    monkeypatch.setattr(tools, "_call_peer_sync", call)
++    out = _orchestrate_first()
++    try:
++        wait_until(lambda: out, timeout=5, what="the tool's return at the first success")
++        wait_until(lambda: len(started) >= tools._ORCHESTRATE_MAX_WORKERS, what="the workers' first calls")
++    finally:
++        release.set()
++    assert out == [f"[first: {names[0]}]\nFIRST REPLY"]
++    wait_until(lambda: not _fanout_threads(), what="the fan-out's worker threads to end")
++    assert not after_answer and len(started) < n  # no queued call started once the fan-out had answered
++    assert peak[0] <= tools._ORCHESTRATE_MAX_WORKERS
++
++
+ @pytest.mark.parametrize("fast_and_slow", [protocol.STATE_WORKING], indirect=True)
+ def test_blocking_first_cancels_a_task_the_late_reply_left_open(fast_and_slow):
+     _fast, slow, persisted, finished = fast_and_slow
+-- 
+2.47.3
+

@@ -1,0 +1,125 @@
+From 1307aae9a51b3fa4d7086bb8d9081901a7bedb15 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:46:49 +0000
+Subject: [PATCH 63/69] fix(a2a): a record whose peer left the config or moved
+ is lost on the next tick even while its stream is alive
+
+The tick skipped the GetTask of a record whose stream was alive, and with it the
+config check that only _poll ran, so a removed or moved peer that kept sending
+keepalives could still deliver its result. The check is now _config_lost, run
+for every record on every tick; a live-stream record it finds lost goes through
+_poll, which reports it lost without a GetTask.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/follower.py         | 30 ++++++++++++++++-------
+ tests/plugins/test_a2a_follower_upkeep.py | 30 +++++++++++++++++++++++
+ 2 files changed, 51 insertions(+), 9 deletions(-)
+
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index 58a51ad892..5fc964c45d 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -617,14 +617,11 @@ class ResultFollower:
+ 
+     def _poll(self, rec: dict, timeout: float = 30) -> Optional[tuple[str, str]]:
+         """GetTask -> (state, text) when terminal or lost, else None (still running / unreachable).
+-        Lost also when the peer left the config, or GetTask has failed for ``UNREACHABLE_LIMIT``."""
++        Lost also when the peer left the config (``_config_lost``), or GetTask has failed for
++        ``UNREACHABLE_LIMIT``."""
+         from . import tools
+-        if rec.get("peer"):
+-            peer = tools._resolve_peer(rec["peer"])
+-            if peer is None:
+-                return _LOST, _PEER_REMOVED.format(peer=rec["peer"])
+-            if _endpoint_moved(rec, peer):
+-                return _LOST, _PEER_MOVED.format(peer=rec["peer"])
++        if (lost := self._config_lost(rec)) is not None:
++            return lost
+         headers, params = task_request(rec)
+         body = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "GetTask", "params": params}
+         try:
+@@ -644,6 +641,20 @@ class ResultFollower:
+         state = _norm_state((task.get("status") or {}).get("state"))
+         return (state, self._result_text(rec, task)) if is_client_terminal(state) else None
+ 
++    @staticmethod
++    def _config_lost(rec: dict) -> Optional[tuple[str, str]]:
++        """The lost outcome of ``rec`` when its peer is no longer configured or its endpoint moved in the
++        config, else None. Reads the config only: no network."""
++        from . import tools
++        if not rec.get("peer"):
++            return None
++        peer = tools._resolve_peer(rec["peer"])
++        if peer is None:
++            return _LOST, _PEER_REMOVED.format(peer=rec["peer"])
++        if _endpoint_moved(rec, peer):
++            return _LOST, _PEER_MOVED.format(peer=rec["peer"])
++        return None
++
+     def _mark_unreachable(self, rec: dict, since: Optional[float]) -> None:
+         """Set (``since``) or clear (None) the start of a GetTask failure run, on disk too."""
+         with self._lock:
+@@ -820,7 +831,8 @@ class ResultFollower:
+     def _tick_one(self, rec: dict, checked: set[str], polls: list[tuple[dict, Optional[str]]]) -> None:
+         """Deliver a kept result (a fan-out group's by its first member that has one in this tick, which
+         checks the group), else queue the record's give-up once it is past its max age, or a GetTask
+-        unless the task's stream is alive."""
++        unless the task's stream is alive. A record whose stream is alive is still queued when its peer
++        left the config or moved (``_config_lost``): ``_poll`` then reports it lost without a GetTask."""
+         with self._lock:
+             if self._stale(rec):
+                 return
+@@ -831,7 +843,7 @@ class ResultFollower:
+                 if gid is not None:
+                     checked.add(gid)
+                 self._deliver(rec, result["state"], result.get("text", ""))
+-        elif (note := self._expiry(rec)) is not None or not streaming:
++        elif (note := self._expiry(rec)) is not None or not streaming or self._config_lost(rec) is not None:
+             polls.append((rec, note))
+ 
+     def _expiry(self, rec: dict) -> Optional[str]:
+diff --git a/tests/plugins/test_a2a_follower_upkeep.py b/tests/plugins/test_a2a_follower_upkeep.py
+index 360fccbb64..466d5869b4 100644
+--- a/tests/plugins/test_a2a_follower_upkeep.py
++++ b/tests/plugins/test_a2a_follower_upkeep.py
+@@ -54,6 +54,36 @@ def test_tick_skips_get_task_while_the_stream_is_alive_and_polls_once_it_is_sile
+     assert peer.methods.count("GetTask") == 1
+ 
+ 
++@pytest.mark.parametrize("change", ["removed", "moved"])
++def test_live_stream_of_a_peer_removed_or_moved_in_the_config_is_lost_on_the_next_tick(monkeypatch, peer, release,
++                                                                                         change):
++    """The peer keeps the stream alive with keepalives; the operator then removes it from a2a_agents, or
++    points it at another host: the next tick delivers the record once as lost, without a GetTask."""
++    _config(monkeypatch, peer.url)
++    peer.on_stream = _keepalive(release)
++    rec = follower.new_record(peer="peer", rpc_url=peer.url, task_id=peer.task_id, context_id=peer.context_id,
++                              tenant="", caller={"session_key": SESSION_KEY, "origin": None}, peer_url=peer.url)
++    now = [rec["created_at"]]
++    ctx = FakeCtx()
++    fol = _start(ctx, poll_interval=TICK, clock=lambda: now[0])
++    fol.add(rec)
++    wait_until(lambda: follower._key(rec) in fol._activity, what="the stream's keepalive received")
++    fol.tick()
++    assert not ctx.calls
++    peers = {} if change == "removed" else {"peer": {"url": peer.url.replace("127.0.0.1", "localhost"), "async": True}}
++    cfg = {"a2a_agents": peers, "plugins": {"entries": {"platforms/a2a": {"allow_gateway_injection": True}}}}
++    monkeypatch.setattr(tools, "_load_config", lambda: cfg)
++    fol.tick()
++    assert len(ctx.calls) == 1 and "GetTask" not in peer.methods
++    content = ctx.calls[0]["content"]
++    assert content.startswith("[A2A result] peer=peer task=task-1 context=ctx-1 state=lost\n\n")
++    expected = "is no longer configured" if change == "removed" else "the endpoint of peer 'peer' changed in the config"
++    assert expected in content
++    fol.tick()
++    assert len(ctx.calls) == 1
++    assert not _pending(rec).exists() and _pending(rec, suffix=follower.DELIVERED_SUFFIX).exists()
++
++
+ def test_tick_polls_a_record_whose_follow_thread_has_ended(monkeypatch, peer):
+     _config(monkeypatch, peer.url)
+     fol = _start(FakeCtx(), poll_interval=TICK)
+-- 
+2.47.3
+

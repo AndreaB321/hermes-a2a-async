@@ -1,0 +1,131 @@
+From 3682178e2bf93bc740fffb56de5772295cb91081 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 21:06:25 +0000
+Subject: [PATCH 68/69] fix(a2a): readers of a conversation log hold a shared
+ lock; one clean-up at a time per profile
+
+The clean-up cuts an idle log in place under the exclusive lock. A
+reader scanning without a lock could reach the cut end before an owner
+line further in and report the context as unowned, letting another peer
+claim it. Two clean-ups running together could rotate the audit log
+twice and replace a full .1 file.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/follower.py        |  8 +++++
+ plugins/platforms/a2a/protocol.py        | 13 +++++++-
+ tests/plugins/test_a2a_cleanup_bounds.py | 38 ++++++++++++++++++++++++
+ 3 files changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index 54dc2d84ce..6bba776091 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -135,6 +135,13 @@ def _remove_older(folder: Path, suffix: str, cutoff: float) -> int:
+ 
+ 
+ def cleanup_files(now: Optional[float] = None) -> int:
++    """``_cleanup_files``, one run at a time per profile: the connect-time run and a tick's run together
++    could rotate the audit log twice and replace a full ``.1`` with a nearly empty one."""
++    with _cleanup_lock:
++        return _cleanup_files(now)
++
++
++def _cleanup_files(now: Optional[float] = None) -> int:
+     """This profile's clean-up (its scope) -> how many files it removed, cut or rotated. Deletes
+     exchange and received files, delivered-record tombstones, inbound task records (resume.py) and
+     set-aside records (``*.failed``) older than 7 days, and ``*.tmp`` leftovers in a2a_pending and
+@@ -177,6 +184,7 @@ def cleanup_files(now: Optional[float] = None) -> int:
+ 
+ # Shared with the adapter and follower of an earlier execution of this package (process_state.py).
+ _registry_lock = survive_reload("follower.registry_lock", threading.Lock)
++_cleanup_lock = survive_reload("follower.cleanup_lock", threading.Lock)
+ _contexts: dict[str, Any] = survive_reload("follower.contexts", dict)  # profile home key -> PluginContext
+ _followers: dict[str, ResultFollower] = survive_reload("follower.followers", dict)  # profile home key -> running follower
+ 
+diff --git a/plugins/platforms/a2a/protocol.py b/plugins/platforms/a2a/protocol.py
+index 1d248f342b..08604e5e68 100644
+--- a/plugins/platforms/a2a/protocol.py
++++ b/plugins/platforms/a2a/protocol.py
+@@ -656,10 +656,18 @@ def context_owner(context_id: str) -> Optional[str]:
+     except FileNotFoundError:
+         return None
+     with fh:
++        _lock_shared(fh)  # a clean-up cutting the log mid-scan would hide an owner line further in
+         found = _owner_record(fh, context_id)
+     return found[0] if found is not None else None
+ 
+ 
++def _lock_shared(fh: Any) -> None:
++    """Hold a shared ``flock`` on the open log ``fh`` until it is closed: ``prune_conversations`` cuts
++    and removes logs under the exclusive one, so a reader never sees a log half cut."""
++    if fcntl is not None:
++        fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
++
++
+ def _owner_record(fh: Any, context_id: str) -> Optional[tuple[str, bytes]]:
+     """``(owner, raw line)`` of the first owner record in the open log ``fh``, as ``context_owner``
+     reads it (same None and same errors)."""
+@@ -747,9 +755,12 @@ def logged_input(context_id: str, input_id: str) -> bool:
+ def _log_entries(context_id: str) -> list[dict]:
+     """Every entry of the context's log ([] when absent); raises when an existing log cannot be read."""
+     try:
+-        lines = _conv_path(context_id).read_text(encoding="utf-8-sig").splitlines()
++        fh = _conv_path(context_id).open("r", encoding="utf-8-sig")
+     except FileNotFoundError:
+         return []
++    with fh:
++        _lock_shared(fh)
++        lines = fh.read().splitlines()
+     out: list[dict] = []
+     for line in lines:
+         if line.strip():
+diff --git a/tests/plugins/test_a2a_cleanup_bounds.py b/tests/plugins/test_a2a_cleanup_bounds.py
+index 97feccac3b..1c44e16064 100644
+--- a/tests/plugins/test_a2a_cleanup_bounds.py
++++ b/tests/plugins/test_a2a_cleanup_bounds.py
+@@ -183,3 +183,41 @@ def test_old_set_aside_records_and_temporary_files_are_removed(caplog):
+     assert left == {pending / "b.json.failed", pending / ".d.json.1.2.tmp", inbound / ".t2.abc.tmp", pending / "e.json"}
+     info = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO and "clean-up" in r.getMessage()]
+     assert info == ["A2A: clean-up: 1 set-aside records, 2 temporary files"]
++
++
++def test_readers_of_a_conversation_log_hold_a_shared_lock_while_they_read(monkeypatch):
++    """The clean-up cuts a log under the exclusive lock; a reader that scanned without the shared one
++    could reach the cut end before an owner line further in and report the context as unowned."""
++    fcntl = pytest.importorskip("fcntl")
++    protocol.persist_message("ctx-shared", "user", "hello")
++    protocol.stamp_owner("ctx-shared", "alice")
++    taken: list[int] = []
++    real = fcntl.flock
++    monkeypatch.setattr(protocol.fcntl, "flock", lambda fd, op: (taken.append(op), real(fd, op))[1])
++    assert protocol.context_owner("ctx-shared") == "alice"
++    assert taken == [fcntl.LOCK_SH]
++    del taken[:]
++    assert [e.get("text") for e in protocol.load_conversation("ctx-shared")] == ["hello"]
++    assert taken == [fcntl.LOCK_SH]
++
++
++def test_two_clean_ups_of_a_profile_never_run_together(monkeypatch):
++    """A second clean-up waits for the first: both seeing the audit log over its limit would rotate twice."""
++    entered, release, runs = threading.Event(), threading.Event(), []
++
++    def slow(now=None):
++        runs.append("start")
++        entered.set()
++        assert release.wait(10)
++        runs.append("end")
++        return 0
++
++    monkeypatch.setattr(follower, "_cleanup_files", slow)
++    first = threading.Thread(target=follower.cleanup_files, daemon=True)
++    first.start()
++    assert entered.wait(10)
++    assert not follower._cleanup_lock.acquire(blocking=False)  # the running clean-up holds it
++    release.set()
++    first.join(10)
++    follower.cleanup_files()
++    assert runs == ["start", "end", "start", "end"]
+-- 
+2.47.3
+

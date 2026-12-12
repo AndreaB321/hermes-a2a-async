@@ -76,6 +76,19 @@ run install --root "$r" >/dev/null
 check "mode preserved" test "$(stat -c %a "$r/config.yaml")" = 600
 check "comments preserved" bash -c "grep -q '# top comment' '$r/config.yaml' && grep -q '# keep' '$r/config.yaml' && grep -qx '  # c' '$r/config.yaml'"
 
+# a symlinked config.yaml stays a link; its target gets the edit and the backup
+r="$T/symlinked"; mkdir -p "$r" "$T/dotfiles"
+printf 'plugins:\n  enabled:\n    - foo\n' > "$T/dotfiles/hermes.yaml"
+ln -s "$T/dotfiles/hermes.yaml" "$r/config.yaml"
+run install --root "$r" >/dev/null
+run install --root "$r" --monitor app >/dev/null
+check "symlinked config: still a link to the same file" test "$(readlink "$r/config.yaml")" = "$T/dotfiles/hermes.yaml"
+check "symlinked config: the target has the override and the monitor, foo kept" bash -c "$(declare -f has_entry enabled_list); has_entry '$T/dotfiles/hermes.yaml' && enabled_list '$T/dotfiles/hermes.yaml' | grep -qx a2a-monitor && enabled_list '$T/dotfiles/hermes.yaml' | grep -qx foo"
+check "symlinked config: backups beside the target, none beside the link" bash -c "[[ -f '$T/dotfiles/hermes.yaml.a2a-override.bak' && -f '$T/dotfiles/hermes.yaml.a2a-monitor.bak' && ! -e '$r/config.yaml.a2a-override.bak' && ! -e '$r/config.yaml.a2a-monitor.bak' ]] && grep -qx '    - foo' '$T/dotfiles/hermes.yaml.a2a-override.bak' && ! grep -q platforms/a2a '$T/dotfiles/hermes.yaml.a2a-override.bak'"
+check "symlinked config: no temporary file left beside either" test -z "$(ls -A "$T/dotfiles" "$r" | grep '^\.config\.yaml\.')"
+run remove --root "$r" >/dev/null
+check "symlinked config: remove edits the target through the link" bash -c "$(declare -f has_entry enabled_list); [[ -L '$r/config.yaml' ]] && ! has_entry '$T/dotfiles/hermes.yaml' && ! enabled_list '$T/dotfiles/hermes.yaml' | grep -qx a2a-monitor && enabled_list '$T/dotfiles/hermes.yaml' | grep -qx foo"
+
 # fix 2: status with unknown base commit
 r="$(mkroot status $'model: x\n')"
 git init -q "$r/hermes-agent" && git -C "$r/hermes-agent" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init

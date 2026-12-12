@@ -1,0 +1,629 @@
+From 6f4b1637f1d2f33a4ed66fe10e1aaa14bf60df53 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:47:10 +0000
+Subject: [PATCH 62/69] fix(a2a): the clean-up bounds the audit log,
+ conversation logs and set-aside files
+
+The periodic clean-up (adapter start and every 6 h) now also:
+- renames a2a_audit.jsonl to a2a_audit.jsonl.1 with os.replace once it is
+  larger than 10 MB; appenders open the file per line, so the next line starts
+  a new file and a line already open lands whole in .1;
+- cuts a conversation log not written for 30 days to its owner line, or
+  removes it when it has none. The owner line is what refuses another peer a
+  context id a gateway session may still serve, so it stays. Contexts with an
+  undelivered async call, a recorded inbound task or a task still running on a
+  live adapter are skipped; a log whose owner cannot be read is left alone.
+  Appends and the clean-up hold the log's flock, and a writer that waited on a
+  log the clean-up removed opens the new one;
+- removes *.failed records older than 7 days and *.tmp leftovers in
+  a2a_pending / a2a_inbound older than a day.
+It counts everything into its return value and logs one info line.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md          |  15 +-
+ plugins/platforms/a2a/README.md          |  12 +-
+ plugins/platforms/a2a/follower.py        |  84 ++++++++--
+ plugins/platforms/a2a/protocol.py        | 137 +++++++++++++----
+ plugins/platforms/a2a/security.py        |  19 ++-
+ tests/plugins/test_a2a_cleanup_bounds.py | 185 +++++++++++++++++++++++
+ 6 files changed, 410 insertions(+), 42 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_cleanup_bounds.py
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index 315d1f2c12..9f010e41ef 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -274,7 +274,8 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
+ - **Anti-loop:** per-context turn cap (`A2A_MAX_PINGPONG_TURNS`, default 5,
+   hard max 20) rejects (v1.0 `TASK_STATE_REJECTED`) runaway agent↔agent
+   ping-pong; `tasks/cancel` resets the counter for the task's context.
+-- **Audit log:** append-only `~/.hermes/a2a_audit.jsonl` for every exchange.
++- **Audit log:** append-only `~/.hermes/a2a_audit.jsonl` for every exchange, rotated to
++  `a2a_audit.jsonl.1` by the clean-up past 10 MB.
+ 
+ ## State placement
+ Task store, turn tracker, and rate limiter are **adapter-instance** objects
+@@ -356,12 +357,22 @@ Part `{url: file://..., filename, mediaType, metadata: {size, sha256}}`.
+   file parts with the receiver's checks and copy them into `<profile home>/a2a_files/<context_id>/`.
+ - **Clean-up**: files under the exchange root and `a2a_files/` whose later of mtime and ctime is
+   older than 7 days, on adapter start
+-  and every 6 h from the follower tick.
++  and every 6 h from the follower tick. The same pass (`follower.cleanup_files`, in the profile's
++  scope) removes delivered tombstones, inbound records and set-aside `*.failed` records older than
++  7 days and `*.tmp` leftovers in `a2a_pending/` and `a2a_inbound/` older than a day, and rotates
++  `a2a_audit.jsonl` to `.1` with `os.replace` past 10 MB (appenders open the file per line, so the
++  next line starts a new file and a line already open lands whole in `.1`).
+ 
+ ## Persistence (survives compaction)
+ A2A conversations are written to `~/.hermes/a2a_conversations/<context>.jsonl`,
+ outside the context-compaction pipeline — compaction and restarts can't lose
+ them (#11025 requirement). The `a2a_history` tool recalls them by context id.
++A log not written for 30 days is cut by the clean-up to its owner line, or removed when it has
++none: the owner line is what refuses another peer the context id (a gateway session may still
++serve it), so it stays; the messages, and with them the retry check `logged_input`, go. A context
++with an undelivered async call, a recorded inbound task or a task still running on a live adapter
++is skipped, and a log whose owner cannot be read is left as it is. Appends and the clean-up hold
++the log's `flock` (POSIX), and a writer that waited on a log the clean-up removed opens the new one.
+ 
+ ## Requirements traced to the cluster
+ 
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 9275deb485..db55479a37 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -236,7 +236,11 @@ task and adding a line `[A2A_FILE] <path>` to its final reply, or by sending the
+ context, `~/.hermes/.env`, any other path) is refused with a `[file refused: ...]` note. The caller
+ verifies each returned file and copies it into `<profile home>/a2a_files/<context_id>/`; the reply
+ lists `[file received: <path>]`. Exchange and received files older than 7 days are deleted on
+-adapter start and every 6 hours.
++adapter start and every 6 hours. The same clean-up removes set-aside async results (`*.failed`) and
++tombstones older than 7 days and `*.tmp` leftovers of interrupted writes older than a day, renames
++`a2a_audit.jsonl` to `a2a_audit.jsonl.1` once it is larger than 10 MB, and cuts a conversation log
++not written for 30 days to its owner line (removes it when it has none), unless its context still
++has a pending or running task.
+ 
+ ## Inbound — be callable
+ 
+@@ -321,13 +325,15 @@ tool-progress lines and plugin or system messages never become progress.
+   5 minutes (a failed fetch for 30 s) per peer URL and token, and check its
+   signature again on every call; `a2a_discover` always fetches it fresh.
+ - Push callbacks are SSRF-guarded and HMAC-SHA256 signed (`X-A2A-Signature`).
+-- Every exchange is logged to `~/.hermes/a2a_audit.jsonl`.
++- Every exchange is logged to `~/.hermes/a2a_audit.jsonl` (past 10 MB the clean-up moves it to
++  `a2a_audit.jsonl.1`, replacing the previous one).
+   Each line has `ts`, `direction`, `peer`, `task_id` and `summary`, plus, when known: `event`
+   (`request`, `outcome`, `reply`, `refused`), `message_id`, `mode` (`blocking` or `async`), `state`,
+   `context_id`, `agent` (the addressed agent's slug) and `rpc_id`. The caller's `outcome` line carries
+   the request's JSON-RPC id (`rpc_id`, the `task_id` of its `request` line) and the peer's task id and state.
+ - Conversations persist to `~/.hermes/a2a_conversations/` — they survive context
+-  compaction and restarts (`a2a_history` recalls them).
++  compaction and restarts (`a2a_history` recalls them). A log idle for 30 days loses its messages;
++  its owner line stays, so the context remains its peer's.
+ 
+ ## Env vars
+ 
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index f7ddaaca5e..58a51ad892 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -91,25 +91,89 @@ _PEER_UNREACHABLE = ("lost: peer unreachable. GetTask has failed for {hours:g} h
+                      "task is given up. Send the request again if it is still needed.")
+ 
+ 
+-def cleanup_files(now: Optional[float] = None) -> int:
+-    """Delete exchange and received files, delivered-record tombstones and inbound task records
+-    (resume.py), older than 7 days (this profile's scope). Never raises."""
++AUDIT_MAX_BYTES = 10 * 1024 * 1024  # the clean-up rotates a larger a2a_audit.jsonl to a2a_audit.jsonl.1
++CONVERSATION_KEPT = 30 * 86400.0  # a conversation log idle this long keeps only its owner line
++FAILED_KEPT = 7 * 86400.0  # the clean-up removes older set-aside records (*.failed)
++TMP_KEPT = 86400.0  # ... and older leftovers of interrupted atomic writes (*.tmp)
++
++
++def _contexts_in_use() -> set[str]:
++    """Context ids of this profile's undelivered async calls (a2a_pending), recorded inbound async
++    tasks (a2a_inbound) and tasks not yet ended on its live adapters: their logs are never pruned."""
++    from . import resume
++    from .adapter import _live_adapters
++
++    home = get_hermes_home()
++    used: set[str] = set()
++    for folder, pattern in ((home / PENDING_DIR, "*.json"), (home / resume.INBOUND_DIR, "*.json")):
++        with contextlib.suppress(OSError):
++            for path in folder.glob(pattern):
++                if not path.name.endswith(DELIVERED_SUFFIX) and (rec := _read(path)):
++                    used.add(str(rec.get("context_id") or ""))
++    for adapter in list(_live_adapters):
++        if adapter._scope_ctx.copy().run(_home_key) == _home_key(home):
++            with adapter.tasks._lock:
++                used.update(r["context_id"] for r in adapter.tasks._tasks.values()
++                            if r["state"] not in protocol.TERMINAL_STATES)
++    return used
++
++
++def _remove_older(folder: Path, suffix: str, cutoff: float) -> int:
++    """Remove the regular files in ``folder`` (not a symlink) named ``*<suffix>`` whose mtime is
++    before ``cutoff`` -> how many."""
++    import stat
++
+     removed = 0
++    with contextlib.suppress(OSError):
++        for path in [] if folder.is_symlink() else folder.iterdir():
++            with contextlib.suppress(OSError):
++                if (path.name.endswith(suffix) and stat.S_ISREG((st := path.lstat()).st_mode)
++                        and st.st_mtime < cutoff):
++                    path.unlink()
++                    removed += 1
++    return removed
++
++
++def cleanup_files(now: Optional[float] = None) -> int:
++    """This profile's clean-up (its scope) -> how many files it removed, cut or rotated. Deletes
++    exchange and received files, delivered-record tombstones, inbound task records (resume.py) and
++    set-aside records (``*.failed``) older than 7 days, and ``*.tmp`` leftovers in a2a_pending and
++    a2a_inbound older than a day; rotates an audit log over ``AUDIT_MAX_BYTES``; cuts a conversation
++    log idle for ``CONVERSATION_KEPT`` to its owner line (removed when it has none) unless its
++    context has a pending or running task. Never raises."""
++    from . import resume
++    now = now if now is not None else time.time()
++    home = get_hermes_home()
++    done: dict[str, int] = {}  # what -> how many, for the return value and the log line
+     try:
+-        removed += exchange.cleanup(now=now)
++        done["exchange and received files"] = exchange.cleanup(now=now)
+     except Exception:
+         logger.warning("A2A: file clean-up failed", exc_info=True)
+-    from . import resume
+-    removed += resume.cleanup(get_hermes_home(), now)
+-    cutoff = (now if now is not None else time.time()) - DELIVERED_KEPT
++    done["inbound task records"] = resume.cleanup(home, now)
++    tombstones, cutoff = 0, now - DELIVERED_KEPT
+     with contextlib.suppress(OSError):
+-        for path in (get_hermes_home() / PENDING_DIR).glob("*" + DELIVERED_SUFFIX):
++        for path in (home / PENDING_DIR).glob("*" + DELIVERED_SUFFIX):
+             rec = _read(path) or {}
+             with contextlib.suppress(OSError, TypeError, ValueError):
+                 if float(rec.get("delivered_at") or path.stat().st_mtime) < cutoff:
+                     path.unlink()
+-                    removed += 1
+-    return removed
++                    tombstones += 1
++    done["delivered tombstones"] = tombstones
++    done["set-aside records"] = _remove_older(home / PENDING_DIR, ".failed", now - FAILED_KEPT)
++    done["temporary files"] = sum(_remove_older(home / folder, ".tmp", now - TMP_KEPT)
++                                  for folder in (PENDING_DIR, resume.INBOUND_DIR))
++    try:
++        done["audit logs rotated"] = int(security.rotate_audit(AUDIT_MAX_BYTES))
++    except OSError:
++        logger.warning("A2A: audit log rotation failed", exc_info=True)
++    try:
++        done["conversation logs removed"], done["conversation logs cut to their owner line"] = (
++            protocol.prune_conversations(now - CONVERSATION_KEPT, _contexts_in_use()))
++    except Exception:
++        logger.warning("A2A: conversation log clean-up failed", exc_info=True)
++    if any(done.values()):
++        logger.info("A2A: clean-up: %s", ", ".join(f"{count} {what}" for what, count in done.items() if count))
++    return sum(done.values())
+ 
+ # Shared with the adapter and follower of an earlier execution of this package (process_state.py).
+ _registry_lock = survive_reload("follower.registry_lock", threading.Lock)
+diff --git a/plugins/platforms/a2a/protocol.py b/plugins/platforms/a2a/protocol.py
+index f2c209d361..5b0a21d530 100644
+--- a/plugins/platforms/a2a/protocol.py
++++ b/plugins/platforms/a2a/protocol.py
+@@ -6,11 +6,13 @@ Stdlib only. ``extract_text`` stays tolerant of v0.3 peers."""
+ from __future__ import annotations
+ 
+ import builtins
++import contextlib
+ import hashlib
+ import json
+ import logging
+ import os
+ import queue
++import stat
+ import threading
+ import time
+ import uuid
+@@ -25,6 +27,11 @@ from hermes_constants import get_hermes_home, mkdir_under_hermes_home
+ 
+ from .process_state import survive_reload
+ 
++try:
++    import fcntl
++except ImportError:  # Windows: appends to a conversation log and its clean-up are not serialised
++    fcntl = None
++
+ logger = logging.getLogger(__name__)
+ 
+ PROTOCOL_VERSION = "1.0"
+@@ -575,14 +582,34 @@ def is_file_safe_context_id(context_id: str) -> bool:
+     return context_id.isascii() and _file_stem(context_id) == context_id
+ 
+ 
++def _open_log(context_id: str):
++    """The context's log opened for appending (binary) under an exclusive ``flock``, which closing
++    releases. ``prune_conversations`` changes or removes a log under the same lock; a log it removed
++    while this waited is opened again, so no line is appended to a removed file."""
++    path = _conv_path(context_id)
++    mkdir_under_hermes_home(path.parent)
++    while True:
++        fh = path.open("a+b")
++        try:
++            if fcntl is None:
++                return fh
++            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
++            with contextlib.suppress(FileNotFoundError):
++                if os.path.samestat(os.fstat(fh.fileno()), os.stat(path)):
++                    return fh
++        except BaseException:
++            fh.close()
++            raise
++        fh.close()
++
++
+ def persist_message(context_id: str, role: str, text: str, task_id: str = "", input_id: str = "") -> None:
+     """Append one message to the context's on-disk conversation log. Never raises."""
+     try:
+-        path = _conv_path(context_id)
+-        mkdir_under_hermes_home(path.parent)
+         entry = {"ts": time.time(), "role": role, "text": text, "task_id": task_id, **({"input_id": input_id} if input_id else {})}
+-        with path.open("a", encoding="utf-8") as fh:
+-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
++        line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
++        with _open_log(context_id) as fh:
++            fh.write(line)
+     except Exception:
+         pass
+ 
+@@ -601,10 +628,8 @@ def stamp_owner(context_id: str, owner: str) -> None:
+     """Record ``owner`` (``TaskStore`` owner key) as the context's owner in its log, synced to disk.
+     Raises OSError when it cannot be written: admission must not proceed without it. The stamp
+     carries the exact ``context_id`` because ``_conv_path`` folds some ids onto one file."""
+-    path = _conv_path(context_id)
+-    mkdir_under_hermes_home(path.parent)
+     line = _owner_line(owner, context_id).encode("utf-8")
+-    with path.open("a+b") as fh:
++    with _open_log(context_id) as fh:
+         # A log cut off mid-record would otherwise swallow the owner line into that record.
+         if fh.seek(0, os.SEEK_END):
+             fh.seek(-1, os.SEEK_END)
+@@ -628,28 +653,88 @@ def context_owner(context_id: str) -> Optional[str]:
+     except FileNotFoundError:
+         return None
+     with fh:
+-        for raw in fh:
+-            line = raw.decode("utf-8-sig")
+-            # An owner record is a line that parses as an object with a top-level "owner" key, or
+-            # one that opens like the writer's owner line but is cut off. Any other line, whatever
+-            # its text says, is a message. A recognised owner record that is cut off or whose owner
+-            # is not a string leaves the owner unknown, the same as one that does not decode.
+-            try:
+-                entry = json.loads(line)
+-            except json.JSONDecodeError as exc:
+-                if line.startswith(_OWNER_LINE_PREFIX):
+-                    raise ValueError(f"owner line in the log for {context_id!r} does not parse") from exc
+-                continue
+-            if not (isinstance(entry, dict) and "owner" in entry):
+-                continue
+-            if not isinstance(entry["owner"], str):
+-                raise ValueError(f"owner line in the log for {context_id!r} is not an owner record")
+-            if entry.get("context_id") != context_id:
+-                raise ValueError(f"conversation log for {context_id!r} belongs to {entry.get('context_id')!r}")
+-            return entry["owner"]
++        found = _owner_record(fh, context_id)
++    return found[0] if found is not None else None
++
++
++def _owner_record(fh: Any, context_id: str) -> Optional[tuple[str, bytes]]:
++    """``(owner, raw line)`` of the first owner record in the open log ``fh``, as ``context_owner``
++    reads it (same None and same errors)."""
++    for raw in fh:
++        line = raw.decode("utf-8-sig")
++        # An owner record is a line that parses as an object with a top-level "owner" key, or
++        # one that opens like the writer's owner line but is cut off. Any other line, whatever
++        # its text says, is a message. A recognised owner record that is cut off or whose owner
++        # is not a string leaves the owner unknown, the same as one that does not decode.
++        try:
++            entry = json.loads(line)
++        except json.JSONDecodeError as exc:
++            if line.startswith(_OWNER_LINE_PREFIX):
++                raise ValueError(f"owner line in the log for {context_id!r} does not parse") from exc
++            continue
++        if not (isinstance(entry, dict) and "owner" in entry):
++            continue
++        if not isinstance(entry["owner"], str):
++            raise ValueError(f"owner line in the log for {context_id!r} is not an owner record")
++        if entry.get("context_id") != context_id:
++            raise ValueError(f"conversation log for {context_id!r} belongs to {entry.get('context_id')!r}")
++        return entry["owner"], raw
+     return None
+ 
+ 
++def prune_conversations(cutoff: float, keep: set[str]) -> tuple[int, int]:
++    """Drop the messages of every conversation log last written before ``cutoff`` (its mtime) whose
++    context is not in ``keep`` -> ``(logs removed, logs cut to their owner line)``. A log with an
++    owner record keeps that line alone, so the context stays its owner's (another peer naming it is
++    still refused); a log without one is removed. A log whose owner cannot be read is left as it is,
++    and so is a symlinked folder or file. Never raises."""
++    folder = get_hermes_home() / "a2a_conversations"
++    kept = {_conv_path(context_id).name for context_id in keep}
++    removed = reduced = 0
++    try:
++        paths = [] if folder.is_symlink() else [p for p in folder.iterdir() if p.suffix == ".jsonl" and p.name not in kept]
++    except OSError:
++        return 0, 0
++    for path in paths:
++        try:
++            outcome = _prune_log(path, cutoff)
++        except (OSError, ValueError):
++            logger.debug("A2A: conversation log %s not pruned", path.name, exc_info=True)
++            continue
++        removed += outcome == "removed"
++        reduced += outcome == "reduced"
++    return removed, reduced
++
++
++def _prune_log(path: Path, cutoff: float) -> str:
++    """``prune_conversations`` for one log -> "removed", "reduced" or "" (left as it is). Holds the
++    lock ``_open_log`` takes, so no message is appended between the read and the change."""
++    st = path.lstat()
++    if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
++        return ""
++    with path.open("r+b") as fh:
++        if fcntl is not None:
++            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
++        st = os.fstat(fh.fileno())
++        # Written, or removed by another clean-up, while this waited for the lock.
++        if st.st_mtime >= cutoff or not os.path.samestat(st, path.lstat()):
++            return ""
++        found = _owner_record(fh, path.stem)
++        if found is None:
++            path.unlink()
++            return "removed"
++        line = found[1] if found[1].endswith(b"\n") else found[1] + b"\n"
++        if st.st_size == len(line):
++            return ""
++        # In place, never a new file: a reader without the lock finds the owner line at every step.
++        fh.seek(0)
++        fh.write(line)
++        fh.truncate()
++        fh.flush()
++        os.fsync(fh.fileno())
++    return "reduced"
++
++
+ def logged_input(context_id: str, input_id: str) -> bool:
+     """True when the context's durable log already holds the forwarded input ``input_id``."""
+     # limit=0 slices out[-0:], i.e. every entry.
+diff --git a/plugins/platforms/a2a/security.py b/plugins/platforms/a2a/security.py
+index ea0c5f0ba3..772bb0cbff 100644
+--- a/plugins/platforms/a2a/security.py
++++ b/plugins/platforms/a2a/security.py
+@@ -371,6 +371,23 @@ def post_callback(url: str, body: bytes, headers: dict, *, localhost_mode: bool,
+ 
+ 
+ _AUDIT_EXTRA = ("message_id", "mode", "state", "context_id", "agent", "rpc_id", "event")
++AUDIT_FILE = "a2a_audit.jsonl"  # in the profile home; the clean-up rotates it to ``<name>.1``
++
++
++def rotate_audit(max_bytes: int) -> bool:
++    """Rename this profile's audit log to ``a2a_audit.jsonl.1`` (replacing an older one) when it is
++    larger than ``max_bytes`` -> whether it did. ``audit`` opens the file for every line, so the next
++    line starts a new file, and a line whose writer opened the file before the rename lands whole in
++    ``.1``. Raises OSError."""
++    from hermes_constants import get_hermes_home
++    path = get_hermes_home() / AUDIT_FILE
++    try:
++        if path.stat().st_size <= max_bytes:
++            return False
++    except FileNotFoundError:
++        return False
++    os.replace(path, path.with_name(AUDIT_FILE + ".1"))
++    return True
+ 
+ 
+ def audit(direction: str, peer: str, task_id: str, summary: str, **extra: Any) -> None:
+@@ -383,7 +400,7 @@ def audit(direction: str, peer: str, task_id: str, summary: str, **extra: Any) -
+         rec = {"ts": time.time(), "direction": direction, "peer": str(peer)[:200], "task_id": str(task_id)[:200],
+                "summary": (summary or "")[:500]}
+         rec.update({k: str(extra[k])[:200] for k in _AUDIT_EXTRA if extra.get(k) not in (None, "")})
+-        with (mkdir_under_hermes_home(get_hermes_home()) / "a2a_audit.jsonl").open("a", encoding="utf-8") as fh:
++        with (mkdir_under_hermes_home(get_hermes_home()) / AUDIT_FILE).open("a", encoding="utf-8") as fh:
+             fh.write(json.dumps(rec) + "\n")
+     except Exception:
+         logger.debug("A2A: audit write failed", exc_info=True)
+diff --git a/tests/plugins/test_a2a_cleanup_bounds.py b/tests/plugins/test_a2a_cleanup_bounds.py
+new file mode 100644
+index 0000000000..97feccac3b
+--- /dev/null
++++ b/tests/plugins/test_a2a_cleanup_bounds.py
+@@ -0,0 +1,185 @@
++"""The periodic A2A clean-up (``follower.cleanup_files``) bounds the stores that only ever grew: the
++audit log is rotated past ``AUDIT_MAX_BYTES``, an idle conversation log keeps only its owner line
++(or goes, without one) unless its context still has work, and set-aside records and leftovers of
++interrupted writes go after a while."""
++
++from __future__ import annotations
++
++import json
++import logging
++import os
++import threading
++import time
++
++import pytest
++
++from hermes_constants import get_hermes_home
++from plugins.platforms.a2a import follower, protocol, resume, security
++from plugins.platforms.a2a.adapter import _live_adapters
++from tests.plugins.test_a2a_peer_ownership import _ALICE, _BOB, _named_peers, _rpc, _serve
++from tests.plugins.test_a2a_plugin import _make_live_adapter, _send_body
++
++pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
++
++DAY = 86400.0
++
++
++def _age(path, days: float) -> None:
++    then = time.time() - days * DAY
++    os.utime(path, (then, then))
++
++
++def _log(context_id: str):
++    return get_hermes_home() / "a2a_conversations" / f"{context_id}.jsonl"
++
++
++def _audit_line(n: int) -> str:
++    return json.dumps({"ts": n, "direction": "inbound", "peer": "p", "task_id": str(n), "summary": "x" * 200}) + "\n"
++
++
++# ── audit log rotation ──────────────────────────────────────────────────────
++
++def test_audit_log_over_the_limit_moves_to_dot_one_and_the_next_line_starts_a_new_file():
++    home = get_hermes_home()
++    home.mkdir(parents=True, exist_ok=True)
++    audit, rotated = home / security.AUDIT_FILE, home / (security.AUDIT_FILE + ".1")
++    rotated.write_text("older rotation\n", encoding="utf-8")
++    lines = [_audit_line(n) for n in range(follower.AUDIT_MAX_BYTES // len(_audit_line(0)) + 1)]
++    audit.write_text("".join(lines), encoding="utf-8")
++    assert audit.stat().st_size > follower.AUDIT_MAX_BYTES
++    late = audit.open("a", encoding="utf-8")  # a writer that opened the file before the rename
++
++    assert follower.cleanup_files() == 1
++    late.write(_audit_line(-1))
++    late.close()
++    security.audit("inbound", "peer-x", "task-new", "after rotation")
++
++    assert rotated.read_text(encoding="utf-8") == "".join(lines) + _audit_line(-1)  # nothing lost or torn
++    fresh = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
++    assert [r["task_id"] for r in fresh] == ["task-new"]
++
++
++def test_audit_log_at_the_limit_is_left_as_it_is():
++    home = get_hermes_home()
++    home.mkdir(parents=True, exist_ok=True)
++    audit = home / security.AUDIT_FILE
++    audit.write_bytes(b"x" * follower.AUDIT_MAX_BYTES)
++    assert follower.cleanup_files() == 0
++    assert audit.stat().st_size == follower.AUDIT_MAX_BYTES and not audit.with_name(audit.name + ".1").exists()
++
++
++# ── conversation logs ───────────────────────────────────────────────────────
++
++def test_idle_conversation_logs_lose_their_messages_unless_their_context_has_work(monkeypatch):
++    home = get_hermes_home()
++    protocol.stamp_owner("owned-old", "alice")
++    for ctx in ("owned-old", "plain-old", "plain-new", "pending-old", "inbound-old", "running-old"):
++        protocol.persist_message(ctx, "user", f"secret of {ctx}", "t", input_id=f"in-{ctx}")
++        protocol.persist_message(ctx, "agent", "reply", "t")
++    for ctx in ("owned-old", "plain-old", "pending-old", "inbound-old", "running-old"):
++        _age(_log(ctx), 31)
++    _age(_log("plain-new"), 29)
++    # Work still open: an undelivered async call, a recorded inbound async task, a live task.
++    (home / follower.PENDING_DIR).mkdir(parents=True, exist_ok=True)
++    (home / follower.PENDING_DIR / "k1.json").write_text(json.dumps({"task_id": "t1", "context_id": "pending-old"}))
++    (home / resume.INBOUND_DIR).mkdir(parents=True, exist_ok=True)
++    (home / resume.INBOUND_DIR / "t2.json").write_text(json.dumps({"task_id": "t2", "context_id": "inbound-old"}))
++    adapter, _base = _make_live_adapter(monkeypatch)
++    adapter.tasks.create("t3", "running-old", "alice", owner="alice")
++    _live_adapters.add(adapter)
++    try:
++        assert follower.cleanup_files() == 2
++    finally:
++        _live_adapters.discard(adapter)
++
++    assert not _log("plain-old").exists()
++    owned = _log("owned-old").read_text(encoding="utf-8").splitlines()
++    assert len(owned) == 1 and json.loads(owned[0])["owner"] == "alice"
++    assert protocol.context_owner("owned-old") == "alice" and protocol.load_conversation("owned-old") == []
++    assert not protocol.logged_input("owned-old", "in-owned-old")
++    for ctx in ("plain-new", "pending-old", "inbound-old", "running-old"):
++        assert [m["text"] for m in protocol.load_conversation(ctx)] == [f"secret of {ctx}", "reply"], ctx
++    # Once its task is gone from the live adapter the log goes too; a log already cut to its owner
++    # line is not rewritten again.
++    _age(_log("owned-old"), 31)
++    before = _log("owned-old").stat().st_mtime
++    assert follower.cleanup_files() == 1
++    assert not _log("running-old").exists() and _log("owned-old").stat().st_mtime == before
++
++
++def test_a_log_whose_owner_cannot_be_read_is_left_as_it_is():
++    logs = get_hermes_home() / "a2a_conversations"
++    logs.mkdir(parents=True, exist_ok=True)
++    body = json.dumps({"owner": "alice", "context_id": "another-spelling"}) + "\n" + json.dumps({"ts": 0, "role": "user", "text": "hi"}) + "\n"
++    (logs / "odd-ctx.jsonl").write_text(body, encoding="utf-8")
++    _age(logs / "odd-ctx.jsonl", 31)
++    assert follower.cleanup_files() == 0
++    assert (logs / "odd-ctx.jsonl").read_text(encoding="utf-8") == body
++
++
++def test_a_context_cut_to_its_owner_line_is_still_refused_to_another_peer(monkeypatch):
++    """After the clean-up, a fresh adapter (no owner cache) still refuses bob on alice's idle context
++    and lets alice continue it."""
++    _named_peers(monkeypatch)
++    adapter, base = _make_live_adapter(monkeypatch, reply_fn=lambda event: "ok")
++
++    def first():
++        return _rpc(base, _ALICE, "SendMessage", _send_body("remember teal-42", ctx="idle-ctx")["params"])["result"]["task"]
++
++    assert _serve(adapter, first)["status"]["state"] == protocol.STATE_COMPLETED
++    assert "remember teal-42" in [m["text"] for m in protocol.load_conversation("idle-ctx")]
++    _age(_log("idle-ctx"), 31)
++    follower.cleanup_files()
++    assert protocol.load_conversation("idle-ctx") == [] and protocol.context_owner("idle-ctx") == "alice"
++
++    dispatched: list = []
++    again, base = _make_live_adapter(monkeypatch, reply_fn=lambda event: dispatched.append(event.source.user_id) or "ok")
++
++    def later():
++        return [_rpc(base, headers, "SendMessage", _send_body("hi", ctx="idle-ctx")["params"])["result"]["task"]["status"]["state"]
++                for headers in (_BOB, _ALICE)]
++
++    assert _serve(again, later) == [protocol.STATE_REJECTED, protocol.STATE_COMPLETED]
++    assert dispatched == ["alice"]
++
++
++@pytest.mark.platforms("posix")
++def test_a_message_written_while_the_clean_up_removes_the_log_lands_in_the_new_log():
++    """A writer that opened the log before the clean-up removed it, and waited for its lock, writes
++    to the log now at the path, not to the removed file."""
++    import fcntl
++
++    protocol.persist_message("race-ctx", "user", "old", "t")
++    path = _log("race-ctx")
++    holder = path.open("rb")
++    fcntl.flock(holder.fileno(), fcntl.LOCK_EX)  # the clean-up holds the log
++    writer = threading.Thread(target=protocol.persist_message, args=("race-ctx", "user", "late", "t2"))
++    writer.start()
++    writer.join(0.3)
++    assert writer.is_alive()  # waiting for the lock
++    path.unlink()  # the clean-up removes it, then lets go
++    holder.close()
++    writer.join(10)
++    assert [m["text"] for m in protocol.load_conversation("race-ctx")] == ["late"]
++
++
++# ── set-aside records and leftovers ─────────────────────────────────────────
++
++def test_old_set_aside_records_and_temporary_files_are_removed(caplog):
++    home = get_hermes_home()
++    pending, inbound = home / follower.PENDING_DIR, home / resume.INBOUND_DIR
++    for folder in (pending, inbound):
++        folder.mkdir(parents=True, exist_ok=True)
++    ages = {pending / "a.json.failed": 8, pending / "b.json.failed": 6,
++            pending / ".c.json.1.2.tmp": 2, pending / ".d.json.1.2.tmp": 0.5,
++            inbound / ".t1.abc.tmp": 2, inbound / ".t2.abc.tmp": 0.5,
++            pending / "e.json": 8}  # a pending record is never removed by age
++    for path, days in ages.items():
++        path.write_text(json.dumps({"task_id": path.stem, "context_id": ""}), encoding="utf-8")
++        _age(path, days)
++    with caplog.at_level(logging.INFO, logger=follower.logger.name):
++        assert follower.cleanup_files() == 3
++    left = {p for p in ages if p.exists()}
++    assert left == {pending / "b.json.failed", pending / ".d.json.1.2.tmp", inbound / ".t2.abc.tmp", pending / "e.json"}
++    info = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO and "clean-up" in r.getMessage()]
++    assert info == ["A2A: clean-up: 1 set-aside records, 2 temporary files"]
+-- 
+2.47.3
+

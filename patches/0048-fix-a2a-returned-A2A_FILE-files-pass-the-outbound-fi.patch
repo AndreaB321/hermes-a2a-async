@@ -1,0 +1,284 @@
+From 7dd44efe697eea76a39342915a2d712a9e3ba140 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:14:38 +0000
+Subject: [PATCH 48/69] fix(a2a): returned [A2A_FILE] files pass the outbound
+ file guard
+
+A peer agent could hard-link a credential file (a profile's .env) into
+its context folder, or swap a directory of the returned path for a
+symlink between resolving and opening it, and return that file with an
+[A2A_FILE] line: export_results checked only the pre-open realpath.
+
+export_results now judges the opened file as check_outbound does: its
+path is read from the descriptor (_opened_path) for the containment
+check, and outbound_refusal on that path and fstat refuses protected
+files (hard link, credential store, Hermes home file). A refused file
+becomes a refusal note naming the guard's category and is returned to
+the adapter, which audits it like a2a_call does; the reply's other
+files are still exported.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py        |  18 +++--
+ plugins/platforms/a2a/exchange.py       |  36 ++++++---
+ tests/plugins/test_a2a_file_guard.py    | 101 +++++++++++++++++++++++-
+ tests/plugins/test_a2a_review2_files.py |   4 +-
+ 4 files changed, 140 insertions(+), 19 deletions(-)
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 29599690b6..28d9e76761 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -254,13 +254,15 @@ def _return_files_hint(context_id: str) -> str:
+             f"\"{exchange.FILE_LINE} <path>\" for it to your final reply. Files elsewhere are refused.]")
+ 
+ 
+-def _export_results(task_id: str, context_id: str, reply: str, attachments: list[str]) -> tuple[str, list[dict]]:
+-    """(reply without its ``[A2A_FILE]`` lines + refusal notes, accepted result file Parts)."""
++def _export_results(task_id: str, context_id: str, reply: str,
++                    attachments: list[str]) -> tuple[str, list[dict], list[tuple[str, str]]]:
++    """(reply without its ``[A2A_FILE]`` lines + refusal notes, accepted result file Parts,
++    ``(real, category)`` of each protected file refused, to audit)."""
+     text, paths = exchange.split_file_lines(reply or "")
+     if not paths and not attachments:
+-        return reply, []
+-    parts, notes = exchange.export_results(paths + attachments, context_id, task_id)
+-    return "\n\n".join(filter(None, [text, "\n".join(notes)])), parts
++        return reply, [], []
++    parts, notes, protected = exchange.export_results(paths + attachments, context_id, task_id)
++    return "\n\n".join(filter(None, [text, "\n".join(notes)])), parts, protected
+ 
+ 
+ class A2ARequestHandler(BaseHTTPRequestHandler):
+@@ -1146,9 +1148,13 @@ class A2AAdapter(BasePlatformAdapter):
+         Returns (reply, result file Parts): the reply's ``[A2A_FILE]`` lines and the turn's
+         attachments become files (refusals become notes in the reply)."""
+         files: list[dict] = []
++        protected: list[tuple[str, str]] = []
+         attachments = self._task_files.pop(task_id, [])
+         if state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
+-            reply, files = self._scope_ctx.copy().run(_export_results, task_id, context_id, reply, attachments)
++            reply, files, protected = self._scope_ctx.copy().run(_export_results, task_id, context_id, reply, attachments)
++        for real, category in protected:
++            security.audit("outbound", peer, task_id, f"file refused ({category}): {real}",
++                           context_id=context_id, event="refused", state="refused")
+         protocol.persist_message(context_id, "agent", reply, task_id)
+         security.audit("outbound", peer, task_id, reply, state=state, context_id=context_id, event="reply")
+         m = protocol.metrics
+diff --git a/plugins/platforms/a2a/exchange.py b/plugins/platforms/a2a/exchange.py
+index 801f1946ba..cf39e624a7 100644
+--- a/plugins/platforms/a2a/exchange.py
++++ b/plugins/platforms/a2a/exchange.py
+@@ -551,16 +551,21 @@ def split_file_lines(text: str) -> tuple[str, list[str]]:
+     return (re.sub(r"\n{3,}", "\n\n", _FILE_LINE_RE.sub("", text or "")).strip() if paths else text), paths
+ 
+ 
+-def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[list[dict], list[str]]:
+-    """Result files of a task -> (file parts under ``<exchange>/<context_id>/out/``, refusal notes).
+-    A file is accepted ONLY when its realpath lies inside the task's own context folder, which
+-    keeps every other Hermes home path (``.env``, ``auth.json``, other contexts) out."""
++def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[list[dict], list[str], list[tuple[str, str]]]:
++    """Result files of a task -> (file parts under ``<exchange>/<context_id>/out/``, refusal notes,
++    ``(real, category)`` of each protected file refused, for the caller's audit). A file is
++    accepted ONLY when the file actually opened lies inside the task's own context folder (its path
++    read from the descriptor, so a parent swapped for a symlink cannot hide another file), which
++    keeps every other Hermes home path (``.env``, ``auth.json``, other contexts) out, and when the
++    sender's guard passes it (``outbound_refusal``: a hard link or credential store placed in the
++    folder is refused). A refused file never refuses the others."""
+     folder = context_dir(context_id)
+     try:
+         real_folder = _real_context_dir(context_id)
+     except FileRefused as e:
+-        return [], [refused_note(os.path.basename(raw.strip()), str(e)) for raw in paths]
+-    parts, notes, seen = [], [], set()
++        return [], [refused_note(os.path.basename(raw.strip()), str(e)) for raw in paths], []
++    outside = f"only files inside {folder} can be returned"
++    parts, notes, protected, seen = [], [], [], set()
+     for raw in paths:
+         name = os.path.basename(raw.strip())
+         real = os.path.realpath(os.path.expanduser(raw.strip()))
+@@ -571,16 +576,27 @@ def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[lis
+             notes.append(refused_note(name, f"more than {MAX_FILES} files"))
+             continue
+         if not os.path.isabs(os.path.expanduser(raw.strip())) or os.path.commonpath([real, real_folder]) != real_folder:
+-            notes.append(refused_note(name, f"only files inside {folder} can be returned"))
++            notes.append(refused_note(name, outside))
+             continue
+         try:
+-            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
++            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+         except OSError:
+             notes.append(refused_note(name, "not found"))
+             continue
+         try:
+             st = os.fstat(fd)
+-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
++            opened = _opened_path(fd, real, st)
++            if opened is not None and os.path.commonpath([opened, real_folder]) != real_folder:
++                notes.append(refused_note(name, outside))
++                continue
++            if not stat.S_ISREG(st.st_mode):
++                notes.append(refused_note(name, "not a regular file within the size limit"))
++                continue
++            if category := ("could not be checked" if opened is None else outbound_refusal(opened, st)):
++                protected.append((opened or real, category))
++                notes.append(refused_note(name, f"protected Hermes or credential file ({category})"))
++                continue
++            if st.st_size > MAX_FILE_BYTES:
+                 notes.append(refused_note(name, "not a regular file within the size limit"))
+                 continue
+             out = folder / OUT_DIR
+@@ -592,7 +608,7 @@ def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[lis
+             notes.append(refused_note(name, str(e)))
+         finally:
+             os.close(fd)
+-    return parts, notes
++    return parts, notes, protected
+ 
+ 
+ def import_results(task: Any, context_id: str) -> str:
+diff --git a/tests/plugins/test_a2a_file_guard.py b/tests/plugins/test_a2a_file_guard.py
+index 22d24b23a7..c49e76b7c3 100644
+--- a/tests/plugins/test_a2a_file_guard.py
++++ b/tests/plugins/test_a2a_file_guard.py
+@@ -5,10 +5,13 @@ refuses the whole call before anything is staged, and the refusal is audited."""
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import json
+ import logging
+ import os
+ import sys
++import urllib.parse
++import urllib.request
+ from pathlib import Path
+ from types import SimpleNamespace
+ 
+@@ -16,7 +19,8 @@ import pytest
+ 
+ from gateway.platforms import base
+ from hermes_constants import get_default_hermes_root, get_hermes_home
+-from plugins.platforms.a2a import exchange, tools
++from plugins.platforms.a2a import exchange, protocol, tools
++from tests.plugins.test_a2a_async import _adapter
+ from tests.plugins.test_a2a_async_client import _call, _config
+ 
+ SECRET = "SECRET_TOKEN=hunter2-do-not-leak"
+@@ -454,3 +458,98 @@ def test_the_category_survives_a_long_path_in_the_audit_line(homes, monkeypatch)
+     [line] = _audited(alpha)
+     assert line.startswith("file refused (credential store): ")
+     assert not posted and _nothing_staged()
++
++
++# ── returned files: an [A2A_FILE] line passes the same guard ────────────────
++
++RET_CTX = "ctx-returns"
++
++
++def _ctx_folder() -> Path:
++    folder = exchange.context_dir(RET_CTX)
++    folder.mkdir(parents=True)
++    return folder
++
++
++def _returned(paths: list) -> tuple[list[dict], list[str], list[tuple[str, str]]]:
++    return exchange.export_results([str(p) for p in paths], RET_CTX, "task-ret")
++
++
++def _part_path(part: dict) -> Path:
++    return Path(urllib.request.url2pathname(urllib.parse.urlsplit(part["url"]).path))
++
++
++def test_a_hard_link_to_a_credential_file_returned_from_the_context_folder_is_refused_and_audited(homes, monkeypatch):
++    """A peer agent with a shell links a sibling profile's ``.env`` into the context folder and names
++    it in its reply: the link is refused, nothing is copied out, and the refusal is audited."""
++    _root, alpha, beta = homes
++    folder = _ctx_folder()
++    link = folder / "a"
++    os.link(_file(beta / ".env"), link)
++    adapter, _url, _seen = _adapter(monkeypatch)
++    reply, files = adapter._record_outcome("task-ret", RET_CTX, "peer", protocol.STATE_COMPLETED,
++                                           f"done\n[A2A_FILE] {link}")
++    assert files == []
++    assert reply == "done\n\n[file refused: a: protected Hermes or credential file (hard link)]"
++    out = folder / exchange.OUT_DIR
++    assert not out.exists() or list(out.iterdir()) == []
++    audit = [json.loads(line) for line in (alpha / "a2a_audit.jsonl").read_text(encoding="utf-8-sig").splitlines()]
++    assert [(r["direction"], r["peer"], r["task_id"], r["summary"], r["state"], r["context_id"])
++            for r in audit if r.get("event") == "refused"] == [
++        ("outbound", "peer", "task-ret", f"file refused (hard link): {os.path.realpath(link)}", "refused", RET_CTX)]
++
++
++def test_a_returned_file_behind_a_parent_swapped_for_a_symlink_is_refused(homes, monkeypatch):
++    """A directory of the returned path swapped for a symlink to another folder (here the profile
++    home) after it was resolved and before the file is opened: judged on the opened file, refused,
++    and the note does not name where the symlink led."""
++    _root, alpha, _beta = homes
++    folder = _ctx_folder()
++    sub = folder / "sub"
++    _file(sub / "SOUL.md", "harmless")
++    _file(alpha / "SOUL.md")
++    attacked = os.path.realpath(sub / "SOUL.md")
++    original = os.open
++
++    def swap_then_open(p, *a, **k):
++        caller = sys._getframe(1).f_globals.get("__name__")
++        if caller == exchange.__name__ and os.fspath(p) == attacked and not sub.is_symlink():
++            sub.rename(folder / "sub-old")
++            sub.symlink_to(alpha, target_is_directory=True)
++        return original(p, *a, **k)
++    adapter, _url, _seen = _adapter(monkeypatch)
++    monkeypatch.setattr(os, "open", swap_then_open)
++    reply, files = adapter._record_outcome("task-ret", RET_CTX, "peer", protocol.STATE_COMPLETED,
++                                           f"done\n[A2A_FILE] {sub / 'SOUL.md'}")
++    assert sub.is_symlink()
++    assert files == []
++    assert reply == f"done\n\n[file refused: SOUL.md: only files inside {folder} can be returned]"
++    assert str(alpha) not in reply
++
++
++def test_a_file_written_into_the_context_folder_is_returned(homes):
++    folder = _ctx_folder()
++    data = os.urandom(4096)
++    src = folder / "result.bin"
++    src.write_bytes(data)
++    assert src.stat().st_nlink == 1
++    [part], notes, protected = _returned([src])
++    assert (notes, protected) == ([], [])
++    assert part["metadata"] == {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
++    copy = _part_path(part)
++    assert copy.parent == folder / exchange.OUT_DIR and copy.read_bytes() == data
++
++
++def test_a_refused_returned_file_does_not_stop_the_others(homes, user_home):
++    """Unlike a2a_call, one refused return does not void the reply: the other files still go out."""
++    _root, _alpha, beta = homes
++    folder = _ctx_folder()
++    first, last = _file(folder / "one.txt", "one"), _file(folder / "two.txt", "two")
++    os.link(_file(beta / ".env"), folder / "env-link")
++    os.link(_file(user_home / ".netrc"), folder / "netrc-link")
++    parts, notes, protected = _returned([first, folder / "env-link", folder / "netrc-link", last])
++    assert [_part_path(p).read_text(encoding="utf-8") for p in parts] == ["one", "two"]
++    assert notes == ["[file refused: env-link: protected Hermes or credential file (hard link)]",
++                     "[file refused: netrc-link: protected Hermes or credential file (credential store)]"]
++    assert protected == [(os.path.realpath(folder / "env-link"), "hard link"),
++                         (os.path.realpath(folder / "netrc-link"), "credential store")]
+diff --git a/tests/plugins/test_a2a_review2_files.py b/tests/plugins/test_a2a_review2_files.py
+index 35d3f79a3c..8c132623b7 100644
+--- a/tests/plugins/test_a2a_review2_files.py
++++ b/tests/plugins/test_a2a_review2_files.py
+@@ -117,8 +117,8 @@ def test_symlinked_context_folder_refused_for_import_export_and_staging(tmp_path
+     paths, notes = exchange.import_parts(parts, ctx, dest)
+     assert paths == [] and len(notes) == 2, notes
+     # export: a result file named through the link or at the target
+-    out_parts, out_notes = exchange.export_results([str(folder / "r.bin"), str(elsewhere / "r.bin")], ctx, "task1")
+-    assert out_parts == [] and len(out_notes) == 2, out_notes
++    out_parts, out_notes, protected = exchange.export_results([str(folder / "r.bin"), str(elsewhere / "r.bin")], ctx, "task1")
++    assert out_parts == [] and len(out_notes) == 2 and protected == [], out_notes
+     assert all("not a real directory" in n for n in out_notes)
+     # staging: a send's files are not copied through the link
+     src = tmp_path / "a.txt"
+-- 
+2.47.3
+

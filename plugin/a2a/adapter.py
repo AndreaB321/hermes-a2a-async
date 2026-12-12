@@ -33,6 +33,7 @@ from gateway.config import Platform
 from gateway.platforms._shared import coerce_port as _to_int, get_scoped_secret as _get_scoped_secret
 
 from . import ask, chain, exchange, follower, protocol, resume, security
+from .process_state import survive_reload
 
 logger = logging.getLogger(__name__)
 
@@ -59,8 +60,9 @@ _ATTACHMENT_GRACE = 30.0
 _BACKGROUND_SETTLE = 600.0
 _BACKGROUND_PREFIX = "waiting for background process: "
 
-# Connected adapters of this process, for the on_interim_message hook (one per served profile).
-_live_adapters: weakref.WeakSet[A2AAdapter] = weakref.WeakSet()
+# Connected adapters of this process, for the on_interim_message hook (one per served profile) and
+# chain.adapter_of; shared with an earlier execution of this package (process_state.py).
+_live_adapters: weakref.WeakSet[A2AAdapter] = survive_reload("adapter.live_adapters", weakref.WeakSet)
 
 
 def on_interim_message(text: str = "", **_: Any) -> None:
@@ -94,6 +96,11 @@ _METHOD_TABLE = (
     # Hermes extension (not in the A2A spec): a side question about a running task (D8).
     ("_rpc_ask_task", "hermes/askTask"),
 )
+# Read-only task queries: a caller's automatic follow-up traffic (GetTask polls, SubscribeToTask reconnects).
+# They count in their own, larger rate-limit bucket so they cannot starve the caller's SendMessage.
+_READ_ONLY_HANDLERS = frozenset({"_rpc_tasks_get", "_rpc_tasks_list", "_rpc_tasks_subscribe",
+                                 "_rpc_push_config_get", "_rpc_push_config_list"})
+_READ_RATE_MULTIPLIER = 10
 # JSON-RPC method -> (adapter handler name, is_v1)
 _METHODS: dict[str, tuple[str, bool]] = {
     m: (handler, i == 0) for handler, *methods in _METHOD_TABLE for i, m in enumerate(methods)
@@ -202,11 +209,19 @@ def _profile_home(profile: str) -> Optional[str]:
     return None
 
 
+_LISTEN_BACKLOG = 128  # the stdlib default of 5 drops SYNs under a burst; the client then waits 1 s to retry
+
+
+class _ThreadingHTTPServerV4(ThreadingHTTPServer):
+    request_queue_size = _LISTEN_BACKLOG
+
+
 class _ThreadingHTTPServerV6(ThreadingHTTPServer):
     """IPv6 listener. ``V6ONLY=0`` makes the ``::`` wildcard dual-stack (IPv4 peers arrive as
     ``::ffff:a.b.c.d``), so one socket serves IPv6-only private networks and IPv4 alike."""
 
     address_family = socket.AF_INET6
+    request_queue_size = _LISTEN_BACKLOG
 
     def server_bind(self):
         with contextlib.suppress(OSError, AttributeError):  # no IPV6_V6ONLY: the bind stays v6-only
@@ -216,7 +231,7 @@ class _ThreadingHTTPServerV6(ThreadingHTTPServer):
 
 def _http_server_class(host: str) -> type:
     """``ThreadingHTTPServer`` is AF_INET only, so an IPv6 bind (``::1``, ``::``) needs the v6 family."""
-    return _ThreadingHTTPServerV6 if ":" in host else ThreadingHTTPServer
+    return _ThreadingHTTPServerV6 if ":" in host else _ThreadingHTTPServerV4
 
 
 def _daemon_thread(target, name: str) -> threading.Thread:
@@ -241,13 +256,15 @@ def _return_files_hint(context_id: str) -> str:
             f"\"{exchange.FILE_LINE} <path>\" for it to your final reply. Files elsewhere are refused.]")
 
 
-def _export_results(task_id: str, context_id: str, reply: str, attachments: list[str]) -> tuple[str, list[dict]]:
-    """(reply without its ``[A2A_FILE]`` lines + refusal notes, accepted result file Parts)."""
+def _export_results(task_id: str, context_id: str, reply: str,
+                    attachments: list[str]) -> tuple[str, list[dict], list[tuple[str, str]]]:
+    """(reply without its ``[A2A_FILE]`` lines + refusal notes, accepted result file Parts,
+    ``(real, category)`` of each protected file refused, to audit)."""
     text, paths = exchange.split_file_lines(reply or "")
     if not paths and not attachments:
-        return reply, []
-    parts, notes = exchange.export_results(paths + attachments, context_id, task_id)
-    return "\n\n".join(filter(None, [text, "\n".join(notes)])), parts
+        return reply, [], []
+    parts, notes, protected = exchange.export_results(paths + attachments, context_id, task_id)
+    return "\n\n".join(filter(None, [text, "\n".join(notes)])), parts, protected
 
 
 class A2ARequestHandler(BaseHTTPRequestHandler):
@@ -352,13 +369,15 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
         version = (self.headers.get("A2A-Version") or "").strip()
         route = adapter._route_for_request(self.path, params) if isinstance(params, dict) else {}
         handler_name, is_v1 = _METHODS.get(method, ("", False))
+        reads = handler_name in _READ_ONLY_HANDLERS
         # Ordered, lazily-evaluated checks -> (http status, error code, message); first failure wins
         # (the rate limiter must not be consulted for requests rejected before it).
         checks = (
             (lambda: not isinstance(params, dict), 200, protocol.ERR_INVALID_PARAMS, "params must be an object"),
             (lambda: version and version not in {"1.0", "1.0.0"}, 200, protocol.ERR_INVALID_PARAMS, f"unsupported A2A-Version: {version}"),
             (lambda: route.get("error"), 400, protocol.ERR_INVALID_PARAMS, route.get("error")),
-            (lambda: not adapter._rate_limiter.allow(identity), 429, protocol.ERR_RATE_LIMITED, "rate limit exceeded"),
+            (lambda: not adapter._rate_limiter.allow(
+                identity, bucket="read" if reads else "", multiplier=_READ_RATE_MULTIPLIER if reads else 1), 429, protocol.ERR_RATE_LIMITED, "rate limit exceeded"),
             (lambda: not adapter._security_context.is_trusted_peer(identity), 403, protocol.ERR_UNTRUSTED_PEER, f"peer '{identity}' not trusted"),
             (lambda: not handler_name, 200, protocol.ERR_METHOD_NOT_FOUND, f"method not found: {method}"),
         )
@@ -1017,7 +1036,7 @@ class A2AAdapter(BasePlatformAdapter):
             self._activate_task(task_id)
             try:
                 reply, state = self._forward_to_profile(agent, peer, context_id, framed, input_id=input_id or task_id)
-                reply, files = self._record_outcome(task_id, context_id, peer, state, reply)
+                state, reply, files = self._record_outcome(task_id, context_id, peer, state, reply)
                 return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"], files=files), None
             finally:
                 self._pop_pending(task_id)
@@ -1127,14 +1146,29 @@ class A2AAdapter(BasePlatformAdapter):
                 protocol.STATE_COMPLETED if completed else protocol.STATE_FAILED)
 
     def _record_outcome(self, task_id: str, context_id: str, peer: str, state: str, reply: str,
-                        started: Optional[float] = None) -> tuple[str, list[dict]]:
-        """Persist + audit + count a finished task, mark it terminal, and fire its push callback.
-        Returns (reply, result file Parts): the reply's ``[A2A_FILE]`` lines and the turn's
-        attachments become files (refusals become notes in the reply)."""
+                        started: Optional[float] = None) -> tuple[str, str, list[dict]]:
+        """Persist + audit + count a finished task, mark it terminal, and fire its push callback, once.
+        One terminal state wins: when another path (CancelTask) reached the store first, its outcome is
+        the one recorded, and this one exports, persists, counts and pushes nothing of its own.
+        Returns (state, reply, result file Parts) of the recorded outcome: the reply's ``[A2A_FILE]``
+        lines and the turn's attachments become files (refusals become notes in the reply)."""
         files: list[dict] = []
+        protected: list[tuple[str, str]] = []
         attachments = self._task_files.pop(task_id, [])
-        if state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
-            reply, files = self._scope_ctx.copy().run(_export_results, task_id, context_id, reply, attachments)
+        own, decided = self.tasks.claim_outcome(task_id)
+        if decided is not None:
+            state, reply, files = decided["state"], decided.get("reply", ""), list(decided.get("files") or [])
+            if not own:  # another caller records it
+                return state, reply, files
+        elif state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
+            try:
+                reply, files, protected = self._scope_ctx.copy().run(_export_results, task_id, context_id, reply, attachments)
+            except Exception:  # the claim is held: an export that raises must not leave the task WORKING for ever
+                logger.exception("A2A: exporting the result files of task %s failed; the reply is recorded without them", task_id)
+                reply = f"{reply}\n[file refused: the result files could not be exported]".strip()
+        for real, category in protected:
+            security.audit("outbound", peer, task_id, f"file refused ({category}): {real}",
+                           context_id=context_id, event="refused", state="refused")
         protocol.persist_message(context_id, "agent", reply, task_id)
         security.audit("outbound", peer, task_id, reply, state=state, context_id=context_id, event="reply")
         m = protocol.metrics
@@ -1144,9 +1178,19 @@ class A2AAdapter(BasePlatformAdapter):
                 m.record_latency(time.time() - started)
         else:
             m.tasks_failed += 1
-        self.tasks.complete(task_id, state, reply, files=files)
-        self._send_push_notification(task_id, context_id, reply, state)
-        return reply, files
+        if decided is None:
+            self.tasks.complete(task_id, state, reply, files=files, claimed=True)
+        if callback_url := self.tasks.pop_push_url(task_id):
+            # Off this thread: it writes the caller's reply or the stream's terminal events next, and a
+            # slow callback would hold them for the POST's timeout. In this profile's scope, as the waiter.
+            scope = self._scope_ctx.copy()
+            try:
+                _daemon_thread(lambda: scope.run(self._post_push, task_id, context_id, reply, state, callback_url),
+                               f"a2a-push-{task_id[:8]}")
+            except RuntimeError:
+                protocol.metrics.push_failed += 1
+                logger.exception("A2A: push notification for task %s not sent: no thread", task_id)
+        return state, reply, files
 
     def _finalize_task(self, pending: dict, state: str, reply: str) -> tuple[str, str]:
         """Record a dispatched task's outcome; returns (state, reply) after redaction and
@@ -1157,7 +1201,8 @@ class A2AAdapter(BasePlatformAdapter):
             stripped = reply.lstrip()
             if state == protocol.STATE_COMPLETED and stripped.upper().startswith(protocol.INPUT_REQUIRED_MARKER):
                 state, reply = protocol.STATE_INPUT_REQUIRED, stripped[len(protocol.INPUT_REQUIRED_MARKER):].strip()
-            reply, pending["files"] = self._record_outcome(task_id, context_id, peer, state, reply, started=pending["started"])
+            state, reply, pending["files"] = self._record_outcome(task_id, context_id, peer, state, reply,
+                                                                  started=pending["started"])
             return state, reply
         finally:
             self._pop_pending(task_id)
@@ -1340,7 +1385,11 @@ class A2AAdapter(BasePlatformAdapter):
             baseline = self._bg_baseline.get(task_id) if queued_behind is not None else None
             owned = (sorted(self._scope_ctx.copy().run(_session_processes, session_key) - baseline)
                      if baseline is not None else [])
-        self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
+        if self.tasks.complete(task_id, protocol.STATE_CANCELED, "") is None:
+            # Its outcome reached the store first (it is being recorded): that outcome is the task's.
+            state = (self.tasks.peek(task_id) or rec)["state"]
+            return _err(req_id, protocol.ERR_TASK_NOT_CANCELABLE,
+                        f"task {task_id} already {state if state in protocol.TERMINAL_STATES else 'ending'}")
         self._turns.reset(rec["context_id"])
         self._resolve_task(task_id, protocol.STATE_CANCELED, "")
         if queued_behind is not None:
@@ -1475,6 +1524,8 @@ class A2AAdapter(BasePlatformAdapter):
         if not task_id or not url:
             return _err(req_id, protocol.ERR_INVALID_PARAMS, "taskId and pushNotificationConfig.url required")
         stored = self.tasks.set_push_config(task_id, url, *self._task_scope(agent, peer))
+        if stored is not None:
+            resume.save_push(self, task_id, url, stored["configId"])  # a resumed task still pushes
         return _ok(req_id, stored) if stored is not None else _err(req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}")
 
     def _push_config_op(self, req_id: Any, params: dict, agent: Optional[dict], peer: str, op, render) -> dict:
@@ -1494,17 +1545,23 @@ class A2AAdapter(BasePlatformAdapter):
                                     lambda found: {"configs": [c for c in found if c], "nextPageToken": ""})
 
     def _rpc_push_config_delete(self, req_id: Any, params: dict, agent: Optional[dict] = None, peer: str = "") -> dict:
-        return self._push_config_op(req_id, params, agent, peer, self.tasks.delete_push_config, lambda _: {"deleted": True})
+        def delete(task_id: str, *args) -> bool:
+            if deleted := self.tasks.delete_push_config(task_id, *args):
+                resume.save_push(self, task_id, "", "")
+            return deleted
+        return self._push_config_op(req_id, params, agent, peer, delete, lambda _: {"deleted": True})
 
     def _send_push_notification(self, task_id: str, context_id: str, reply: str, state: str) -> None:
         """POST a v1.0 StreamResponse payload to the task's registered callback (SSRF-checked URL)."""
+        if callback_url := self.tasks.pop_push_url(task_id):
+            self._post_push(task_id, context_id, reply, state, callback_url)
+
+    def _post_push(self, task_id: str, context_id: str, reply: str, state: str, callback_url: str) -> None:
+        """The push of ``_send_push_notification`` to ``callback_url``, already taken from the store."""
         def fail(msg: str, *args) -> None:
             protocol.metrics.push_failed += 1
             logger.warning("A2A: push notification for task %s " + msg, task_id, *args)
 
-        callback_url = self.tasks.pop_push_url(task_id)
-        if not callback_url:
-            return
         scope, localhost_mode = self._scope_ctx.copy(), self._security_context.localhost_only()
         if not scope.run(security.is_safe_callback_url, callback_url, localhost_mode=localhost_mode):
             return fail("blocked — unsafe callback URL: %s", callback_url)
@@ -1515,7 +1572,8 @@ class A2AAdapter(BasePlatformAdapter):
         try:
             status = scope.run(security.post_callback, callback_url, json.dumps(payload).encode("utf-8"), headers,
                                localhost_mode=localhost_mode)
-        except Exception as e:
+        except Exception as e:  # thread boundary: any failure of the callback is a failed push, with its traceback
+            logger.debug("A2A: push notification for task %s raised", task_id, exc_info=True)
             return fail("failed: %s", e)
         if not 200 <= status < 300:
             return fail("got HTTP %d", status)

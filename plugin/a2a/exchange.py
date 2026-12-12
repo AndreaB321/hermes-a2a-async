@@ -551,16 +551,21 @@ def split_file_lines(text: str) -> tuple[str, list[str]]:
     return (re.sub(r"\n{3,}", "\n\n", _FILE_LINE_RE.sub("", text or "")).strip() if paths else text), paths
 
 
-def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[list[dict], list[str]]:
-    """Result files of a task -> (file parts under ``<exchange>/<context_id>/out/``, refusal notes).
-    A file is accepted ONLY when its realpath lies inside the task's own context folder, which
-    keeps every other Hermes home path (``.env``, ``auth.json``, other contexts) out."""
+def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[list[dict], list[str], list[tuple[str, str]]]:
+    """Result files of a task -> (file parts under ``<exchange>/<context_id>/out/``, refusal notes,
+    ``(real, category)`` of each protected file refused, for the caller's audit). A file is
+    accepted ONLY when the file actually opened lies inside the task's own context folder (its path
+    read from the descriptor, so a parent swapped for a symlink cannot hide another file), which
+    keeps every other Hermes home path (``.env``, ``auth.json``, other contexts) out, and when the
+    sender's guard passes it (``outbound_refusal``: a hard link or credential store placed in the
+    folder is refused). A refused file never refuses the others."""
     folder = context_dir(context_id)
     try:
         real_folder = _real_context_dir(context_id)
     except FileRefused as e:
-        return [], [refused_note(os.path.basename(raw.strip()), str(e)) for raw in paths]
-    parts, notes, seen = [], [], set()
+        return [], [refused_note(os.path.basename(raw.strip()), str(e)) for raw in paths], []
+    outside = f"only files inside {folder} can be returned"
+    parts, notes, protected, seen = [], [], [], set()
     for raw in paths:
         name = os.path.basename(raw.strip())
         real = os.path.realpath(os.path.expanduser(raw.strip()))
@@ -571,16 +576,27 @@ def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[lis
             notes.append(refused_note(name, f"more than {MAX_FILES} files"))
             continue
         if not os.path.isabs(os.path.expanduser(raw.strip())) or os.path.commonpath([real, real_folder]) != real_folder:
-            notes.append(refused_note(name, f"only files inside {folder} can be returned"))
+            notes.append(refused_note(name, outside))
             continue
         try:
-            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         except OSError:
             notes.append(refused_note(name, "not found"))
             continue
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
+            opened = _opened_path(fd, real, st)
+            if opened is not None and os.path.commonpath([opened, real_folder]) != real_folder:
+                notes.append(refused_note(name, outside))
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                notes.append(refused_note(name, "not a regular file within the size limit"))
+                continue
+            if category := ("could not be checked" if opened is None else outbound_refusal(opened, st)):
+                protected.append((opened or real, category))
+                notes.append(refused_note(name, f"protected Hermes or credential file ({category})"))
+                continue
+            if st.st_size > MAX_FILE_BYTES:
                 notes.append(refused_note(name, "not a regular file within the size limit"))
                 continue
             out = folder / OUT_DIR
@@ -592,7 +608,7 @@ def export_results(paths: list[str], context_id: str, task_id: str) -> tuple[lis
             notes.append(refused_note(name, str(e)))
         finally:
             os.close(fd)
-    return parts, notes
+    return parts, notes, protected
 
 
 def import_results(task: Any, context_id: str) -> str:

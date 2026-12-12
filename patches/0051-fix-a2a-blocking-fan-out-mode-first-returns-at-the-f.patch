@@ -1,0 +1,543 @@
+From 9fcf71788e27fd61456c0ee388123ab5f9e207b5 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:18:14 +0000
+Subject: [PATCH 51/69] fix(a2a): blocking fan-out mode first returns at the
+ first success; group CancelTasks go out at once; blocking fan-out sends the
+ tenant
+
+- a2a_orchestrate (blocking), mode first: the tool returns as soon as the first
+  successful reply is in instead of waiting for every running call. A reply
+  that arrives later is discarded (only its audit request/outcome lines stay)
+  and a task the peer left open is sent CancelTask; each worker thread ends
+  with its own HTTP call. Modes all and best still wait for every peer.
+- CancelTask of fan-out members (mode first at send time or at delivery, and
+  a fan-out whose records could not be written) goes out concurrently, one
+  daemon thread per member in the profile's scope, off the tool's and the
+  follower's path; a failure is still logged with its traceback.
+- The blocking fan-out passes the peer's configured tenant, like a2a_call and
+  the async fan-out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/follower.py           |  12 +-
+ plugins/platforms/a2a/tools.py              |  72 +++++-
+ tests/plugins/test_a2a_fanout_no_wait.py    | 248 ++++++++++++++++++++
+ tests/plugins/test_a2a_orchestrate_async.py |  22 +-
+ 4 files changed, 335 insertions(+), 19 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_fanout_no_wait.py
+
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index d527d6be58..e2650cda21 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -839,7 +839,8 @@ class ResultFollower:
+         """Inject the ONE combined message of ``rec``'s group once it is complete; True when accepted.
+         Under the delivery lock the group is read back from its member records, so stream, poll, tick
+         and a restarted follower agree and only one of them injects; on acceptance every member becomes
+-        a tombstone. Members still running then get a best-effort CancelTask, outside the lock."""
++        a tombstone. Members still running then get a best-effort CancelTask, outside the lock and in
++        the background (``cancel_members``)."""
+         with self._lock:
+             if self._stop.is_set() or self._stale(rec):
+                 return False
+@@ -856,8 +857,7 @@ class ResultFollower:
+                 cancel = self._retire(members)
+                 logger.info("A2A: delivered the combined result of fan-out group %s (%d peers)", group["id"],
+                             len(members))
+-        for target in cancel:
+-            self._cancel_member(target)
++        self.cancel_members(cancel)
+         return not delivered
+ 
+     def _holder_group(self, group: dict) -> dict:
+@@ -943,6 +943,12 @@ class ResultFollower:
+             logger.warning("A2A: combined result of fan-out group %s not accepted for injection (attempt %d); "
+                            "retrying next tick", gid, attempts)
+ 
++    def cancel_members(self, recs: list[dict]) -> None:
++        """Best-effort CancelTask of members no longer awaited, all at once and off the caller's path:
++        each on its own daemon thread in this profile's scope, ending when its RPC does."""
++        for rec in recs:
++            self._run_thread(lambda rec=rec: self._cancel_member(rec), "a2a-cancel")
++
+     def _cancel_member(self, rec: dict) -> None:
+         """Best-effort CancelTask of a member no longer awaited."""
+         from . import tools
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 68f799d4d5..8dbfdd86a7 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -10,6 +10,7 @@ import http.client
+ import json
+ import os
+ import logging
++import threading
+ import urllib.error
+ import urllib.request
+ import uuid
+@@ -697,15 +698,59 @@ def _match_peers_by_capability(capability: str) -> list[tuple[str, dict]]:
+             if capability in (entry.get("capabilities", []) or []) or capability == "*"]
+ 
+ 
++class _FanoutGate:
++    """The late-reply gate of one blocking fan-out: closed once the tool has its answer (mode first:
++    the first success), after which a peer's reply is discarded instead of recorded."""
++
++    def __init__(self) -> None:
++        self.lock = threading.Lock()
++        self.closed = False
++
++
++_FANOUT_GATE: contextvars.ContextVar[Optional[_FanoutGate]] = contextvars.ContextVar("a2a_fanout_gate", default=None)
++LATE_REPLY = "Error: the reply arrived after the fan-out had answered; discarded."
++
++
+ def _call_peer_sync(agent_name: str, peer_entry: dict, message: str, context_id: str = "") -> tuple[str, str]:
+-    """Call a single peer synchronously -> (agent_name, reply_text)."""
++    """Call a single peer synchronously -> (agent_name, reply_text). Under a closed fan-out gate (this
++    context's) the reply is discarded: only the request and outcome audit lines remain, and a task the
++    peer left open is sent CancelTask."""
+     try:
+-        reply, _ctx, _state = _send_task(agent_name, _peer_from_entry(peer_entry), message, context_id)
+-        return (agent_name, reply or "(no reply)")
++        peer = _peer_from_entry(peer_entry, tenant=str(peer_entry.get("tenant") or ""))
++        payload, ctx, rpc_url, rpc_id, tenant = _post_send_message(agent_name, peer, message, context_id)
++        gate = _FANOUT_GATE.get()
++        with gate.lock if gate else contextlib.nullcontext():
++            if not (gate and gate.closed):
++                reply, _ctx, _state = _record_reply(payload, ctx, rpc_id)
++                return (agent_name, reply or "(no reply)")
++        _cancel_late_task(agent_name, payload, rpc_url, tenant)
++        return (agent_name, LATE_REPLY)
+     except Exception as e:
+         return (agent_name, f"Error: {e}")
+ 
+ 
++def _cancel_late_task(agent_name: str, payload: Any, rpc_url: str, tenant: str) -> None:
++    """Best-effort CancelTask of the task of a discarded fan-out reply, when the peer left it open."""
++    from . import follower as _follower
++    task = payload if isinstance(payload, dict) else {}
++    status = task.get("status")
++    state = _follower._norm_state(status.get("state")) if isinstance(status, dict) else ""
++    task_id = str(task.get("id") or "")
++    if not state or state in protocol.TERMINAL_STATES or not _usable_task_id(task_id):
++        return
++    try:
++        _task_rpc("CancelTask", {"peer": agent_name, "rpc_url": rpc_url, "task_id": task_id, "tenant": tenant,
++                                 "pending": False})
++    except (OSError, ValueError, http.client.HTTPException):
++        logger.debug("A2A: CancelTask of discarded fan-out task %s at %s failed", task_id, rpc_url, exc_info=True)
++
++
++def _gated_call(gate: _FanoutGate, *args: Any) -> tuple[str, str]:
++    """``_call_peer_sync(*args)`` under ``gate``; run in the call's own copy of the caller's context."""
++    _FANOUT_GATE.set(gate)
++    return _call_peer_sync(*args)
++
++
+ def a2a_orchestrate(args: dict, **_: Any) -> str:
+     """Fan-out a task to peers matching a capability. Modes: ``all``, ``first`` (first successful),
+     ``best`` (longest successful — coarse; use ``all`` to judge yourself). Async (``wait`` false, or
+@@ -734,21 +779,27 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
+ 
+ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id: str,
+                           matches: list[tuple[str, dict]]) -> str:
++    """Mode first returns at the first success without waiting for the calls still running: their
++    replies are discarded (``_call_peer_sync``) and each thread ends when its HTTP call does."""
+     results: list[tuple[str, str]] = []
+-    with ThreadPoolExecutor(max_workers=min(len(matches), _ORCHESTRATE_MAX_WORKERS)) as pool:
+-        futures = {pool.submit(contextvars.copy_context().run, _call_peer_sync, name, entry, message, context_id): name
++    gate = _FanoutGate()
++    pool = ThreadPoolExecutor(max_workers=min(len(matches), _ORCHESTRATE_MAX_WORKERS), thread_name_prefix="a2a-fanout")
++    try:
++        futures = {pool.submit(contextvars.copy_context().run, _gated_call, gate, name, entry, message, context_id): name
+                    for name, entry in matches}  # each call keeps this call's profile and session scope
+         for fut in as_completed(futures):
+             name = futures[fut]
+             try:
+                 results.append(fut.result())
+                 if mode == "first" and not results[-1][1].startswith("Error:"):
+-                    for f in futures:  # good reply; cancel peers that haven't started
+-                        f.cancel()
+                     break
+             except Exception as e:  # tool boundary: the model gets the error text
+                 logger.debug("A2A: fan-out call to %s failed", name, exc_info=True)
+                 results.append((name, f"Error: {e}"))
++    finally:
++        with gate.lock:  # a reply recording now finishes first; none is recorded after this
++            gate.closed = True
++        pool.shutdown(wait=False, cancel_futures=True)  # calls not started never start
+     results.sort(key=lambda r: r[0])  # deterministic output
+     successes = [(name, reply) for name, reply in results if not reply.startswith("Error:")]
+     if mode in ("best", "first"):
+@@ -809,9 +860,7 @@ def _start_fanout(fol: Any, caller: dict, group: dict, matches: list[tuple[str,
+     except (OSError, ValueError) as e:
+         logger.warning("A2A: could not write the pending records of fan-out group %s", group["id"], exc_info=True)
+         kept = {m["peer"] for m in group["members"] if m.get("task_id")}
+-        for rec in records:
+-            if rec["peer"] in kept:
+-                fol._cancel_member(rec)
++        fol.cancel_members([rec for rec in records if rec["peer"] in kept])
+         return "\n".join([f"Error: fan-out '{group['capability']}' was not started: its pending records could not "
+                           f"be written ({e}). Every peer that accepted the task was sent CancelTask; no result will "
+                           f"arrive.", *_fanout_lines(group, lines)])
+@@ -877,8 +926,7 @@ def _fanout_inline(fol: Any, group: dict, cancel: list[dict]) -> str:
+     """The combined result of a fan-out complete at send time; the members in ``cancel`` (still working
+     in mode first) are sent CancelTask and no group is followed."""
+     from . import follower as _follower
+-    for rec in cancel:
+-        fol._cancel_member(rec)
++    fol.cancel_members(cancel)
+     tail = ("(A peer answered at once in mode first; the peers still working on it were sent CancelTask, so no "
+             "async result will follow.)" if cancel else "(No peer is still working on it, so no async result "
+                                                           "will follow.)")
+diff --git a/tests/plugins/test_a2a_fanout_no_wait.py b/tests/plugins/test_a2a_fanout_no_wait.py
+new file mode 100644
+index 0000000000..e37d871662
+--- /dev/null
++++ b/tests/plugins/test_a2a_fanout_no_wait.py
+@@ -0,0 +1,248 @@
++"""Fan-out without waiting on the slow: a blocking ``a2a_orchestrate`` in mode first returns at the first
++success while the other calls still run, and discards their late replies; the CancelTasks of a group go
++out at once, off the tool's and the follower's path; the blocking fan-out sends the peer's ``tenant``."""
++
++from __future__ import annotations
++
++import contextvars
++import json
++import logging
++import threading
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++import pytest
++
++from plugins.platforms.a2a import protocol, tools
++from tests.plugins.test_a2a_async_client import FakeCtx, _home, _in_home, _start
++from tests.plugins.test_a2a_orchestrate_async import GroupPeer, _config, _orch
++from tests.waiting import wait_until
++
++pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
++
++
++class BlockingPeer:
++    """Loopback JSON-RPC peer answering a blocking SendMessage with ``reply`` in ``state``, after
++    ``release`` is set when it has one (a slow peer); CancelTask is recorded."""
++
++    def __init__(self, name: str, reply: str, *, slow: bool = False, state: str = protocol.STATE_COMPLETED):
++        self.name, self.reply, self.state = name, reply, state
++        self.release = threading.Event() if slow else None
++        self.sends: list[dict] = []
++        self.answered = threading.Event()
++        self.cancels: list[str] = []
++        peer = self
++
++        class Handler(BaseHTTPRequestHandler):
++            def log_message(self, *a):
++                pass
++
++            def do_GET(self):
++                self.send_response(404)
++                self.end_headers()
++
++            def do_POST(self):
++                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
++                method, params, rid = body["method"], body.get("params") or {}, body["id"]
++                if method == "SendMessage":
++                    peer.sends.append(params)
++                    if peer.release is not None:
++                        peer.release.wait(10)  # the slow peer: answers when the test lets it
++                    task = protocol.build_task(f"task-{peer.name}", f"ctx-{peer.name}", peer.state, peer.reply)
++                    payload = protocol.jsonrpc_result(rid, protocol.send_message_response(task))
++                elif method == "CancelTask":
++                    peer.cancels.append(params.get("id"))
++                    payload = protocol.jsonrpc_result(rid, protocol.build_task(params.get("id"), "", protocol.STATE_CANCELED, ""))
++                else:
++                    payload = protocol.jsonrpc_error(rid, -32601, "no")
++                data = json.dumps(payload).encode()
++                self.send_response(200)
++                self.send_header("Content-Type", "application/json")
++                self.send_header("Content-Length", str(len(data)))
++                self.end_headers()
++                self.wfile.write(data)
++                if method == "SendMessage":
++                    peer.answered.set()
++
++        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++        self.server.daemon_threads = True
++        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/"
++        threading.Thread(target=self.server.serve_forever, daemon=True).start()
++
++    def close(self):
++        if self.release is not None:
++            self.release.set()
++        self.server.shutdown()
++        self.server.server_close()
++
++
++@pytest.fixture
++def fast_and_slow(monkeypatch, request):
++    """A fast and a slow blocking peer for capability ``research``; the slow one's reply state is the
++    test's param (default completed). Yields (fast, slow, persisted texts, finished calls)."""
++    state = getattr(request, "param", protocol.STATE_COMPLETED)
++    fast, slow = BlockingPeer("fast", "FAST REPLY"), BlockingPeer("slow", "SLOW REPLY", slow=True, state=state)
++    cfg = {"a2a_agents": {p.name: {"url": p.url, "capabilities": ["research"]} for p in (fast, slow)}}
++    monkeypatch.setattr(tools, "_load_config", lambda: cfg)
++    persisted: list[str] = []
++    persist = protocol.persist_message
++    monkeypatch.setattr(protocol, "persist_message", lambda ctx, role, text, *a, **k: (
++        persisted.append(text), persist(ctx, role, text, *a, **k))[1])
++    finished: dict[str, str] = {}
++    call = tools._call_peer_sync
++
++    def recording_call(name, *args):
++        finished[name] = call(name, *args)[1]
++        return name, finished[name]
++    monkeypatch.setattr(tools, "_call_peer_sync", recording_call)
++    yield fast, slow, persisted, finished
++    fast.close()
++    slow.close()
++
++
++@pytest.fixture
++def peers():
++    """``GroupPeer`` makers, as in test_a2a_orchestrate_async."""
++    made: list[GroupPeer] = []
++
++    def make(*names: str) -> list[GroupPeer]:
++        made.extend(GroupPeer(name) for name in names)
++        return made[-len(names):]
++    yield make
++    for p in made:
++        p.close()
++
++
++def _in_thread(fn) -> list:
++    """Run ``fn`` on a thread in a copy of this context; the list gets its return value."""
++    out: list = []
++    scope = contextvars.copy_context()
++    threading.Thread(target=lambda: out.append(scope.run(fn)), daemon=True).start()
++    return out
++
++
++def _orchestrate_first() -> list:
++    return _in_thread(lambda: tools.a2a_orchestrate({"capability": "research", "message": "go", "mode": "first"}))
++
++
++def _fanout_threads() -> list[threading.Thread]:
++    return [t for t in threading.enumerate() if t.name.startswith("a2a-fanout")]
++
++
++# ── G1: mode first returns at the first success ─────────────────────────────
++
++def test_blocking_first_returns_at_the_first_success_and_discards_the_late_reply(fast_and_slow):
++    _fast, slow, persisted, finished = fast_and_slow
++    out = _orchestrate_first()
++    try:
++        wait_until(lambda: out, timeout=5, what="the tool's return while the slow peer still works")
++        wait_until(lambda: slow.sends, what="the slow peer's call in flight")
++        assert not slow.answered.is_set()
++    finally:
++        slow.release.set()
++    assert out == ["[first: fast]\nFAST REPLY"]
++    wait_until(lambda: "slow" in finished, what="the slow peer's call to return")
++    assert finished["slow"] == tools.LATE_REPLY
++    wait_until(lambda: not _fanout_threads(), what="the fan-out's worker threads to end")
++    assert "FAST REPLY" in persisted and "SLOW REPLY" not in persisted
++    assert not slow.cancels  # its task completed: nothing to cancel
++    audit = [json.loads(line) for line in (_home() / "a2a_audit.jsonl").read_text(encoding="utf-8").splitlines()]
++    assert sorted(r["event"] for r in audit if r["peer"] == "slow") == ["outcome", "request"]
++
++
++@pytest.mark.parametrize("fast_and_slow", [protocol.STATE_WORKING], indirect=True)
++def test_blocking_first_cancels_a_task_the_late_reply_left_open(fast_and_slow):
++    _fast, slow, persisted, finished = fast_and_slow
++    out = _orchestrate_first()
++    try:
++        wait_until(lambda: out, timeout=5, what="the tool's return while the slow peer still works")
++    finally:
++        slow.release.set()
++    assert out == ["[first: fast]\nFAST REPLY"]
++    wait_until(lambda: slow.cancels == ["task-slow"], what="CancelTask of the slow peer's open task")
++    wait_until(lambda: "slow" in finished, what="the slow peer's call to return")
++    assert finished["slow"] == tools.LATE_REPLY and "SLOW REPLY" not in persisted
++
++
++def test_blocking_all_still_waits_for_every_peer(fast_and_slow):
++    fast, slow, persisted, _finished = fast_and_slow
++    out = _in_thread(lambda: tools.a2a_orchestrate({"capability": "research", "message": "go"}))
++    wait_until(lambda: fast.answered.is_set() and slow.sends, what="both calls sent, the fast one answered")
++    assert not out
++    slow.release.set()
++    wait_until(lambda: out, what="the tool's return")
++    assert "FAST REPLY" in out[0] and "SLOW REPLY" in out[0] and "SLOW REPLY" in persisted
++
++
++# ── G2: the CancelTasks of a group are concurrent and off the caller's path ──
++
++def _blocking_cancels(monkeypatch) -> tuple[list[tuple[str, str]], threading.Event]:
++    """``tools._task_rpc`` whose CancelTask blocks until the event is set and fails for task-d; the list
++    gets (task id, profile home) of each CancelTask as it starts. Other methods go through."""
++    from hermes_constants import get_hermes_home
++    started: list[tuple[str, str]] = []
++    release = threading.Event()
++    rpc = tools._task_rpc
++
++    def task_rpc(method, target, *a, **k):
++        if method != "CancelTask":
++            return rpc(method, target, *a, **k)
++        started.append((target["task_id"], str(get_hermes_home())))
++        release.wait(10)
++        if target["task_id"] == "task-d":
++            raise OSError("peer d is down")
++        return {}
++    monkeypatch.setattr(tools, "_task_rpc", task_rpc)
++    return started, release
++
++
++def test_cancels_at_send_time_go_out_together_and_do_not_hold_the_tool(monkeypatch, peers, tmp_path, caplog):
++    caplog.set_level(logging.DEBUG, logger="plugins.platforms.a2a.follower")
++    a, b, c, d = peers("a", "b", "c", "d")
++    a.answer_at_once = True
++    _config(monkeypatch, [a, b, c, d])
++    beta = tmp_path / "profile-beta"
++    beta.mkdir()
++    _start(FakeCtx(), home=beta)
++    started, release = _blocking_cancels(monkeypatch)
++    out = _in_thread(lambda: _in_home(beta, lambda: _orch({"mode": "first"})))
++    try:
++        wait_until(lambda: out and len(started) == 3, timeout=5,
++                   what="the tool's return with every CancelTask under way at once")
++    finally:
++        release.set()
++    assert "Selected reply of peer a" in out[0] and "were sent CancelTask" in out[0]
++    assert sorted(started) == [(f"task-{n}", str(beta)) for n in "bcd"]  # each in the caller's profile
++    wait_until(lambda: any("CancelTask of fan-out member task-d" in r.getMessage() and r.exc_info
++                           for r in caplog.records), what="the failed CancelTask logged with its traceback")
++
++
++def test_cancels_after_delivery_go_out_together_and_do_not_hold_it(monkeypatch, peers):
++    a, b, c = peers("a", "b", "c")
++    _config(monkeypatch, [a, b, c])
++    ctx = FakeCtx()
++    fol = _start(ctx, poll_interval=3600)  # no tick loop: the member's own follow thread delivers
++    started, release = _blocking_cancels(monkeypatch)
++    delivered: list[bool] = []
++    deliver = fol._deliver_group
++    monkeypatch.setattr(fol, "_deliver_group", lambda rec: delivered.append(deliver(rec)) or delivered[-1])
++    _orch({"mode": "first"})
++    a.state = protocol.STATE_COMPLETED
++    try:
++        wait_until(lambda: True in delivered and len(started) == 2, timeout=5,
++                   what="the delivery done with both CancelTasks under way at once")
++    finally:
++        release.set()
++    assert sorted(t for t, _home_ in started) == ["task-b", "task-c"] and len(ctx.calls) == 1
++    assert "Selected reply of peer a" in ctx.calls[0]["content"]
++
++
++# ── G3: the blocking fan-out sends the configured tenant ────────────────────
++
++def test_blocking_fanout_sends_the_peers_tenant(monkeypatch, peers):
++    a, b = peers("a", "b")
++    cfg = {"a2a_agents": {"a": {"url": a.url, "capabilities": ["research"], "tenant": "acme"},
++                          "b": {"url": b.url, "capabilities": ["research"]}}}
++    monkeypatch.setattr(tools, "_load_config", lambda: cfg)
++    out = tools.a2a_orchestrate({"capability": "research", "message": "go"})
++    assert "REPLY OF A" in out and "REPLY OF B" in out
++    assert a.sends[-1]["tenant"] == "acme" and "tenant" not in b.sends[-1]
+diff --git a/tests/plugins/test_a2a_orchestrate_async.py b/tests/plugins/test_a2a_orchestrate_async.py
+index 6a6d17b131..2d9394070c 100644
+--- a/tests/plugins/test_a2a_orchestrate_async.py
++++ b/tests/plugins/test_a2a_orchestrate_async.py
+@@ -147,6 +147,11 @@ def _files(suffix: str = ".json") -> list[dict]:
+     return recs
+ 
+ 
++def _cancels_landed() -> None:
++    """Every CancelTask under way (``ResultFollower.cancel_members`` threads) has returned."""
++    wait_until(lambda: not any(t.name == "a2a-cancel" for t in threading.enumerate()), what="the CancelTasks to land")
++
++
+ def _result_kept(peer: GroupPeer) -> bool:
+     return any(r["task_id"] == peer.task_id and isinstance(r.get("result"), dict) for r in _files())
+ 
+@@ -225,6 +230,7 @@ def test_first_mode_delivers_at_first_success_and_cancels_the_rest(monkeypatch,
+     a.state = protocol.STATE_COMPLETED
+     wait_until(lambda: ctx.calls, what="the combined injection")
+     wait_until(lambda: c.cancels == ["task-c"], what="CancelTask of the member still running")
++    _cancels_landed()
+     assert not a.cancels and not b.cancels
+     c.state = protocol.STATE_COMPLETED  # a later result of a cancelled member
+     c.reply = "LATE REPLY OF C"
+@@ -250,6 +256,7 @@ def test_first_mode_all_failing_is_one_message_with_each_error(monkeypatch, peer
+     text = ctx.calls[0]["content"]
+     assert "All peers failed; no peer completed successfully" in text
+     assert "state=failed ---\n" in text and "REPLY OF A" in text and "REPLY OF B" in text
++    _cancels_landed()
+     assert not a.cancels and not b.cancels
+ 
+ 
+@@ -441,6 +448,7 @@ def test_fanout_whose_peer_reuses_a_pending_task_id_refuses_that_member(monkeypa
+     again = _orch({})  # every member reused: nothing to follow, the combined result at once
+     assert again.startswith("[A2A result] group=g-") and "no async result will follow" in again
+     assert again.count("state=failed (not sent)") == 3 and len(_files()) == 3
++    _cancels_landed()
+     assert not a.cancels and not b.cancels and not c.cancels  # the ids belong to the older tasks
+     a.state = b.state = c.state = protocol.STATE_COMPLETED
+     wait_until(lambda: len(ctx.calls) == 2, what="both combined injections")
+@@ -476,7 +484,7 @@ def test_fanout_whose_records_cannot_be_written_cancels_every_accepted_task(monk
+     assert out.startswith("Error: fan-out 'research' was not started: its pending records could not be written "
+                           "(disk full).")
+     assert "  - a: task task-a accepted (working)" in out and "  - b: task task-b accepted (working)" in out
+-    assert a.cancels == ["task-a"] and b.cancels == ["task-b"]
++    wait_until(lambda: a.cancels == ["task-a"] and b.cancels == ["task-b"], what="CancelTask of each accepted task")
+     assert not _files() and not fol._records
+     a.state = b.state = protocol.STATE_COMPLETED
+     fol.tick()
+@@ -493,7 +501,8 @@ def test_first_mode_with_a_peer_answering_at_once_returns_it_and_cancels_the_res
+     assert out.startswith("[A2A result] group=g-") and "Selected reply of peer a: the first peer" in out
+     assert "\nREPLY OF A\n" + END in out and "were sent CancelTask, so no async result will follow" in out
+     assert "--- peer=b task=task-b state=not awaited (cancelled: mode first stops at the first success) ---" in out
+-    assert b.cancels == ["task-b"] and not a.cancels and not _files() and not ctx.calls
++    wait_until(lambda: b.cancels == ["task-b"], what="CancelTask of the member still working")
++    assert not a.cancels and not _files() and not ctx.calls
+ 
+ 
+ def test_combined_message_caps_each_members_text(monkeypatch, peers):
+@@ -562,11 +571,14 @@ def test_first_mode_cancels_only_after_the_injection_is_accepted_and_the_tick_re
+     _orch({"mode": "first"})
+     b.state = protocol.STATE_COMPLETED
+     wait_until(lambda: ctx.calls, what="the first (refused) combined injection")
++    _cancels_landed()
+     assert not a.cancels
+     fol.tick()
++    _cancels_landed()
+     assert len(ctx.calls) == 2 and not a.cancels
+     fol.tick()
+-    assert len(ctx.calls) == 3 and a.cancels == ["task-a"]
++    assert len(ctx.calls) == 3
++    wait_until(lambda: a.cancels == ["task-a"], what="CancelTask once an injection is accepted")
+     assert "Selected reply of peer b" in ctx.calls[2]["content"]
+ 
+ 
+@@ -644,6 +656,7 @@ def test_first_mode_never_cancels_a_task_still_pending_for_an_earlier_call(monke
+     out = _orch({"mode": "first"})  # a answers at once; b returns task-b, still pending for the earlier call
+     assert "Selected reply of peer a" in out and "--- peer=b state=failed (not sent) ---" in out
+     assert "(Not sent to b: peer returned a task id that is still pending" in out and "not awaited" not in out
++    _cancels_landed()
+     assert not b.cancels
+     b.state = protocol.STATE_COMPLETED
+     wait_until(lambda: ctx.calls, what="the earlier call's result")
+@@ -777,7 +790,8 @@ def test_record_that_cannot_be_removed_after_a_failed_fanout_write_is_never_foll
+     monkeypatch.setattr(Path, "unlink", unlink_stuck)
+     assert _orch({}).startswith("Error: fan-out 'research' was not started")
+     stuck.clear()
+-    assert not _files() and a.cancels == ["task-a"]
++    assert not _files()
++    wait_until(lambda: a.cancels == ["task-a"], what="CancelTask of the accepted task")
+     follower.stop_follower(fol)
+     a.state = protocol.STATE_COMPLETED
+     restarted = _start(ctx, poll_interval=3600)
+-- 
+2.47.3
+

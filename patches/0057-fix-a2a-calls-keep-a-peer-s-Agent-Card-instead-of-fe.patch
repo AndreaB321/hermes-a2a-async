@@ -1,0 +1,395 @@
+From 8b51049cc0ee38d26c85f332aa2ea0d70048fa2c Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:26:56 +0000
+Subject: [PATCH 57/69] fix(a2a): calls keep a peer's Agent Card instead of
+ fetching it before every send
+
+_peer_endpoint fetched the card (one or two GETs, up to 30 s) before every
+SendMessage, so an unreachable peer cost the card timeout and then the call's own.
+Cards now live in a per-module cache keyed by (base URL, auth header value): 300 s
+for a fetched card, 30 s for a failed fetch, at most 64 entries, oldest evicted,
+lock-guarded. verify_peer_card still runs on every call against the kept card and
+an expired card is never served, so a required signature is not met by a stale
+success. a2a_discover always fetches fresh and replaces the entry. A send that
+cannot connect to the card's RPC URL, or gets 404/410 from it, drops that peer's
+fetched card. A plain module global: a plugin reload dropping it costs one fetch.
+The plugin tests clear the cache around each test (autouse fixture).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/README.md      |   4 +-
+ plugins/platforms/a2a/tools.py       |  84 +++++++++++--
+ tests/plugins/conftest.py            |  21 +++-
+ tests/plugins/test_a2a_card_cache.py | 173 +++++++++++++++++++++++++++
+ 4 files changed, 271 insertions(+), 11 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_card_cache.py
+
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 1cedcd964b..5c2c502c95 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -302,7 +302,9 @@ tool-progress lines and plugin or system messages never become progress.
+   `a2a_discover` / `a2a_call`, so a card forged under a legitimate `kid` can no
+   longer steer a call. Inert until configured. An attacker who controls the
+   card can instead drop its signature, so set `A2A_REQUIRE_CARD_SIGNATURE` to
+-  also reject unsigned or unfetchable peer cards.
++  also reject unsigned or unfetchable peer cards. Calls keep a fetched card for
++  5 minutes (a failed fetch for 30 s) per peer URL and token, and check its
++  signature again on every call; `a2a_discover` always fetches it fresh.
+ - Push callbacks are SSRF-guarded and HMAC-SHA256 signed (`X-A2A-Signature`).
+ - Every exchange is logged to `~/.hermes/a2a_audit.jsonl`.
+   Each line has `ts`, `direction`, `peer`, `task_id` and `summary`, plus, when known: `event`
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 8cbb2d4a66..3dcbb3bdf8 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -11,11 +11,13 @@ import json
+ import os
+ import logging
+ import threading
++import time
+ import urllib.error
+ import urllib.request
+ import uuid
++from collections import OrderedDict
+ from concurrent.futures import ThreadPoolExecutor, as_completed
+-from typing import Any, Optional
++from typing import Any, Callable, Optional
+ 
+ from gateway.platforms._shared import coerce_port as _coerce_int, get_scoped_secret as _get_scoped_secret
+ 
+@@ -82,6 +84,60 @@ def _fetch_card(base_url: str, headers: dict, timeout: int) -> dict:
+     return _http_get_json(base + "/.well-known/agent.json", headers, timeout)
+ 
+ 
++class _CardCache:
++    """The Agent Cards this module's calls used, per (base URL, auth header value): a fetched card for
++    300 s, a failed fetch (None) for 30 s, so an unreachable peer does not cost a card timeout on every
++    call; at most 64 entries, the oldest evicted. It only saves the GET: the caller still verifies the
++    card's signature on every use. A plain module global, not ``process_state``: each profile's copy of
++    this module has its own, and one a plugin reload drops costs a single fetch per peer (and is the way
++    to make every card be read again)."""
++
++    TTL_FETCHED, TTL_FAILED, MAX_ENTRIES = 300.0, 30.0, 64
++
++    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
++        self.clock = clock
++        self._lock = threading.Lock()
++        self._entries: OrderedDict[tuple[str, str], tuple[float, Optional[dict]]] = OrderedDict()
++
++    def get(self, key: tuple[str, str]) -> tuple[bool, Optional[dict]]:
++        """(found and not expired, card or None for a failed fetch)."""
++        with self._lock:
++            expires, card = self._entries.get(key, (0.0, None))
++            return expires > self.clock(), card
++
++    def put(self, key: tuple[str, str], card: Optional[dict]) -> None:
++        with self._lock:
++            self._entries.pop(key, None)
++            self._entries[key] = (self.clock() + (self.TTL_FETCHED if card is not None else self.TTL_FAILED), card)
++            while len(self._entries) > self.MAX_ENTRIES:
++                self._entries.popitem(last=False)
++
++    def drop_fetched(self, key: tuple[str, str]) -> None:
++        """Forget the fetched card of ``key``; a failed fetch stays (its peer is still unreachable)."""
++        with self._lock:
++            if self._entries.get(key, (0.0, None))[1] is not None:
++                del self._entries[key]
++
++    def clear(self) -> None:
++        with self._lock:
++            self._entries.clear()
++
++
++_CARD_CACHE = _CardCache()
++
++
++def _card_key(base_url: str, headers: dict) -> tuple[str, str]:
++    return base_url.rstrip("/"), str(headers.get("Authorization") or "")
++
++
++def _endpoint_gone(e: BaseException) -> bool:
++    """Whether a failed POST says the RPC URL taken from the card may be stale: no connection to it, or
++    HTTP 404 / 410 from it."""
++    if isinstance(e, urllib.error.HTTPError):
++        return e.code in (404, 410)
++    return isinstance(e, (urllib.error.URLError, ConnectionError))
++
++
+ def _select_jsonrpc_interface(card: Optional[dict]) -> Optional[dict]:
+     if isinstance(card, dict):
+         for iface in card.get("supportedInterfaces", []) or []:
+@@ -143,6 +199,8 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+             raise ValueError(f"Peer '{agent_label}' returned an error: {resp['error'].get('message', resp['error'])}")
+         payload = protocol.unwrap_send_message_response(resp.get("result", {}))
+     except BaseException as e:  # the send was refused or never arrived: the staged copies would only linger
++        if _endpoint_gone(e):  # the next call reads the card again
++            _CARD_CACHE.drop_fetched(_card_key(peer.get("url", ""), headers))
+         _audit_outcome(agent_label, rpc_body["id"], mode, ctx, error=str(e))
+         exchange.remove_staged(staged, ctx)
+         raise
+@@ -205,13 +263,19 @@ def _outcome_verdict(text: str) -> dict[str, str]:
+ 
+ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
+     """(rpc_url, tenant) of a peer from its Agent Card, fetched best-effort (the base URL when it is
+-    unreachable). Raises ValueError when the card fails a required signature check."""
++    unreachable) and kept in ``_CARD_CACHE``. Raises ValueError when the card fails a required
++    signature check, which runs on every call, on a kept card too."""
+     base_url = peer.get("url", "")
+-    try:
+-        card = _fetch_card(base_url, _auth_header(peer.get("auth", {}) or {}),
+-                           min(int(peer.get("timeout", _DEFAULT_TIMEOUT)), 30))
+-    except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
+-        card = None
++    headers = _auth_header(peer.get("auth", {}) or {})
++    key = _card_key(base_url, headers)
++    found, card = _CARD_CACHE.get(key)
++    if not found:
++        try:
++            fetched = _fetch_card(base_url, headers, min(int(peer.get("timeout", _DEFAULT_TIMEOUT)), 30))
++        except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
++            fetched = None
++        card = fetched if isinstance(fetched, dict) else None
++        _CARD_CACHE.put(key, card)
+     # A required signature must also block calls when fetching the Agent Card fails:
+     # the configured base URL is not an authenticated fallback.
+     trusted, reason = security.verify_peer_card(card)
+@@ -265,16 +329,20 @@ _AUTH_ERR = "Error: peer '{agent}' rejected auth (HTTP {code}). Check the config
+ _HTTP_CALL_ERRORS = {401: _AUTH_ERR, 403: _AUTH_ERR, 429: "Error: peer '{agent}' rate limited us (HTTP 429). Retry later."}
+ 
+ def a2a_discover(args: dict, **_: Any) -> str:
+-    """Fetch and summarize the Agent Card at ``url``."""
++    """Fetch and summarize the Agent Card at ``url``; always a fresh fetch, which also replaces the card
++    kept for calls to ``url`` without auth."""
+     url = str(args.get("url") or "").strip()
+     if not url:
+         return "Error: 'url' is required (e.g. http://localhost:9999)."
+     try:
+         card = _fetch_card(url, {}, _DEFAULT_TIMEOUT)
+     except urllib.error.HTTPError as e:
++        _CARD_CACHE.put(_card_key(url, {}), None)
+         return f"Error: discovery failed — HTTP {e.code} from {url}."
+     except Exception as e:
++        _CARD_CACHE.put(_card_key(url, {}), None)
+         return f"Error: could not reach {url} — {e}."
++    _CARD_CACHE.put(_card_key(url, {}), card if isinstance(card, dict) else None)
+     trusted, reason = security.verify_peer_card(card)
+     if not trusted:
+         return f"Error: refusing the Agent Card at {url} — {reason}. Its endpoints and skills are not shown."
+diff --git a/tests/plugins/conftest.py b/tests/plugins/conftest.py
+index 9be8312b7b..504d890a59 100644
+--- a/tests/plugins/conftest.py
++++ b/tests/plugins/conftest.py
+@@ -1,11 +1,28 @@
+-"""Fixtures shared by the A2A plugin tests (``test_a2a_*.py``). Nothing here is autouse: a module opts
+-in with ``pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")`` or by naming a fixture."""
++"""Fixtures shared by the A2A plugin tests (``test_a2a_*.py``). Only ``_a2a_card_cache_isolation`` is
++autouse; for the others a module opts in with ``pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")``
++or by naming a fixture."""
+ 
+ from __future__ import annotations
+ 
++import sys
++
+ import pytest
+ 
+ 
++@pytest.fixture(autouse=True)
++def _a2a_card_cache_isolation():
++    """The A2A tools keep fetched Agent Cards per base URL for minutes: a card one test served (or
++    failed to serve) must not answer for the same URL, or a reused loopback port, in the next. A no-op
++    for a test that never imported the tools."""
++    tools = sys.modules.get("plugins.platforms.a2a.tools")
++    if tools is not None:
++        tools._CARD_CACHE.clear()
++    yield
++    tools = sys.modules.get("plugins.platforms.a2a.tools")
++    if tools is not None:
++        tools._CARD_CACHE.clear()
++
++
+ @pytest.fixture
+ def a2a_follower_cleanup(monkeypatch):
+     """No A2A token or host env from the runner; every async result follower a test started is
+diff --git a/tests/plugins/test_a2a_card_cache.py b/tests/plugins/test_a2a_card_cache.py
+new file mode 100644
+index 0000000000..058d0a95c9
+--- /dev/null
++++ b/tests/plugins/test_a2a_card_cache.py
+@@ -0,0 +1,173 @@
++"""The Agent Card cache of the A2A client tools: one GET per peer (base URL and auth) for 300 s, a failed
++fetch kept 30 s, the signature still checked on every call and never satisfied by an expired card,
++``a2a_discover`` always fresh, and a send that finds the card's RPC URL gone reads the card again."""
++
++from __future__ import annotations
++
++import urllib.error
++
++import pytest
++
++from plugins.platforms.a2a import protocol, tools
++from tests.plugins.test_a2a_card_signature import CARD, _keypair, _sign, _trust_env
++
++BASE = "https://peer.example"
++RPC = "https://peer.example/rpc"
++
++
++class Clock:
++    def __init__(self) -> None:
++        self.now = 1000.0
++
++    def __call__(self) -> float:
++        return self.now
++
++
++@pytest.fixture
++def clock(monkeypatch) -> Clock:
++    c = Clock()
++    monkeypatch.setattr(tools, "_CARD_CACHE", tools._CardCache(clock=c))
++    return c
++
++
++class Wire:
++    """Stubbed HTTP: each card GET is counted (``card`` answers it, ``get_error`` fails it); each
++    SendMessage POST is recorded (``post_error`` fails it)."""
++
++    def __init__(self, monkeypatch) -> None:
++        self.gets: list[tuple[str, str]] = []
++        self.posts: list[str] = []
++        self.card: dict = dict(CARD)
++        self.get_error: Exception | None = None
++        self.post_error: Exception | None = None
++        monkeypatch.setattr(tools, "_http_get_json", self.get)
++        monkeypatch.setattr(tools, "_http_post_json", self.post)
++
++    def get(self, url, headers, timeout):
++        self.gets.append((url, headers.get("Authorization", "")))
++        if self.get_error is not None:
++            raise self.get_error
++        return self.card
++
++    def post(self, url, body, headers, timeout):
++        self.posts.append(url)
++        if self.post_error is not None:
++            raise self.post_error
++        return {"jsonrpc": "2.0", "id": body["id"],
++                "result": protocol.build_task("task-1", "ctx-1", protocol.STATE_COMPLETED, "ok")}
++
++
++@pytest.fixture
++def wire(monkeypatch) -> Wire:
++    return Wire(monkeypatch)
++
++
++def _send(token: str = "tok") -> str:
++    auth = {"type": "bearer", "token": token} if token else {}
++    return tools._send_task("peer", {"url": BASE + "/", "auth": auth, "timeout": 5}, "hello", "")[0]
++
++
++def test_calls_within_the_ttl_fetch_the_card_once_per_peer_and_auth(clock, wire):
++    for _ in range(3):
++        assert _send() == "ok"
++    assert len(wire.gets) == 1 and wire.posts == [RPC] * 3
++    clock.now += tools._CardCache.TTL_FETCHED - 1
++    _send()
++    assert len(wire.gets) == 1
++    _send(token="other")  # another auth header value is another entry
++    assert [auth for _url, auth in wire.gets] == ["Bearer tok", "Bearer other"]
++
++
++def test_an_expired_card_is_fetched_again(clock, wire):
++    _send()
++    clock.now += tools._CardCache.TTL_FETCHED + 1
++    wire.card = {**CARD, "supportedInterfaces": [{"url": BASE + "/v2", "protocolBinding": "JSONRPC"}]}
++    _send()
++    assert len(wire.gets) == 2 and wire.posts == [RPC, BASE + "/v2"]
++
++
++def test_a_failed_fetch_is_kept_for_30_seconds(clock, wire):
++    wire.get_error = urllib.error.URLError("connection refused")
++    wire.post_error = urllib.error.URLError("connection refused")  # the base URL is down too
++    for _ in range(3):
++        with pytest.raises(urllib.error.URLError):
++            _send()
++    assert len(wire.gets) == 1 and wire.posts == [BASE] * 3  # the failure stays: no GET per call
++    clock.now += tools._CardCache.TTL_FAILED + 1
++    wire.get_error = wire.post_error = None
++    assert _send() == "ok"
++    assert len(wire.gets) == 2 and wire.posts[-1] == RPC
++
++
++def test_the_signature_is_checked_on_every_call_against_the_kept_card(clock, wire, monkeypatch):
++    _send()
++    _trust_env(monkeypatch, {"keys": [_keypair()[1]]}, require=True)  # the kept card is unsigned
++    with pytest.raises(ValueError, match="Agent Card rejected: card has no signatures"):
++        _send()
++    assert len(wire.gets) == 1 and wire.posts == [RPC]
++
++
++def test_a_required_signature_is_never_met_by_an_expired_card(clock, wire, monkeypatch):
++    priv, jwk, algo = _keypair()
++    jwk["kid"] = "signer-1"
++    _trust_env(monkeypatch, {"keys": [jwk]}, require=True)
++    wire.card = _sign(CARD, priv, algo, kid="signer-1")
++    _send()
++    _send()
++    assert len(wire.gets) == 1 and wire.posts == [RPC, RPC]
++    clock.now += tools._CardCache.TTL_FETCHED + 1
++    wire.get_error = urllib.error.URLError("card endpoint unavailable")
++    for _ in range(2):  # the failed fetch is kept, and refuses as the fetch itself did
++        with pytest.raises(ValueError, match="Agent Card rejected: the Agent Card could not be fetched"):
++            _send()
++    assert len(wire.gets) == 2 and wire.posts == [RPC, RPC]
++
++
++def test_discover_fetches_fresh_and_refreshes_the_kept_card(clock, wire):
++    _send(token="")
++    moved = {**CARD, "supportedInterfaces": [{"url": BASE + "/moved", "protocolBinding": "JSONRPC"}]}
++    wire.card = moved
++    assert f"URL: {BASE}/moved" in tools.a2a_discover({"url": BASE})
++    assert f"URL: {BASE}/moved" in tools.a2a_discover({"url": BASE})
++    assert len(wire.gets) == 3
++    _send(token="")
++    assert len(wire.gets) == 3 and wire.posts == [RPC, BASE + "/moved"]
++
++
++@pytest.mark.parametrize("error", [
++    urllib.error.URLError("connection refused"),
++    ConnectionResetError("reset by peer"),
++    urllib.error.HTTPError(RPC, 404, "not found", {}, None),
++    urllib.error.HTTPError(RPC, 410, "gone", {}, None),
++], ids=["no-connection", "reset", "404", "410"])
++def test_a_send_that_finds_the_rpc_url_gone_reads_the_card_again(clock, wire, error):
++    _send()
++    _send()
++    assert len(wire.gets) == 1
++    wire.post_error = error
++    with pytest.raises(type(error)):
++        _send()
++    wire.post_error = None
++    _send()
++    assert len(wire.gets) == 2
++
++
++def test_another_send_error_keeps_the_card(clock, wire):
++    _send()
++    wire.post_error = urllib.error.HTTPError(RPC, 500, "boom", {}, None)
++    with pytest.raises(urllib.error.HTTPError):
++        _send()
++    wire.post_error = None
++    _send()
++    assert len(wire.gets) == 1
++
++
++def test_at_most_64_peers_are_kept_the_oldest_evicted(clock, wire):
++    peers = [{"url": f"https://peer{i}.example", "auth": {}, "timeout": 5} for i in range(65)]
++    for peer in peers:
++        tools._peer_endpoint("peer", peer)
++    assert len(wire.gets) == 65
++    tools._peer_endpoint("peer", peers[-1])
++    assert len(wire.gets) == 65
++    tools._peer_endpoint("peer", peers[0])
++    assert len(wire.gets) == 66 and wire.gets[-1][0] == "https://peer0.example/.well-known/agent-card.json"
+-- 
+2.47.3
+

@@ -25,3 +25,44 @@ jobs:
         run: bash scripts/test_a2a_override.sh
       - name: Monitor API
         run: python -m pytest -q monitor/tests
+
+  # The plugin's own tests run inside hermes-agent: check that patches/ reproduces plugin/a2a and tests/
+  # on BASE_COMMIT, then run them there with the canonical runner. hermes-agent is checked out at the
+  # workspace root, as its setup-pm action (which provides HERMES_PYTHON for run_tests.sh) expects.
+  plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: a2a-async
+      - name: Read BASE_COMMIT and move this checkout out of the workspace
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          short="$(tr -d '[:space:]' < a2a-async/BASE_COMMIT)"
+          echo "sha=$(gh api "repos/NousResearch/hermes-agent/commits/$short" --jq .sha)" >> "$GITHUB_OUTPUT"
+          mv a2a-async "$RUNNER_TEMP/a2a-async"
+      - name: Check out hermes-agent at BASE_COMMIT
+        uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ steps.base.outputs.sha }}
+          persist-credentials: false
+      - name: patches/ reproduces plugin/a2a and tests/
+        run: bash "$RUNNER_TEMP/a2a-async/scripts/check_patches_sync.sh" "$GITHUB_WORKSPACE"
+      - name: Apply patches/
+        run: git -c user.name=ci -c user.email=ci@localhost am "$RUNNER_TEMP"/a2a-async/patches/*.patch
+      - name: Set up locked Python and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain"]'
+          test-environment: 'true'
+      - name: Plugin tests
+        run: scripts/run_tests.sh tests/plugins/test_a2a_*.py
+        env:
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""

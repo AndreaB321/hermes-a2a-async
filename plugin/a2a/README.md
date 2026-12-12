@@ -28,6 +28,7 @@ a2a_agents:
     timeout: 120
     capabilities: [web_search, research]
     async: false      # true: a2a_call returns a task id at once (see below)
+    async_max_age: 86400  # seconds an async call waits for its result (default 24 h)
 ```
 
 ## Outbound — call other agents
@@ -69,8 +70,9 @@ cancelling one member by hand shows it as cancelled in the combined result.
 
 The combined message waits for every member (in mode `first`, until one
 completes). A member that stays `working`, or reports a state outside the
-known list (shown as `unknown`), holds it with no time limit; a member whose
-peer cannot be reached holds it for 24 hours and then counts as `lost`.
+known list (shown as `unknown`), holds it until its peer's `async_max_age`
+(below) has passed and then counts as `lost`; a member whose peer cannot be
+reached holds it for 24 hours and then counts as `lost`.
 `a2a_task_cancel` on that member's task id releases the group once the peer
 confirms the cancel (the member then counts as cancelled); an unreachable
 peer cannot confirm it, so its member holds the group until the 24 hours
@@ -92,7 +94,8 @@ The result arrives later as a new message in the session that made the call:
 
 `state` is `completed`, `failed`, `canceled`, `rejected`, `input-required`
 (answer it with `a2a_call` and the same `context_id`) or `lost` (the peer no
-longer knows the task, e.g. after a restart). A `canceled` result with no
+longer knows the task, e.g. after a restart, or the call waited too long:
+see `async_max_age` below). A `canceled` result with no
 text says the task was cancelled and no result will follow. The reply is also
 written to the conversation log, so `a2a_history` shows it.
 
@@ -130,10 +133,22 @@ Each async call leaves `<profile home>/a2a_pending/<task id>.json` (peer
 name, rpc URL, task and context ids, the caller's session key and origin;
 never a token — auth is read from `a2a_agents` each time it is used). The
 A2A platform adapter of that profile, while connected, follows each record
-with a `SubscribeToTask` stream (resubscribing with backoff up to 30 s) and a
-`GetTask` every 30 s, picks up new records, and delivers each result once.
+with a `SubscribeToTask` stream (resubscribing with backoff up to 30 s; after a
+stream that stayed open 30 s the backoff starts again at 1 s) and a
+`GetTask` every 30 s while that stream is down or has sent nothing (no event,
+no keepalive) for 60 s; these polls run up to 8 at a time, each waiting at most
+10 s. It picks up new records and delivers each result once.
 A record is deleted when the gateway accepts the injection; a refused one is
 retried every 30 s and, after 20 refusals, kept as `<task id>.json.failed`.
+
+A call still without a result `async_max_age` seconds after it was made
+(`a2a_agents.<peer>.async_max_age`; 86400, i.e. 24 hours, when unset or for a
+peer no longer configured) is given up: its result is delivered once as `lost`
+with a note saying how long it waited and that the peer was asked to cancel
+the task, and the peer gets a best-effort `CancelTask`. The age counts from
+the record's creation, so a gateway restart does not reset it. A fan-out
+member given up this way counts as `lost` in its group, which then completes
+by its mode's usual rule.
 
 #### Checking on and cancelling async calls
 
@@ -221,7 +236,11 @@ task and adding a line `[A2A_FILE] <path>` to its final reply, or by sending the
 context, `~/.hermes/.env`, any other path) is refused with a `[file refused: ...]` note. The caller
 verifies each returned file and copies it into `<profile home>/a2a_files/<context_id>/`; the reply
 lists `[file received: <path>]`. Exchange and received files older than 7 days are deleted on
-adapter start and every 6 hours.
+adapter start and every 6 hours. The same clean-up removes set-aside async results (`*.failed`) and
+tombstones older than 7 days and `*.tmp` leftovers of interrupted writes older than a day, renames
+`a2a_audit.jsonl` to `a2a_audit.jsonl.1` once it is larger than 10 MB, and cuts a conversation log
+not written for 30 days to its owner line (removes it when it has none), unless its context still
+has a pending or running task.
 
 ## Inbound — be callable
 
@@ -302,15 +321,19 @@ tool-progress lines and plugin or system messages never become progress.
   `a2a_discover` / `a2a_call`, so a card forged under a legitimate `kid` can no
   longer steer a call. Inert until configured. An attacker who controls the
   card can instead drop its signature, so set `A2A_REQUIRE_CARD_SIGNATURE` to
-  also reject unsigned or unfetchable peer cards.
+  also reject unsigned or unfetchable peer cards. Calls keep a fetched card for
+  5 minutes (a failed fetch for 30 s) per peer URL and token, and check its
+  signature again on every call; `a2a_discover` always fetches it fresh.
 - Push callbacks are SSRF-guarded and HMAC-SHA256 signed (`X-A2A-Signature`).
-- Every exchange is logged to `~/.hermes/a2a_audit.jsonl`.
+- Every exchange is logged to `~/.hermes/a2a_audit.jsonl` (past 10 MB the clean-up moves it to
+  `a2a_audit.jsonl.1`, replacing the previous one).
   Each line has `ts`, `direction`, `peer`, `task_id` and `summary`, plus, when known: `event`
   (`request`, `outcome`, `reply`, `refused`), `message_id`, `mode` (`blocking` or `async`), `state`,
   `context_id`, `agent` (the addressed agent's slug) and `rpc_id`. The caller's `outcome` line carries
   the request's JSON-RPC id (`rpc_id`, the `task_id` of its `request` line) and the peer's task id and state.
 - Conversations persist to `~/.hermes/a2a_conversations/` — they survive context
-  compaction and restarts (`a2a_history` recalls them).
+  compaction and restarts (`a2a_history` recalls them). A log idle for 30 days loses its messages;
+  its owner line stays, so the context remains its peer's.
 
 ## Env vars
 
@@ -324,7 +347,7 @@ tool-progress lines and plugin or system messages never become progress.
 | `A2A_PUBLIC_URL` | _(unset)_ | Routable URL advertised on the card (reverse proxies). |
 | `A2A_TRUSTED_PEERS` | _(unset)_ | Allow-list of authenticated identities. Required for a non-loopback bind (with a token set) unless `A2A_ALLOW_ALL_USERS=true`; otherwise dispatch is refused. |
 | `A2A_ALLOW_ALL_USERS` | `false` | Allow any authed peer (dev only). |
-| `A2A_RATE_LIMIT` | `60` | Requests/minute per identity. |
+| `A2A_RATE_LIMIT` | `60` | Requests/minute per identity; read-only task queries (`GetTask`, `ListTasks`, `SubscribeToTask`, push-config get/list) count in a separate bucket with 10x this limit. |
 | `A2A_MAX_PINGPONG_TURNS` | `5` | Anti-loop turn cap per context (max 20). |
 | `A2A_REPLY_TIMEOUT` | `300` | Seconds to wait for the agent's reply; the orphan sweep never fails a task before this window (floor 300s) or while a request still waits on it. |
 | `A2A_TRUSTED_SIGNERS` | _(unset)_ | JWKS (inline JSON or a path) of public keys that may sign a peer's Agent Card. When set, a card whose signature does not verify against one of these keys is refused. |

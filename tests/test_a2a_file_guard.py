@@ -5,10 +5,13 @@ refuses the whole call before anything is staged, and the refusal is audited."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import sys
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +19,8 @@ import pytest
 
 from gateway.platforms import base
 from hermes_constants import get_default_hermes_root, get_hermes_home
-from plugins.platforms.a2a import exchange, tools
+from plugins.platforms.a2a import exchange, protocol, tools
+from tests.plugins.test_a2a_async import _adapter
 from tests.plugins.test_a2a_async_client import _call, _config
 
 SECRET = "SECRET_TOKEN=hunter2-do-not-leak"
@@ -454,3 +458,98 @@ def test_the_category_survives_a_long_path_in_the_audit_line(homes, monkeypatch)
     [line] = _audited(alpha)
     assert line.startswith("file refused (credential store): ")
     assert not posted and _nothing_staged()
+
+
+# ── returned files: an [A2A_FILE] line passes the same guard ────────────────
+
+RET_CTX = "ctx-returns"
+
+
+def _ctx_folder() -> Path:
+    folder = exchange.context_dir(RET_CTX)
+    folder.mkdir(parents=True)
+    return folder
+
+
+def _returned(paths: list) -> tuple[list[dict], list[str], list[tuple[str, str]]]:
+    return exchange.export_results([str(p) for p in paths], RET_CTX, "task-ret")
+
+
+def _part_path(part: dict) -> Path:
+    return Path(urllib.request.url2pathname(urllib.parse.urlsplit(part["url"]).path))
+
+
+def test_a_hard_link_to_a_credential_file_returned_from_the_context_folder_is_refused_and_audited(homes, monkeypatch):
+    """A peer agent with a shell links a sibling profile's ``.env`` into the context folder and names
+    it in its reply: the link is refused, nothing is copied out, and the refusal is audited."""
+    _root, alpha, beta = homes
+    folder = _ctx_folder()
+    link = folder / "a"
+    os.link(_file(beta / ".env"), link)
+    adapter, _url, _seen = _adapter(monkeypatch)
+    _state, reply, files = adapter._record_outcome("task-ret", RET_CTX, "peer", protocol.STATE_COMPLETED,
+                                                   f"done\n[A2A_FILE] {link}")
+    assert files == []
+    assert reply == "done\n\n[file refused: a: protected Hermes or credential file (hard link)]"
+    out = folder / exchange.OUT_DIR
+    assert not out.exists() or list(out.iterdir()) == []
+    audit = [json.loads(line) for line in (alpha / "a2a_audit.jsonl").read_text(encoding="utf-8-sig").splitlines()]
+    assert [(r["direction"], r["peer"], r["task_id"], r["summary"], r["state"], r["context_id"])
+            for r in audit if r.get("event") == "refused"] == [
+        ("outbound", "peer", "task-ret", f"file refused (hard link): {os.path.realpath(link)}", "refused", RET_CTX)]
+
+
+def test_a_returned_file_behind_a_parent_swapped_for_a_symlink_is_refused(homes, monkeypatch):
+    """A directory of the returned path swapped for a symlink to another folder (here the profile
+    home) after it was resolved and before the file is opened: judged on the opened file, refused,
+    and the note does not name where the symlink led."""
+    _root, alpha, _beta = homes
+    folder = _ctx_folder()
+    sub = folder / "sub"
+    _file(sub / "SOUL.md", "harmless")
+    _file(alpha / "SOUL.md")
+    attacked = os.path.realpath(sub / "SOUL.md")
+    original = os.open
+
+    def swap_then_open(p, *a, **k):
+        caller = sys._getframe(1).f_globals.get("__name__")
+        if caller == exchange.__name__ and os.fspath(p) == attacked and not sub.is_symlink():
+            sub.rename(folder / "sub-old")
+            sub.symlink_to(alpha, target_is_directory=True)
+        return original(p, *a, **k)
+    adapter, _url, _seen = _adapter(monkeypatch)
+    monkeypatch.setattr(os, "open", swap_then_open)
+    _state, reply, files = adapter._record_outcome("task-ret", RET_CTX, "peer", protocol.STATE_COMPLETED,
+                                                   f"done\n[A2A_FILE] {sub / 'SOUL.md'}")
+    assert sub.is_symlink()
+    assert files == []
+    assert reply == f"done\n\n[file refused: SOUL.md: only files inside {folder} can be returned]"
+    assert str(alpha) not in reply
+
+
+def test_a_file_written_into_the_context_folder_is_returned(homes):
+    folder = _ctx_folder()
+    data = os.urandom(4096)
+    src = folder / "result.bin"
+    src.write_bytes(data)
+    assert src.stat().st_nlink == 1
+    [part], notes, protected = _returned([src])
+    assert (notes, protected) == ([], [])
+    assert part["metadata"] == {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    copy = _part_path(part)
+    assert copy.parent == folder / exchange.OUT_DIR and copy.read_bytes() == data
+
+
+def test_a_refused_returned_file_does_not_stop_the_others(homes, user_home):
+    """Unlike a2a_call, one refused return does not void the reply: the other files still go out."""
+    _root, _alpha, beta = homes
+    folder = _ctx_folder()
+    first, last = _file(folder / "one.txt", "one"), _file(folder / "two.txt", "two")
+    os.link(_file(beta / ".env"), folder / "env-link")
+    os.link(_file(user_home / ".netrc"), folder / "netrc-link")
+    parts, notes, protected = _returned([first, folder / "env-link", folder / "netrc-link", last])
+    assert [_part_path(p).read_text(encoding="utf-8") for p in parts] == ["one", "two"]
+    assert notes == ["[file refused: env-link: protected Hermes or credential file (hard link)]",
+                     "[file refused: netrc-link: protected Hermes or credential file (credential store)]"]
+    assert protected == [(os.path.realpath(folder / "env-link"), "hard link"),
+                         (os.path.realpath(folder / "netrc-link"), "credential store")]

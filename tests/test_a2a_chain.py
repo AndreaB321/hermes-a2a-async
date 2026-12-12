@@ -336,6 +336,8 @@ def test_refused_injection_is_retried_and_delivered_once(monkeypatch, peer):
         bw._turn(adapter, event, key, "asked C", reply_to=event.message_id, running=False)
         _finish(peer, "C SAYS 42")
         fol = adapter._follower
+        # The stream sees the result (the tick leaves a task with a live stream to it); the tick retries.
+        wait_until(lambda: ctx.calls, what="the first, refused injection")
         fol.tick()
         wait_until(lambda: ctx.injected.is_set(), what="the retried injection to be accepted")
         fol.tick()
@@ -827,3 +829,27 @@ def test_record_without_inbound_peer_is_authorized_for_the_tasks_peer(monkeypatc
 
     user = bw._live(adapter, flow)
     assert user and adapter.gateway_runner.sources[-1].user_id == user
+
+
+def test_result_held_by_a_running_turn_is_injected_soon_after_it_ends_without_a_tick(monkeypatch, peer):
+    """C answers while B's turn runs: once the turn ends the result is injected by the prompt retry,
+    not left to the next tick (30 s away in production)."""
+    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer})
+
+    def flow():
+        _send(url)
+        event, key = _dispatched(adapter, seen)
+        assert adapter._follower.running and adapter._follower.poll_interval >= 10  # no tick comes to the rescue
+        assert "accepted" in _b_call(event, key)
+        adapter.gateway_runner.running.add(key)
+        _finish(peer, "C SAYS 42")
+        adapter._follower.tick()  # the result is seen and kept: the session runs a turn
+        held = len(ctx.calls)
+        bw._turn(adapter, event, key, "asked C", reply_to=event.message_id, running=False)
+        adapter.gateway_runner.running.discard(key)
+        wait_until(lambda: ctx.calls, timeout=5, what="C's result injected without another tick")
+        return held
+
+    assert bw._live(adapter, flow) == 0
+    assert len(ctx.calls) == 1
+    assert "C SAYS 42" in ctx.calls[0]["content"]

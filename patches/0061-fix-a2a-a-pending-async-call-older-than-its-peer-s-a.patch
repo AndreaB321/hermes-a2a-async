@@ -1,0 +1,402 @@
+From a23317401193eaccf7e13e2cc8154b2b3eb7b3a3 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:32:45 +0000
+Subject: [PATCH 61/69] fix(a2a): a pending async call older than its peer's
+ async_max_age is delivered as lost and cancelled
+
+A task the peer kept reporting as working stayed pending forever: a follow
+thread, a stream, a GetTask every 30 s and one of the 50 pending slots each
+(at 50 every a2a_call silently ran blocking), and a fan-out in mode all with
+one stuck member never delivered.
+
+- The tick gives up a record whose age, from its created_at and the
+  follower's clock, reaches a2a_agents.<peer>.async_max_age (seconds), or 24 h
+  (ASYNC_MAX_AGE) when unset, invalid (logged) or the peer is unknown. Its
+  result is delivered once through _deliver as lost, with a note saying how
+  long it waited and that the peer was asked to cancel; then CancelTask is
+  sent best-effort. A fan-out member counts as lost and its group completes
+  by its mode's rule.
+- The lost result is claimed under the delivery lock with the stale check the
+  other outcomes use: a real result that lands first is the one delivered and
+  nothing is cancelled; one that lands after is not delivered again.
+- The follow thread stops once its record holds a result kept meanwhile (a
+  tick's GetTask, or the give-up), so a given-up task keeps no stream open.
+- Documented in plugins/platforms/a2a/README.md.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/README.md           |  18 +++-
+ plugins/platforms/a2a/follower.py         |  86 +++++++++++++---
+ tests/plugins/test_a2a_follower_upkeep.py | 117 +++++++++++++++++++++-
+ 3 files changed, 201 insertions(+), 20 deletions(-)
+
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 95ca7c855c..9275deb485 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -28,6 +28,7 @@ a2a_agents:
+     timeout: 120
+     capabilities: [web_search, research]
+     async: false      # true: a2a_call returns a task id at once (see below)
++    async_max_age: 86400  # seconds an async call waits for its result (default 24 h)
+ ```
+ 
+ ## Outbound — call other agents
+@@ -69,8 +70,9 @@ cancelling one member by hand shows it as cancelled in the combined result.
+ 
+ The combined message waits for every member (in mode `first`, until one
+ completes). A member that stays `working`, or reports a state outside the
+-known list (shown as `unknown`), holds it with no time limit; a member whose
+-peer cannot be reached holds it for 24 hours and then counts as `lost`.
++known list (shown as `unknown`), holds it until its peer's `async_max_age`
++(below) has passed and then counts as `lost`; a member whose peer cannot be
++reached holds it for 24 hours and then counts as `lost`.
+ `a2a_task_cancel` on that member's task id releases the group once the peer
+ confirms the cancel (the member then counts as cancelled); an unreachable
+ peer cannot confirm it, so its member holds the group until the 24 hours
+@@ -92,7 +94,8 @@ The result arrives later as a new message in the session that made the call:
+ 
+ `state` is `completed`, `failed`, `canceled`, `rejected`, `input-required`
+ (answer it with `a2a_call` and the same `context_id`) or `lost` (the peer no
+-longer knows the task, e.g. after a restart). A `canceled` result with no
++longer knows the task, e.g. after a restart, or the call waited too long:
++see `async_max_age` below). A `canceled` result with no
+ text says the task was cancelled and no result will follow. The reply is also
+ written to the conversation log, so `a2a_history` shows it.
+ 
+@@ -138,6 +141,15 @@ no keepalive) for 60 s; these polls run up to 8 at a time, each waiting at most
+ A record is deleted when the gateway accepts the injection; a refused one is
+ retried every 30 s and, after 20 refusals, kept as `<task id>.json.failed`.
+ 
++A call still without a result `async_max_age` seconds after it was made
++(`a2a_agents.<peer>.async_max_age`; 86400, i.e. 24 hours, when unset or for a
++peer no longer configured) is given up: its result is delivered once as `lost`
++with a note saying how long it waited and that the peer was asked to cancel
++the task, and the peer gets a best-effort `CancelTask`. The age counts from
++the record's creation, so a gateway restart does not reset it. A fan-out
++member given up this way counts as `lost` in its group, which then completes
++by its mode's usual rule.
++
+ #### Checking on and cancelling async calls
+ 
+ `a2a_task_get(task_id)` asks the peer (`GetTask`) for the task's state; while
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index ae22edfd19..f7ddaaca5e 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -72,6 +72,7 @@ DELIVERED_LISTED = 24 * 3600.0  # a2a_task_list shows tombstones this recent
+ DELIVERED_KEPT = 7 * 86400.0  # the clean-up removes older tombstones
+ RESULT_TURN_TIMEOUT = 600.0  # a result turn whose end is not seen this long after its injection counts as ended
+ UNREACHABLE_LIMIT = 24 * 3600.0  # GetTask failing this long (never "not found") gives the result up
++ASYNC_MAX_AGE = 86400.0  # seconds a call waits for its result, unless a2a_agents.<peer>.async_max_age is set
+ _PEER_REMOVED = ("lost: peer '{peer}' is no longer configured (a2a_agents), so the result of this task "
+                  "cannot be fetched. Send the request again if it is still needed.")
+ _PEER_MOVED = ("lost: the endpoint of peer '{peer}' changed in the config (a2a_agents), so the result of this "
+@@ -83,6 +84,9 @@ _INLINE_GONE = ("lost: its text was stored with a record that is gone (set aside
+ _NOT_SENT = "not-sent"  # the frame label of a send-time error (no task id exists)
+ REUSED_TASK_ID = "peer returned a task id that is still pending"  # a call or fan-out member refused by add / add_group
+ GROUP_TEXT_CAP = 64 * 1024  # characters of one member's text in a combined fan-out message
++_EXPIRED = ("lost: no result after waiting {waited} (the limit for this peer is {limit}, set by "
++            "a2a_agents.<peer>.async_max_age), so the follower stopped waiting and asked the peer to cancel the task. "
++            "Send the request again if it is still needed.")
+ _PEER_UNREACHABLE = ("lost: peer unreachable. GetTask has failed for {hours:g} h, so the result of this "
+                      "task is given up. Send the request again if it is still needed.")
+ 
+@@ -166,6 +170,13 @@ def stop_follower(follower: Optional[ResultFollower]) -> None:
+     follower.stop()
+ 
+ 
++def _duration(seconds: float) -> str:
++    """``seconds`` as a note shows it: whole minutes below an hour, else hours (one decimal at most)."""
++    if seconds < 3600:
++        return f"{max(1, round(seconds / 60))} min"
++    return f"{round(seconds / 3600, 1):g} h"
++
++
+ def short_state(state: str) -> str:
+     return state.replace("TASK_STATE_", "").replace("_", "-").lower()
+ 
+@@ -615,7 +626,7 @@ class ResultFollower:
+                     payload = json.loads(resp.read().decode("utf-8") or "{}")
+                     return (_LOST, "") if self._not_found(payload.get("error")) else None
+                 for raw in resp:
+-                    if self._stop.is_set():
++                    if self._stop.is_set() or "result" in rec:
+                         return None
+                     self._activity[_key(rec)] = self.clock()
+                     line = raw.decode("utf-8", "replace").strip()
+@@ -672,11 +683,13 @@ class ResultFollower:
+         off: one that stayed open (``_stayed_open``) starts the backoff again."""
+         key, backoff = _key(rec), _FIRST_BACKOFF
+         try:
+-            while not self._stop.is_set() and key not in self._delivered:
++            while not self._stop.is_set() and key not in self._delivered and "result" not in rec:
+                 opened = self.clock()
+                 outcome = self._subscribe(rec)
+                 if self._stayed_open(key, opened):
+                     backoff = _FIRST_BACKOFF
++                if "result" in rec:  # kept meanwhile (a tick's GetTask, or given up: ``_expire``), delivered there
++                    return
+                 outcome = outcome or self._poll(rec)
+                 if outcome is not None:
+                     self._deliver(rec, *outcome)
+@@ -717,7 +730,7 @@ class ResultFollower:
+         with self._lock:
+             records = list(self._records.values())
+         checked: set[str] = set()  # fan-out groups already checked in this tick
+-        polls: list[dict] = []
++        polls: list[tuple[dict, Optional[str]]] = []  # (record, its note when given up, else None: GetTask it)
+         for rec in records:
+             if self._stop.is_set():
+                 return
+@@ -740,9 +753,10 @@ class ResultFollower:
+             except Exception:
+                 logger.warning("A2A: checking fan-out group %s failed", gid, exc_info=True)
+ 
+-    def _tick_one(self, rec: dict, checked: set[str], polls: list[dict]) -> None:
++    def _tick_one(self, rec: dict, checked: set[str], polls: list[tuple[dict, Optional[str]]]) -> None:
+         """Deliver a kept result (a fan-out group's by its first member that has one in this tick, which
+-        checks the group), else queue a GetTask unless the task's stream is alive."""
++        checks the group), else queue the record's give-up once it is past its max age, or a GetTask
++        unless the task's stream is alive."""
+         with self._lock:
+             if self._stale(rec):
+                 return
+@@ -753,8 +767,29 @@ class ResultFollower:
+                 if gid is not None:
+                     checked.add(gid)
+                 self._deliver(rec, result["state"], result.get("text", ""))
+-        elif not streaming:
+-            polls.append(rec)
++        elif (note := self._expiry(rec)) is not None or not streaming:
++            polls.append((rec, note))
++
++    def _expiry(self, rec: dict) -> Optional[str]:
++        """The lost note of ``rec`` once it has waited (since its ``created_at``) its peer's max age."""
++        created = rec.get("created_at")
++        if not isinstance(created, (int, float)) or isinstance(created, bool):
++            return None
++        limit, waited = self._max_age(rec), self.clock() - created
++        return _EXPIRED.format(waited=_duration(waited), limit=_duration(limit)) if waited >= limit else None
++
++    def _max_age(self, rec: dict) -> float:
++        """``a2a_agents.<peer>.async_max_age`` (seconds) of ``rec``'s peer, else ``ASYNC_MAX_AGE``."""
++        from . import tools
++        entry = tools._configured_peers().get(rec.get("peer") or "")
++        value = entry.get("async_max_age") if isinstance(entry, dict) else None
++        if value is None:
++            return ASYNC_MAX_AGE
++        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
++            return float(value)
++        logger.warning("A2A: a2a_agents.%s.async_max_age is %r, not a positive number of seconds; using %g",
++                       rec.get("peer"), value, ASYNC_MAX_AGE)
++        return ASYNC_MAX_AGE
+ 
+     def _streaming(self, rec: dict) -> bool:
+         """Under the lock: ``rec``'s follow thread is alive and its stream received bytes within the last
+@@ -763,21 +798,22 @@ class ResultFollower:
+         last = self._activity.get(key)
+         return key in self._followed and last is not None and self.clock() - last < 2 * self.poll_interval
+ 
+-    def _poll_all(self, recs: list[dict], checked: set[str]) -> None:
+-        """GetTask ``recs`` on at most ``_TICK_WORKERS`` threads in this profile's scope and deliver each
+-        outcome; returns when every poll has. A slow peer costs the tick one ``_TICK_POLL_TIMEOUT``."""
++    def _poll_all(self, recs: list[tuple[dict, Optional[str]]], checked: set[str]) -> None:
++        """Give up or GetTask each of ``recs`` on at most ``_TICK_WORKERS`` threads in this profile's scope
++        and deliver the outcome; returns when every one has. A slow peer costs the tick one
++        ``_TICK_POLL_TIMEOUT``."""
+         work: queue.SimpleQueue = queue.SimpleQueue()
+-        for rec in recs:
+-            work.put(rec)
++        for job in recs:
++            work.put(job)
+ 
+         def worker() -> None:
+             while not self._stop.is_set():
+                 try:
+-                    rec = work.get_nowait()
++                    rec, note = work.get_nowait()
+                 except queue.Empty:
+                     return
+                 try:
+-                    self._tick_poll(rec, checked)
++                    self._tick_poll(rec, note, checked)
+                 except Exception:  # one bad record must not stop the others
+                     logger.warning("A2A: async result follower tick failed for task %s", rec.get("task_id"),
+                                    exc_info=True)
+@@ -786,15 +822,33 @@ class ResultFollower:
+         for thread in threads:
+             thread.join()
+ 
+-    def _tick_poll(self, rec: dict, checked: set[str]) -> None:
++    def _tick_poll(self, rec: dict, note: Optional[str], checked: set[str]) -> None:
+         with self._lock:
+             if self._stale(rec):
+                 return
+-        if (outcome := self._poll(rec, _TICK_POLL_TIMEOUT)) is not None:
++        if note is not None:
++            self._expire(rec, note, checked)
++        elif (outcome := self._poll(rec, _TICK_POLL_TIMEOUT)) is not None:
+             if (gid := _group_id(rec)) is not None:
+                 checked.add(gid)  # the member's delivery checks its group
+             self._deliver(rec, *outcome)
+ 
++    def _expire(self, rec: dict, note: str, checked: set[str]) -> None:
++        """Give ``rec`` up: deliver ``note`` as its lost result, once, through ``_deliver`` (a fan-out
++        member: its group then completes by its own rule), then send its task a best-effort CancelTask.
++        The result is claimed under the lock, so a real result arriving meanwhile is delivered either
++        instead (the record is stale here) or not at all (``_deliver`` keeps the claimed one)."""
++        with self._lock:
++            if self._stale(rec) or "result" in rec:
++                return
++            rec["result"] = {"state": _LOST, "text": note, "at": self.clock()}
++        logger.warning("A2A: no result of task %s from %s after %s; delivered as lost, sending CancelTask",
++                       rec["task_id"], rec["peer"], _duration(self.clock() - float(rec["created_at"])))
++        if (gid := _group_id(rec)) is not None:
++            checked.add(gid)  # the member's delivery checks its group
++        self._deliver(rec, _LOST, note)
++        self._cancel_member(dict(rec))
++
+     # ── delivery ─────────────────────────────────────────────────────────────
+     def _stale(self, rec: dict) -> bool:
+         """Under the lock: ``rec`` was delivered (or set aside), or a newer call that got the same task
+diff --git a/tests/plugins/test_a2a_follower_upkeep.py b/tests/plugins/test_a2a_follower_upkeep.py
+index c9d57389ff..360fccbb64 100644
+--- a/tests/plugins/test_a2a_follower_upkeep.py
++++ b/tests/plugins/test_a2a_follower_upkeep.py
+@@ -6,12 +6,15 @@ its task is cancelled."""
+ from __future__ import annotations
+ 
+ import contextvars
++import json
+ import threading
++import time
+ 
+ import pytest
+ 
+ from plugins.platforms.a2a import follower, protocol, tools
+-from tests.plugins.test_a2a_async_client import FakeCtx, _config, _home, _record, _start
++from tests.plugins import test_a2a_orchestrate_async as orch
++from tests.plugins.test_a2a_async_client import SESSION_KEY, FakeCtx, _config, _home, _pending, _record, _start
+ from tests.waiting import wait_until
+ 
+ pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
+@@ -135,3 +138,115 @@ def test_backoff_starts_again_after_a_stream_that_stayed_open(monkeypatch, peer)
+     finally:
+         fol.stop()
+     assert waits.backoffs == [1.0, 2.0, 4.0, 1.0]
++
++
++# ── max age ─────────────────────────────────────────────────────────────────
++
++def test_record_past_its_max_age_is_delivered_once_as_lost_and_cancelled(monkeypatch, peer, release):
++    """The peer keeps the task working (live stream, keepalives): at 24 h the record is delivered once
++    as lost and CancelTask is sent; a real result streamed afterwards is not delivered."""
++    _config(monkeypatch, peer.url)
++    peer.on_stream = _keepalive(release)
++    rec = _record(peer)
++    now = [rec["created_at"] + follower.ASYNC_MAX_AGE - 1]
++    ctx = FakeCtx()
++    fol = _start(ctx, poll_interval=TICK, clock=lambda: now[0])
++    fol.add(rec)
++    wait_until(lambda: "SubscribeToTask" in peer.methods, what="the record's stream open")
++    fol.tick()
++    assert not ctx.calls and "CancelTask" not in peer.methods
++    now[0] += 1
++    fol.tick()
++    assert len(ctx.calls) == 1 and ctx.calls[0]["session_key"] == SESSION_KEY
++    text = ctx.calls[0]["content"]
++    assert text.startswith("[A2A result] peer=peer task=task-1 context=ctx-1 state=lost\n\n")
++    assert "no result after waiting 24 h (the limit for this peer is 24 h" in text
++    assert "asked the peer to cancel the task" in text
++    assert peer.methods.count("CancelTask") == 1
++    peer.state = protocol.STATE_COMPLETED  # the stream now ends with the real result
++    release.set()
++    wait_until(lambda: not fol._followed, what="the follow thread ended")
++    fol.tick()
++    assert len(ctx.calls) == 1 and peer.methods.count("CancelTask") == 1
++    assert not _pending(rec).exists() and _pending(rec, suffix=follower.DELIVERED_SUFFIX).exists()
++
++
++def test_real_result_arriving_while_the_record_expires_is_delivered_once(monkeypatch, peer, release):
++    """The tick finds the record past its max age; before it gives it up, the stream delivers the real
++    result: that one is injected, the expiry injects nothing and cancels nothing."""
++    _config(monkeypatch, peer.url)
++    load = tools._load_config
++    ctx = FakeCtx()
++    armed, held = threading.Event(), []
++
++    def config():
++        if armed.is_set() and not held:  # the tick reading the peer's max age
++            held.append(True)
++            peer.state = protocol.STATE_COMPLETED
++            release.set()  # the stream sends the result now...
++            ctx.injected.wait(10)  # ...and the tick goes on once it is injected
++        return load()
++
++    monkeypatch.setattr(tools, "_load_config", config)
++    peer.on_stream = _keepalive(release)
++    rec = _record(peer)
++    now = [rec["created_at"] + follower.ASYNC_MAX_AGE]
++    fol = _start(ctx, poll_interval=TICK, clock=lambda: now[0])
++    fol.add(rec)
++    wait_until(lambda: "SubscribeToTask" in peer.methods, what="the record's stream open")
++    armed.set()
++    fol.tick()
++    assert held and len(ctx.calls) == 1
++    assert "state=completed" in ctx.calls[0]["content"] and "FULL REPLY TEXT" in ctx.calls[0]["content"]
++    fol.tick()
++    assert len(ctx.calls) == 1 and "CancelTask" not in peer.methods
++
++
++@pytest.fixture
++def group_peers():
++    made: list[orch.GroupPeer] = []
++    yield lambda *names: made.extend(orch.GroupPeer(name) for name in names) or made
++    for p in made:
++        p.close()
++
++
++def test_all_mode_group_with_an_expired_member_delivers(monkeypatch, group_peers):
++    a, b = group_peers("a", "b")
++    orch._config(monkeypatch, [a, b])
++    now = [time.time()]
++    ctx = FakeCtx()
++    fol = _start(ctx, poll_interval=TICK, clock=lambda: now[0])
++    orch._orch({})
++    a.state = protocol.STATE_COMPLETED
++    wait_until(lambda: orch._result_kept(a), what="member a's result kept in its record file")
++    fol.tick()
++    assert not ctx.calls  # b still works
++    now[0] = max(r["created_at"] for r in orch._files()) + follower.ASYNC_MAX_AGE
++    fol.tick()
++    assert len(ctx.calls) == 1
++    text = ctx.calls[0]["content"]
++    assert " mode=all capability=research peers=2\n\n" in text and "REPLY OF A" in text
++    assert "--- peer=b task=task-b context=ctx-b state=lost ---\nlost: no result after waiting 24 h" in text
++    assert b.cancels == ["task-b"] and not a.cancels
++    fol.tick()
++    assert len(ctx.calls) == 1 and not orch._files()
++
++
++def test_peer_async_max_age_applies_to_a_record_left_on_disk(monkeypatch, peer):
++    """A record a previous run left: its age comes from the file, its limit from the peer's config."""
++    cfg = {"a2a_agents": {"peer": {"url": peer.url, "async": True, "async_max_age": 600}},
++           "plugins": {"entries": {"platforms/a2a": {"allow_gateway_injection": True}}}}
++    monkeypatch.setattr(tools, "_load_config", lambda: cfg)
++    rec = {**_record(peer), "attempts": 0}
++    _pending(rec).parent.mkdir(parents=True, exist_ok=True)
++    _pending(rec).write_text(json.dumps(rec))
++    now = [rec["created_at"] + 599]
++    ctx = FakeCtx()
++    fol = _start(ctx, poll_interval=TICK, clock=lambda: now[0])
++    wait_until(lambda: "SubscribeToTask" in peer.methods, what="the record loaded and followed")
++    fol.tick()
++    assert not ctx.calls
++    now[0] += 1
++    fol.tick()
++    assert len(ctx.calls) == 1
++    assert "no result after waiting 10 min (the limit for this peer is 10 min" in ctx.calls[0]["content"]
+-- 
+2.47.3
+

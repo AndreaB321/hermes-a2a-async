@@ -1,0 +1,65 @@
+From 4f50ae2ef100fbd68428131b04932507e9d25562 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:26:37 +0000
+Subject: [PATCH 55/69] fix(a2a): a result-file export that raises still ends
+ the task
+
+The outcome claim is held while the files are exported, so no other
+caller can end the task: an unexpected error there left it WORKING for
+ever. The reply is now recorded without the files, with a note.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py       |  6 +++++-
+ tests/plugins/test_a2a_push_outcome.py | 21 +++++++++++++++++++++
+ 2 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 38bcea6b9f..5e689be6cc 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -1160,7 +1160,11 @@ class A2AAdapter(BasePlatformAdapter):
+             if not own:  # another caller records it
+                 return state, reply, files
+         elif state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
+-            reply, files, protected = self._scope_ctx.copy().run(_export_results, task_id, context_id, reply, attachments)
++            try:
++                reply, files, protected = self._scope_ctx.copy().run(_export_results, task_id, context_id, reply, attachments)
++            except Exception:  # the claim is held: an export that raises must not leave the task WORKING for ever
++                logger.exception("A2A: exporting the result files of task %s failed; the reply is recorded without them", task_id)
++                reply = f"{reply}\n[file refused: the result files could not be exported]".strip()
+         for real, category in protected:
+             security.audit("outbound", peer, task_id, f"file refused ({category}): {real}",
+                            context_id=context_id, event="refused", state="refused")
+diff --git a/tests/plugins/test_a2a_push_outcome.py b/tests/plugins/test_a2a_push_outcome.py
+index 2dd91a215e..cc205004db 100644
+--- a/tests/plugins/test_a2a_push_outcome.py
++++ b/tests/plugins/test_a2a_push_outcome.py
+@@ -235,3 +235,24 @@ def test_final_reply_recorded_before_the_cancel_wins_everywhere(monkeypatch, hoo
+     assert got["status"]["state"] == protocol.STATE_COMPLETED
+     assert [_push_state(p) for p in hook.pushes] == [protocol.STATE_COMPLETED]
+     assert _reply_audit(task_id) == [protocol.STATE_COMPLETED]
++
++
++def test_an_export_that_raises_still_ends_the_task(monkeypatch):
++    """The outcome claim is held while the result files are exported: an export that raises must not
++    leave the task WORKING for ever (no later ``complete`` could end it)."""
++    adapter, url, _seen = _adapter(monkeypatch)
++
++    def boom(*_args, **_kwargs):
++        raise RuntimeError("export exploded")
++
++    monkeypatch.setattr(adapter_mod, "_export_results", boom)
++
++    def flow():
++        params = {"message": protocol.text_message(protocol.ROLE_USER, "quick job")}
++        task = protocol.unwrap_send_message_response(_rpc(url, "SendMessage", params)["result"])
++        return task, _rpc(url, "GetTask", {"id": task["id"]})["result"]
++
++    task, stored = _live(adapter, flow)
++    assert task["status"]["state"] == protocol.STATE_COMPLETED
++    assert stored["status"]["state"] == protocol.STATE_COMPLETED
++    assert "could not be exported" in json.dumps(stored)
+-- 
+2.47.3
+

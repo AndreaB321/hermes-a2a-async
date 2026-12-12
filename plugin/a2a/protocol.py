@@ -6,11 +6,13 @@ Stdlib only. ``extract_text`` stays tolerant of v0.3 peers."""
 from __future__ import annotations
 
 import builtins
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import queue
+import stat
 import threading
 import time
 import uuid
@@ -22,6 +24,13 @@ from typing import Any, Callable, Optional
 
 from gateway.platforms._shared import coerce_port as _coerce_int
 from hermes_constants import get_hermes_home, mkdir_under_hermes_home
+
+from .process_state import survive_reload
+
+try:
+    import fcntl
+except ImportError:  # Windows: appends to a conversation log and its clean-up are not serialised
+    fcntl = None
 
 logger = logging.getLogger(__name__)
 
@@ -278,19 +287,21 @@ class RateLimiter:
     """Sliding-window request limiter, one bucket per authenticated identity."""
 
     def __init__(self) -> None:
-        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+        self._buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
 
-    def allow(self, identity: str) -> bool:
+    def allow(self, identity: str, *, bucket: str = "", multiplier: int = 1) -> bool:
+        """Count one request for ``identity``. A named ``bucket`` is counted apart from the default
+        one, with ``multiplier`` times the configured limit."""
         with self._lock:
-            limit = max(1, _env_int("A2A_RATE_LIMIT", _RATE_LIMIT_DEFAULT))
+            limit = max(1, _env_int("A2A_RATE_LIMIT", _RATE_LIMIT_DEFAULT)) * multiplier
             now = time.time()
-            bucket = self._buckets[identity]
-            while bucket and now - bucket[0] > _RATE_WINDOW:
-                bucket.popleft()
-            if len(bucket) >= limit:
+            stamps = self._buckets[(identity, bucket)]
+            while stamps and now - stamps[0] > _RATE_WINDOW:
+                stamps.popleft()
+            if len(stamps) >= limit:
                 return False
-            bucket.append(now)
+            stamps.append(now)
             return True
 
 
@@ -328,7 +339,8 @@ class Metrics:
                 "avg_latency_ms": round(self.avg_latency() * 1000, 1)}
 
 
-metrics = Metrics()
+# One set of counters for the adapter and the tools, also across a force reload (process_state.py).
+metrics = survive_reload("protocol.metrics", Metrics)
 
 
 class TaskStore:
@@ -417,12 +429,14 @@ class TaskStore:
             if not listeners:
                 self._listeners.pop(task_id, None)
 
-    def set_push_config(self, task_id: str, url: str, agent_slug: str = "", tenant: str = "", owner: str = "") -> Optional[dict]:
-        """Attach a push notification config; returns the stored config or None."""
+    def set_push_config(self, task_id: str, url: str, agent_slug: str = "", tenant: str = "", owner: str = "",
+                        config_id: str = "") -> Optional[dict]:
+        """Attach a push notification config; returns the stored config or None. ``config_id``: the id
+        it already had (a task restored after a restart), else a new one."""
         with self._lock:
             if not (rec := self._scoped(task_id, agent_slug, tenant, owner)):
                 return None
-            rec["push_url"], rec["push_config_id"] = url, "cfg-" + uuid.uuid4().hex[:12]
+            rec["push_url"], rec["push_config_id"] = url, config_id or "cfg-" + uuid.uuid4().hex[:12]
             return self._push_config_view(rec)
 
     def get_push_config(self, task_id: str, config_id: str = "", agent_slug: str = "", tenant: str = "", owner: str = "") -> Optional[dict]:
@@ -456,13 +470,33 @@ class TaskStore:
         with self._lock:
             return dict(rec) if (rec := self._scoped(task_id, agent_slug, tenant, owner)) else None
 
-    def complete(self, task_id: str, state: str, reply: str = "", files: Optional[builtins.list[dict]] = None) -> Optional[dict]:
-        """Transition a task to a terminal state. Idempotent. ``files``: its result file Parts."""
+    def claim_outcome(self, task_id: str) -> tuple[bool, Optional[dict]]:
+        """Make the caller the one recorder of the outcome of ``task_id`` -> (whether it is, the record
+        when the outcome is already decided). (True, None): the task runs (or is unknown) and its outcome
+        is the caller's: no other ``complete`` ends it before the caller's ``complete(..., claimed=True)``.
+        (True, rec): another path (CancelTask) ended it first and nobody recorded that outcome yet: the
+        caller records it. (False, rec): another caller records the outcome."""
+        with self._lock:
+            if (rec := self._tasks.get(task_id)) is None:
+                return True, None
+            if rec.get("recorder"):
+                return False, dict(rec)
+            rec["recorder"] = True
+            return True, dict(rec) if rec["state"] in TERMINAL_STATES else None
+
+    def complete(self, task_id: str, state: str, reply: str = "", files: Optional[builtins.list[dict]] = None,
+                 claimed: bool = False) -> Optional[dict]:
+        """Transition a task to a terminal state. Idempotent. ``files``: its result file Parts.
+        None when the task is unknown, already terminal, or its outcome is claimed (``claim_outcome``)
+        and this call is not the claimant's (``claimed``). The claimant's call to a state that is not
+        terminal (input-required) ends the claim: the task can be cancelled, failed, or claimed again."""
         with self._lock:
             rec = self._tasks.get(task_id)
-            if not rec or rec["state"] in TERMINAL_STATES:
+            if not rec or rec["state"] in TERMINAL_STATES or (rec.get("recorder") and not claimed):
                 return None
             rec.update(state=state, reply=reply, completed_at=time.time(), files=list(files or []))
+            if state not in TERMINAL_STATES:
+                rec.pop("recorder", None)
             watchers = self._watchers.pop(task_id, [])
             self._listeners.pop(task_id, None)
             self._trim_locked()
@@ -551,14 +585,34 @@ def is_file_safe_context_id(context_id: str) -> bool:
     return context_id.isascii() and _file_stem(context_id) == context_id
 
 
+def _open_log(context_id: str):
+    """The context's log opened for appending (binary) under an exclusive ``flock``, which closing
+    releases. ``prune_conversations`` changes or removes a log under the same lock; a log it removed
+    while this waited is opened again, so no line is appended to a removed file."""
+    path = _conv_path(context_id)
+    mkdir_under_hermes_home(path.parent)
+    while True:
+        fh = path.open("a+b")
+        try:
+            if fcntl is None:
+                return fh
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.samestat(os.fstat(fh.fileno()), os.stat(path)):
+                    return fh
+        except BaseException:
+            fh.close()
+            raise
+        fh.close()
+
+
 def persist_message(context_id: str, role: str, text: str, task_id: str = "", input_id: str = "") -> None:
     """Append one message to the context's on-disk conversation log. Never raises."""
     try:
-        path = _conv_path(context_id)
-        mkdir_under_hermes_home(path.parent)
         entry = {"ts": time.time(), "role": role, "text": text, "task_id": task_id, **({"input_id": input_id} if input_id else {})}
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+        with _open_log(context_id) as fh:
+            fh.write(line)
     except Exception:
         pass
 
@@ -577,10 +631,8 @@ def stamp_owner(context_id: str, owner: str) -> None:
     """Record ``owner`` (``TaskStore`` owner key) as the context's owner in its log, synced to disk.
     Raises OSError when it cannot be written: admission must not proceed without it. The stamp
     carries the exact ``context_id`` because ``_conv_path`` folds some ids onto one file."""
-    path = _conv_path(context_id)
-    mkdir_under_hermes_home(path.parent)
     line = _owner_line(owner, context_id).encode("utf-8")
-    with path.open("a+b") as fh:
+    with _open_log(context_id) as fh:
         # A log cut off mid-record would otherwise swallow the owner line into that record.
         if fh.seek(0, os.SEEK_END):
             fh.seek(-1, os.SEEK_END)
@@ -604,26 +656,94 @@ def context_owner(context_id: str) -> Optional[str]:
     except FileNotFoundError:
         return None
     with fh:
-        for raw in fh:
-            line = raw.decode("utf-8-sig")
-            # An owner record is a line that parses as an object with a top-level "owner" key, or
-            # one that opens like the writer's owner line but is cut off. Any other line, whatever
-            # its text says, is a message. A recognised owner record that is cut off or whose owner
-            # is not a string leaves the owner unknown, the same as one that does not decode.
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError as exc:
-                if line.startswith(_OWNER_LINE_PREFIX):
-                    raise ValueError(f"owner line in the log for {context_id!r} does not parse") from exc
-                continue
-            if not (isinstance(entry, dict) and "owner" in entry):
-                continue
-            if not isinstance(entry["owner"], str):
-                raise ValueError(f"owner line in the log for {context_id!r} is not an owner record")
-            if entry.get("context_id") != context_id:
-                raise ValueError(f"conversation log for {context_id!r} belongs to {entry.get('context_id')!r}")
-            return entry["owner"]
+        _lock_shared(fh)  # a clean-up cutting the log mid-scan would hide an owner line further in
+        found = _owner_record(fh, context_id)
+    return found[0] if found is not None else None
+
+
+def _lock_shared(fh: Any) -> None:
+    """Hold a shared ``flock`` on the open log ``fh`` until it is closed: ``prune_conversations`` cuts
+    and removes logs under the exclusive one, so a reader never sees a log half cut."""
+    if fcntl is not None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+
+
+def _owner_record(fh: Any, context_id: str) -> Optional[tuple[str, bytes]]:
+    """``(owner, raw line)`` of the first owner record in the open log ``fh``, as ``context_owner``
+    reads it (same None and same errors)."""
+    for raw in fh:
+        line = raw.decode("utf-8-sig")
+        # An owner record is a line that parses as an object with a top-level "owner" key, or
+        # one that opens like the writer's owner line but is cut off. Any other line, whatever
+        # its text says, is a message. A recognised owner record that is cut off or whose owner
+        # is not a string leaves the owner unknown, the same as one that does not decode.
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError as exc:
+            if line.startswith(_OWNER_LINE_PREFIX):
+                raise ValueError(f"owner line in the log for {context_id!r} does not parse") from exc
+            continue
+        if not (isinstance(entry, dict) and "owner" in entry):
+            continue
+        if not isinstance(entry["owner"], str):
+            raise ValueError(f"owner line in the log for {context_id!r} is not an owner record")
+        if entry.get("context_id") != context_id:
+            raise ValueError(f"conversation log for {context_id!r} belongs to {entry.get('context_id')!r}")
+        return entry["owner"], raw
     return None
+
+
+def prune_conversations(cutoff: float, keep: set[str]) -> tuple[int, int]:
+    """Drop the messages of every conversation log last written before ``cutoff`` (its mtime) whose
+    context is not in ``keep`` -> ``(logs removed, logs cut to their owner line)``. A log with an
+    owner record keeps that line alone, so the context stays its owner's (another peer naming it is
+    still refused); a log without one is removed. A log whose owner cannot be read is left as it is,
+    and so is a symlinked folder or file. Never raises."""
+    folder = get_hermes_home() / "a2a_conversations"
+    kept = {_conv_path(context_id).name for context_id in keep}
+    removed = reduced = 0
+    try:
+        paths = [] if folder.is_symlink() else [p for p in folder.iterdir() if p.suffix == ".jsonl" and p.name not in kept]
+    except OSError:
+        return 0, 0
+    for path in paths:
+        try:
+            outcome = _prune_log(path, cutoff)
+        except (OSError, ValueError):
+            logger.debug("A2A: conversation log %s not pruned", path.name, exc_info=True)
+            continue
+        removed += outcome == "removed"
+        reduced += outcome == "reduced"
+    return removed, reduced
+
+
+def _prune_log(path: Path, cutoff: float) -> str:
+    """``prune_conversations`` for one log -> "removed", "reduced" or "" (left as it is). Holds the
+    lock ``_open_log`` takes, so no message is appended between the read and the change."""
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
+        return ""
+    with path.open("r+b") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        st = os.fstat(fh.fileno())
+        # Written, or removed by another clean-up, while this waited for the lock.
+        if st.st_mtime >= cutoff or not os.path.samestat(st, path.lstat()):
+            return ""
+        found = _owner_record(fh, path.stem)
+        if found is None:
+            path.unlink()
+            return "removed"
+        line = found[1] if found[1].endswith(b"\n") else found[1] + b"\n"
+        if st.st_size == len(line):
+            return ""
+        # In place, never a new file: a reader without the lock finds the owner line at every step.
+        fh.seek(0)
+        fh.write(line)
+        fh.truncate()
+        fh.flush()
+        os.fsync(fh.fileno())
+    return "reduced"
 
 
 def logged_input(context_id: str, input_id: str) -> bool:
@@ -635,9 +755,12 @@ def logged_input(context_id: str, input_id: str) -> bool:
 def _log_entries(context_id: str) -> list[dict]:
     """Every entry of the context's log ([] when absent); raises when an existing log cannot be read."""
     try:
-        lines = _conv_path(context_id).read_text(encoding="utf-8-sig").splitlines()
+        fh = _conv_path(context_id).open("r", encoding="utf-8-sig")
     except FileNotFoundError:
         return []
+    with fh:
+        _lock_shared(fh)
+        lines = fh.read().splitlines()
     out: list[dict] = []
     for line in lines:
         if line.strip():

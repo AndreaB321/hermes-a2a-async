@@ -1,0 +1,30 @@
+From 054d6e976455fdba83999511003d7b5f193a2bd2 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:15:11 +0000
+Subject: [PATCH 50/69] fix(a2a): the blocking-task cancel test waits for the
+ turn's session before reading it
+
+_wait_pending waits for _pending_order; _dispatch records the task's session a moment
+later, so reading _task_sessions at once failed about one run in four.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/plugins/test_a2a_review_fixes.py | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/tests/plugins/test_a2a_review_fixes.py b/tests/plugins/test_a2a_review_fixes.py
+index 68eceefdcc..67b9b68ba8 100644
+--- a/tests/plugins/test_a2a_review_fixes.py
++++ b/tests/plugins/test_a2a_review_fixes.py
+@@ -42,6 +42,8 @@ def test_cancel_of_a_blocking_task_stops_its_turn(monkeypatch):
+         thread, _ = _start_blocking(url, "long job")
+         ctx = _wait_pending(adapter)
+         task_id = adapter._pending_order[ctx][0]
++        # _dispatch records the turn's session a moment after the task becomes pending.
++        assert _until(lambda: task_id in adapter._task_sessions, 5)
+         key = adapter._task_sessions[task_id]
+         cancelled = _rpc(url, "CancelTask", {"id": task_id})["result"]
+         assert _until(lambda: stopped, 5)
+-- 
+2.47.3
+

@@ -1,0 +1,165 @@
+From d64182c2270a0a1be5b5fc0c6c3dbe5b0c3786fc Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:51:38 +0000
+Subject: [PATCH 66/69] fix(a2a): mode first closes the fan-out gate where the
+ first success is recorded
+
+In a blocking a2a_orchestrate in mode first, the tool's thread closed the
+late-reply gate only after it had taken the first success from the queue.
+In between, a second peer's reply could take the gate's lock and be recorded
+in full (persisted to the conversation log, its files imported) and then be
+dropped from the tool's result; the delivering worker could also start one
+more queued call. The worker that records the first success now closes the
+gate itself, under the gate's lock, before it hands the reply over. Modes
+all and best still close it only once the tool has every reply.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/tools.py           | 25 ++++++---
+ tests/plugins/test_a2a_fanout_no_wait.py | 65 ++++++++++++++++++++++++
+ 2 files changed, 82 insertions(+), 8 deletions(-)
+
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 84467bd3b0..7212ed489b 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -804,12 +804,19 @@ def _match_peers_by_capability(capability: str) -> list[tuple[str, dict]]:
+ 
+ 
+ class _FanoutGate:
+-    """The late-reply gate of one blocking fan-out: closed once the tool has its answer (mode first:
+-    the first success), after which a peer's reply is discarded instead of recorded."""
++    """The late-reply gate of one blocking fan-out: closed once the tool has its answer, after which a
++    peer's reply is discarded instead of recorded and a queued call never starts. ``first`` (mode
++    first): the worker recording the first success closes it, in the same step, so no other reply
++    is recorded after that one; otherwise the tool closes it when it has every reply."""
+ 
+-    def __init__(self) -> None:
++    def __init__(self, first: bool = False) -> None:
+         self.lock = threading.Lock()
+         self.closed = False
++        self.first = first
++
++
++def _fanout_success(reply: str) -> bool:
++    return not reply.startswith("Error:")
+ 
+ 
+ _FANOUT_GATE: contextvars.ContextVar[Optional[_FanoutGate]] = contextvars.ContextVar("a2a_fanout_gate", default=None)
+@@ -826,8 +833,10 @@ def _call_peer_sync(agent_name: str, peer_entry: dict, message: str, context_id:
+         gate = _FANOUT_GATE.get()
+         with gate.lock if gate else contextlib.nullcontext():
+             if not (gate and gate.closed):
+-                reply, _ctx, _state = _record_reply(payload, ctx, rpc_id)
+-                return (agent_name, reply or "(no reply)")
++                reply = _record_reply(payload, ctx, rpc_id)[0] or "(no reply)"
++                if gate and gate.first and _fanout_success(reply):
++                    gate.closed = True  # this is the fan-out's answer: no reply is recorded after it
++                return (agent_name, reply)
+         _cancel_late_task(agent_name, payload, rpc_url, tenant)
+         return (agent_name, LATE_REPLY)
+     except Exception as e:
+@@ -887,7 +896,7 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
+     """Mode first returns at the first success without waiting for the calls still running: their
+     replies are discarded (``_call_peer_sync``) and each thread ends when its HTTP call does."""
+     results: list[tuple[str, str]] = []
+-    gate = _FanoutGate()
++    gate = _FanoutGate(first=mode == "first")
+     calls: queue.SimpleQueue = queue.SimpleQueue()
+     done: queue.SimpleQueue = queue.SimpleQueue()
+     for name, entry in matches:  # each call keeps this call's profile and session scope
+@@ -913,13 +922,13 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
+             threading.Thread(target=work, name=f"a2a-fanout-{i}", daemon=True).start()
+         for _ in matches:
+             results.append(done.get())
+-            if mode == "first" and not results[-1][1].startswith("Error:"):
++            if mode == "first" and _fanout_success(results[-1][1]):
+                 break
+     finally:
+         with gate.lock:  # a reply recording now finishes first; none is recorded after this
+             gate.closed = True
+     results.sort(key=lambda r: r[0])  # deterministic output
+-    successes = [(name, reply) for name, reply in results if not reply.startswith("Error:")]
++    successes = [(name, reply) for name, reply in results if _fanout_success(reply)]
+     if mode in ("best", "first"):
+         if not successes:
+             return "\n".join(["All peers failed:"] + [f"  {name}: {reply}" for name, reply in results])
+diff --git a/tests/plugins/test_a2a_fanout_no_wait.py b/tests/plugins/test_a2a_fanout_no_wait.py
+index 4ecb9f7fe3..83e6df9233 100644
+--- a/tests/plugins/test_a2a_fanout_no_wait.py
++++ b/tests/plugins/test_a2a_fanout_no_wait.py
+@@ -217,6 +217,71 @@ def test_blocking_all_still_waits_for_every_peer(fast_and_slow):
+     assert "FAST REPLY" in out[0] and "SLOW REPLY" in out[0] and "SLOW REPLY" in persisted
+ 
+ 
++def test_blocking_first_records_no_reply_after_the_first_success(monkeypatch, fast_and_slow):
++    """The fast peer's reply is recorded, and its worker is held before it hands the reply to the tool;
++    the slow peer's reply then reaches the recording step: it is discarded, not persisted."""
++    _fast, slow, persisted, finished = fast_and_slow
++    recorded, hold = threading.Event(), threading.Event()
++    call = tools._call_peer_sync
++
++    def held_call(name, *args):
++        result = call(name, *args)
++        if name == "fast":
++            recorded.set()
++            assert hold.wait(10), "the test never let the first reply through"
++        return result
++    monkeypatch.setattr(tools, "_call_peer_sync", held_call)
++    out = _orchestrate_first()
++    try:
++        assert recorded.wait(10) and "FAST REPLY" in persisted
++        wait_until(lambda: slow.sends, what="the slow peer's call in flight")
++        slow.release.set()
++        wait_until(lambda: "slow" in finished, what="the slow peer's reply to be handled")
++    finally:
++        slow.release.set()
++        hold.set()
++    wait_until(lambda: out, what="the tool's return")
++    assert out == ["[first: fast]\nFAST REPLY"]
++    assert finished["slow"] == tools.LATE_REPLY and "SLOW REPLY" not in persisted
++
++
++class _HeldGate(tools._FanoutGate):
++    """A fan-out gate the tool's own thread may close only once every worker has ended or a second
++    peer was called: what a worker does right after handing over the first reply is decided first."""
++
++    peers: tuple = ()
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        lock, peers = self.lock, self.peers
++
++        class Lock:
++            def __enter__(self):
++                if not threading.current_thread().name.startswith("a2a-fanout"):
++                    wait_until(lambda: not _fanout_threads() or any(p.sends for p in peers[1:]),
++                               what="the worker to end or call the queued peer")
++                return lock.__enter__()
++
++            def __exit__(self, *exc):
++                return lock.__exit__(*exc)
++        self.lock = Lock()
++
++
++def test_blocking_first_starts_no_queued_call_after_the_first_success(monkeypatch, fast_and_slow):
++    """One worker, two peers: the worker that delivers the first success takes no queued call, even
++    before the tool's own thread acts."""
++    fast, slow, persisted, _finished = fast_and_slow
++    monkeypatch.setattr(tools, "_ORCHESTRATE_MAX_WORKERS", 1)
++    monkeypatch.setattr(_HeldGate, "peers", (fast, slow))
++    monkeypatch.setattr(tools, "_FanoutGate", _HeldGate)
++    slow.release.set()  # were it called, it would answer at once
++    out = _orchestrate_first()
++    wait_until(lambda: out, what="the tool's return")
++    wait_until(lambda: not _fanout_threads(), what="the fan-out's worker threads to end")
++    assert out == ["[first: fast]\nFAST REPLY"]
++    assert not slow.sends and "SLOW REPLY" not in persisted
++
++
+ # ── G2: the CancelTasks of a group are concurrent and off the caller's path ──
+ 
+ def _blocking_cancels(monkeypatch) -> tuple[list[tuple[str, str]], threading.Event]:
+-- 
+2.47.3
+

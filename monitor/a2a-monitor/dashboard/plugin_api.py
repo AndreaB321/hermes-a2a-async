@@ -4,17 +4,21 @@ The tasks come from ``a2a_tasks.py`` (the task view of this repository): install
 file; in a checkout, it is ``scripts/a2a_tasks.py``. It is loaded from its source without writing a
 bytecode cache, and the routes read the audit logs and async records of every profile under the Hermes
 root. Nothing is written and no gateway is called. The joined tasks are kept until one of the files
-read changes (its mtime or size), a file appears or one goes away."""
+read changes (its mtime or size), a file appears or one goes away. An audit log is then read on from
+where the last read stopped (``_Tail``), and only its lines of the last ``KEEP_S`` seconds are kept and
+joined, with those of the tasks still open."""
 
 from __future__ import annotations
 
+import bisect
+import io
 import logging
 import os
 import sys
 import threading
 import time
 import types
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -111,23 +115,116 @@ def signature(root: Path) -> tuple:
 class _Snapshot:
     """The joined tasks of one signature: the data, every task's parts by key and the rows."""
 
-    def __init__(self, root: Path) -> None:
-        self.data = tasks.load(root)
+    def __init__(self, data) -> None:
+        self.data = data
         tasks.join(self.data)
         found = tasks.parts(self.data)
         self.by_key = {key: (req, s, rec) for key, req, s, rec in found}
         self.rows = tasks.build_rows(self.data, found)
 
 
+# The page's largest window is 7 days; one more day keeps every line of a task started inside it (its
+# lines follow its start) and the 30 s around it that the joins of older lines look at.
+KEEP_S = 8 * 86400
+CHUNK = 8 << 20  # bytes read at a time: a long log is parsed and pruned piece by piece
+
+
+def _keeper(data, horizon: float):
+    """Whether a parsed line is kept: written after ``horizon``, or part of a task still open (a pending
+    record names its peer task id and its context id; a line of an older version, which has neither,
+    is kept when it lies within the 30 s windows the joins use around the record)."""
+    pending = [r for r in data.records if r.kind == "pending"]
+    tids = {r.task_id for r in pending}
+    contexts = {r.context_id for r in pending if r.context_id}
+    created = sorted(r.created_at for r in pending)
+    window = tasks.RECORD_WINDOW + tasks.TEXT_WINDOW
+
+    def keep(ln) -> bool:
+        if ln.ts >= horizon or ln.tid in tids or (ln.context_id and ln.context_id in contexts):
+            return True
+        if ln.new or not created:
+            return False
+        i = bisect.bisect_left(created, ln.ts - tasks.TEXT_WINDOW)
+        return i < len(created) and created[i] <= ln.ts + window
+    return keep
+
+
+class _Tail:
+    """One audit log read incrementally. The bytes up to ``offset`` (whole lines only: a last line
+    without its newline waits for the next read) are parsed into ``lines``, of which only those
+    ``keep`` accepts stay; ``skipped`` counts the unusable lines among all of them. A file with another
+    inode or shorter than ``offset`` was replaced or truncated: it is read again from the start."""
+
+    def __init__(self) -> None:
+        self.ino: Optional[int] = None
+        self.offset = 0
+        self.lines: list = []
+        self.skipped: Counter = Counter()
+        self.refused = 0  # refused lines met so far: they number the refused rows of the file
+
+    def read(self, path: Path, keep) -> bool:
+        """Read what was appended since the last read; False when the file is unreadable."""
+        try:
+            with open(path, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                if st.st_ino != self.ino or st.st_size < self.offset:
+                    self.__init__()
+                    self.ino = st.st_ino
+                self.lines = [ln for ln in self.lines if keep(ln)]
+                fh.seek(self.offset)
+                rest = b""
+                while chunk := fh.read(CHUNK):
+                    chunk = rest + chunk
+                    end = chunk.rfind(b"\n") + 1
+                    rest = chunk[end:]
+                    if end:
+                        start = len(self.lines)
+                        self.refused = tasks.parse_lines(
+                            io.StringIO(chunk[:end].decode("utf-8", errors="replace"), newline=None),
+                            self.skipped, self.lines, self.refused)
+                        self.lines[start:] = [ln for ln in self.lines[start:] if keep(ln)]
+                        self.offset += end
+        except FileNotFoundError:
+            self.__init__()
+        except OSError:
+            self.__init__()
+            return False
+        return True
+
+
 _lock = threading.Lock()
 _cache: dict = {"signature": None, "snapshot": None}
+_tails: dict[str, _Tail] = {}
+
+
+def _read_tails(root: Path, now: float):
+    """``tasks.load(root)`` with every audit log read through its ``_Tail``; tails of logs no longer
+    under the root are dropped."""
+    seen: set = set()
+    keeper: list = []
+
+    def audit(home: str, path: Path, data) -> None:
+        if not keeper:  # the records of every home are loaded before the first audit log
+            keeper.append(_keeper(data, now - KEEP_S))
+        tail = _tails.setdefault(str(path), _Tail())
+        seen.add(str(path))
+        if not tail.read(path, keeper[0]):
+            data.skipped["unreadable file"] += 1
+            return
+        data.skipped.update(tail.skipped)
+        tasks.add_lines(home, tail.lines, data)
+
+    data = tasks.load(root, audit)
+    for path in set(_tails) - seen:
+        del _tails[path]
+    return data
 
 
 def snapshot(root: Path) -> _Snapshot:
     with _lock:
         sig = signature(root)
         if _cache["signature"] != sig or _cache["snapshot"] is None:
-            _cache["snapshot"] = _Snapshot(root)
+            _cache["snapshot"] = _Snapshot(_read_tails(root, time.time()))
             _cache["signature"] = sig
         return _cache["snapshot"]
 

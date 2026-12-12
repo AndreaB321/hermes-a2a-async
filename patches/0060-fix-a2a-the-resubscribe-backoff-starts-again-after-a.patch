@@ -1,0 +1,156 @@
+From 45400f431fc0b9ed89c91a861e0e5335b69d8146 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:29:39 +0000
+Subject: [PATCH 60/69] fix(a2a): the resubscribe backoff starts again after a
+ stream that stayed open
+
+The follow thread doubled its backoff after every stream that ended without
+an outcome and never set it back, so after five drops over a task's life
+every later drop waited the full 30 s before resubscribing.
+
+A stream that received bytes (an event or a keepalive) and stayed open at
+least max_backoff (30 s) now sets the backoff back to 1 s; only streams that
+fail one after another back off. A peer that answers and drops the stream at
+once still backs off to one resubscribe per max_backoff.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/README.md           |  3 +-
+ plugins/platforms/a2a/follower.py         | 19 +++++++--
+ tests/plugins/test_a2a_follower_upkeep.py | 51 ++++++++++++++++++++++-
+ 3 files changed, 68 insertions(+), 5 deletions(-)
+
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 8ecd99964c..95ca7c855c 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -130,7 +130,8 @@ Each async call leaves `<profile home>/a2a_pending/<task id>.json` (peer
+ name, rpc URL, task and context ids, the caller's session key and origin;
+ never a token — auth is read from `a2a_agents` each time it is used). The
+ A2A platform adapter of that profile, while connected, follows each record
+-with a `SubscribeToTask` stream (resubscribing with backoff up to 30 s) and a
++with a `SubscribeToTask` stream (resubscribing with backoff up to 30 s; after a
++stream that stayed open 30 s the backoff starts again at 1 s) and a
+ `GetTask` every 30 s while that stream is down or has sent nothing (no event,
+ no keepalive) for 60 s; these polls run up to 8 at a time, each waiting at most
+ 10 s. It picks up new records and delivers each result once.
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index 8eed01ca27..ae22edfd19 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -55,6 +55,7 @@ logger = logging.getLogger(__name__)
+ PENDING_DIR = "a2a_pending"
+ POLL_INTERVAL = 30.0  # seconds between GetTask safety-net polls / directory rescans / inject retries
+ MAX_BACKOFF = 30.0  # cap of the resubscribe backoff
++_FIRST_BACKOFF = 1.0  # the resubscribe backoff after a stream that stayed open
+ MAX_ATTEMPTS = 20  # refused injections before a record is set aside as .failed
+ MAX_PENDING = 50  # undelivered records a follower tracks; a2a_call runs blocking beyond that
+ _STREAM_READ_TIMEOUT = 90.0  # a Hermes peer sends a keepalive every 5 s
+@@ -667,11 +668,16 @@ class ResultFollower:
+     # ── following ────────────────────────────────────────────────────────────
+     def _follow(self, rec: dict) -> None:
+         """Subscription thread: stream until terminal; a stream that ends early is checked with
+-        GetTask and resubscribed with backoff (capped)."""
+-        key, backoff = _key(rec), 1.0
++        GetTask and resubscribed with backoff (capped). Only streams that fail one after another back
++        off: one that stayed open (``_stayed_open``) starts the backoff again."""
++        key, backoff = _key(rec), _FIRST_BACKOFF
+         try:
+             while not self._stop.is_set() and key not in self._delivered:
+-                outcome = self._subscribe(rec) or self._poll(rec)
++                opened = self.clock()
++                outcome = self._subscribe(rec)
++                if self._stayed_open(key, opened):
++                    backoff = _FIRST_BACKOFF
++                outcome = outcome or self._poll(rec)
+                 if outcome is not None:
+                     self._deliver(rec, *outcome)
+                     return
+@@ -686,6 +692,13 @@ class ResultFollower:
+                 self._followed.discard(key)
+                 self._activity.pop(key, None)
+ 
++    def _stayed_open(self, key: str, opened: float) -> bool:
++        """The stream opened at ``opened`` received bytes and lasted ``max_backoff``: a peer that answers
++        and drops the stream at once still backs off to one resubscribe per ``max_backoff``."""
++        with self._lock:
++            last = self._activity.get(key)
++        return last is not None and last >= opened and self.clock() - opened >= self.max_backoff
++
+     def _tick_loop(self) -> None:
+         while not self._stop.wait(self.poll_interval):
+             try:
+diff --git a/tests/plugins/test_a2a_follower_upkeep.py b/tests/plugins/test_a2a_follower_upkeep.py
+index 1b5191b5e7..c9d57389ff 100644
+--- a/tests/plugins/test_a2a_follower_upkeep.py
++++ b/tests/plugins/test_a2a_follower_upkeep.py
+@@ -5,12 +5,13 @@ its task is cancelled."""
+ 
+ from __future__ import annotations
+ 
++import contextvars
+ import threading
+ 
+ import pytest
+ 
+ from plugins.platforms.a2a import follower, protocol, tools
+-from tests.plugins.test_a2a_async_client import FakeCtx, _config, _record, _start
++from tests.plugins.test_a2a_async_client import FakeCtx, _config, _home, _record, _start
+ from tests.waiting import wait_until
+ 
+ pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
+@@ -86,3 +87,51 @@ def test_tick_polls_silent_records_concurrently_with_a_short_timeout(monkeypatch
+     monkeypatch.setattr(tools, "_http_post_json", hanging)
+     fol.tick()
+     assert not together.broken and timeouts == [10] * n
++
++
++# ── resubscribe backoff ─────────────────────────────────────────────────────
++
++class _Waits(threading.Event):
++    """A follower's stop event whose resubscribe waits (up to ``longest``) are recorded and return at once."""
++
++    def __init__(self, longest: float):
++        super().__init__()
++        self.longest, self.backoffs = longest, []
++
++    def wait(self, timeout=None):
++        if timeout is not None and timeout <= self.longest:
++            self.backoffs.append(timeout)
++            return self.is_set()
++        return super().wait(timeout)
++
++
++def test_backoff_starts_again_after_a_stream_that_stayed_open(monkeypatch, peer):
++    """Three streams dropped at once back off 1, 2, 4 s; the fourth stays open with keepalives for the
++    longest backoff, so the wait after it is 1 s again, not 8 s."""
++    _config(monkeypatch, peer.url)
++    rec = _record(peer)
++    now = [rec["created_at"]]
++    subscribed: list[int] = []
++
++    def on_subscribe():
++        subscribed.append(1)
++        if len(subscribed) == 5:
++            peer.state = protocol.STATE_COMPLETED
++
++    def on_stream(wfile):
++        if len(subscribed) == 4:
++            wfile.write(b": keepalive\n\n")
++            now[0] += 31
++
++    peer.on_subscribe, peer.on_stream = on_subscribe, on_stream
++    ctx = FakeCtx()
++    fol = follower.ResultFollower(_home(), contextvars.copy_context(), ctx, poll_interval=TICK, max_backoff=30.0,
++                                  clock=lambda: now[0])
++    fol._stop = waits = _Waits(30.0)
++    fol.start()
++    try:
++        fol.add(rec)
++        wait_until(lambda: ctx.calls, what="the result streamed on the fifth subscription")
++    finally:
++        fol.stop()
++    assert waits.backoffs == [1.0, 2.0, 4.0, 1.0]
+-- 
+2.47.3
+

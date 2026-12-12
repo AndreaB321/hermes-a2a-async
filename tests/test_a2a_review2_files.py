@@ -117,8 +117,8 @@ def test_symlinked_context_folder_refused_for_import_export_and_staging(tmp_path
     paths, notes = exchange.import_parts(parts, ctx, dest)
     assert paths == [] and len(notes) == 2, notes
     # export: a result file named through the link or at the target
-    out_parts, out_notes = exchange.export_results([str(folder / "r.bin"), str(elsewhere / "r.bin")], ctx, "task1")
-    assert out_parts == [] and len(out_notes) == 2, out_notes
+    out_parts, out_notes, protected = exchange.export_results([str(folder / "r.bin"), str(elsewhere / "r.bin")], ctx, "task1")
+    assert out_parts == [] and len(out_notes) == 2 and protected == [], out_notes
     assert all("not a real directory" in n for n in out_notes)
     # staging: a send's files are not copied through the link
     src = tmp_path / "a.txt"
