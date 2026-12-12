@@ -15,6 +15,14 @@ call that gets back the id of a delivered task (same peer and url) clears that t
 A record whose peer left the config or now points at another endpoint, or whose GetTask failed for
 ``UNREACHABLE_LIMIT``, is delivered once as lost.
 
+An async ``a2a_orchestrate`` fan-out is a group: each member record carries ``group`` (its id, mode,
+capability and every member: peer, rpc url and task id, or the inline result of a peer that failed at
+send time or answered at once). A member's terminal result is kept in its own record file, and the
+group's ONE combined message is injected once the member files say it is complete (mode ``first``: at
+the first completed member; the others then get a best-effort CancelTask). Completeness is computed
+from those files under the delivery lock, a member tombstone of the group means it was already
+injected, and on acceptance every member becomes a tombstone: no state lives only in memory.
+
 Registries are keyed by profile home (``hermes_home_key``): ``register(ctx)`` runs under the
 plugin manager's home scope, the adapter under its profile's runtime scope, and a tool call under
 its session's profile scope, so each finds its own profile's entries."""
@@ -55,23 +63,33 @@ CLEANUP_INTERVAL = 6 * 3600.0  # seconds between exchange / received-files clean
 DELIVERED_SUFFIX = ".delivered.json"  # tombstone of a delivered record
 DELIVERED_LISTED = 24 * 3600.0  # a2a_task_list shows tombstones this recent
 DELIVERED_KEPT = 7 * 86400.0  # the clean-up removes older tombstones
+RESULT_TURN_TIMEOUT = 600.0  # a result turn whose end is not seen this long after its injection counts as ended
 UNREACHABLE_LIMIT = 24 * 3600.0  # GetTask failing this long (never "not found") gives the result up
 _PEER_REMOVED = ("lost: peer '{peer}' is no longer configured (a2a_agents), so the result of this task "
                  "cannot be fetched. Send the request again if it is still needed.")
 _PEER_MOVED = ("lost: the endpoint of peer '{peer}' changed in the config (a2a_agents), so the result of this "
                "task cannot be fetched from the old endpoint. Send the request again if it is still needed.")
+_MEMBER_GONE = ("lost: the pending record of this task is gone (set aside or removed), so its result cannot "
+                "be part of this combined result.")
+_INLINE_GONE = ("lost: its text was stored with a record that is gone (set aside or removed), so it cannot be part "
+                "of this combined result.")
+_NOT_SENT = "not-sent"  # the frame label of a send-time error (no task id exists)
+REUSED_TASK_ID = "peer returned a task id that is still pending"  # a call or fan-out member refused by add / add_group
+GROUP_TEXT_CAP = 64 * 1024  # characters of one member's text in a combined fan-out message
 _PEER_UNREACHABLE = ("lost: peer unreachable. GetTask has failed for {hours:g} h, so the result of this "
                      "task is given up. Send the request again if it is still needed.")
 
 
 def cleanup_files(now: Optional[float] = None) -> int:
-    """Delete exchange and received files, and delivered-record tombstones, older than 7 days (this
-    profile's scope). Never raises."""
+    """Delete exchange and received files, delivered-record tombstones and inbound task records
+    (resume.py), older than 7 days (this profile's scope). Never raises."""
     removed = 0
     try:
         removed += exchange.cleanup(now=now)
     except Exception:
         logger.warning("A2A: file clean-up failed", exc_info=True)
+    from . import resume
+    removed += resume.cleanup(get_hermes_home(), now)
     cutoff = (now if now is not None else time.time()) - DELIVERED_KEPT
     with contextlib.suppress(OSError):
         for path in (get_hermes_home() / PENDING_DIR).glob("*" + DELIVERED_SUFFIX):
@@ -164,7 +182,7 @@ def _legacy_name(task_id: str) -> str:
     """The file name a record had before the key: the task id when plain ASCII, else its hash."""
     if protocol.is_file_safe_context_id(task_id) and 0 < len(task_id) <= 128:
         return f"{task_id}.json"
-    return f"{hashlib.sha256(task_id.encode('utf-8')).hexdigest()[:40]}.json"
+    return f"{hashlib.sha256(task_id.encode('utf-8', 'surrogatepass')).hexdigest()[:40]}.json"
 
 
 def _record_path(pending_dir: Path, rec: dict) -> Path:
@@ -180,6 +198,19 @@ def _record_path(pending_dir: Path, rec: dict) -> Path:
 
 def _tombstone(path: Path) -> Path:
     return path.with_name(path.name[:-len(".json")] + DELIVERED_SUFFIX)
+
+
+def _write_json(path: Path, rec: dict) -> None:
+    """Replace ``path`` with ``rec`` through a temp file that never stays behind. ASCII-escaped: a lone
+    surrogate in a peer's id or text cannot fail the write."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(rec), encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 def capture_caller() -> Optional[dict[str, Any]]:
@@ -208,11 +239,19 @@ def capture_caller() -> Optional[dict[str, Any]]:
 def format_result(rec: dict) -> str:
     """The message injected into the caller's session for a finished record. The peer's text is
     framed (``security.frame_peer_reply``); the plugin's own notes (lost, cancelled) are not."""
+    state = rec["result"]["state"]
+    head = (f"[A2A result] peer={rec['peer']} task={security.safe_label(rec['task_id'])} "
+            f"context={security.safe_label(rec['context_id'])} state={short_state(state)}")
+    return f"{head}\n\n{_result_body(rec)}"
+
+
+def _result_body(rec: dict) -> str:
+    """The body of a finished record (or fan-out member): framed peer text, or the plugin's note."""
     result = rec["result"]
     state, text = result["state"], result.get("text") or ""
-    context_id = security.safe_label(rec["context_id"])
-    head = (f"[A2A result] peer={rec['peer']} task={security.safe_label(rec['task_id'])} context={context_id} "
-            f"state={short_state(state)}")
+    context_id = security.safe_label(rec.get("context_id"))
+    if result.get("not_sent"):  # the send failed: the error may quote the peer
+        return security.frame_peer_reply(rec["peer"], _NOT_SENT, text)
     if state == _LOST:  # the text, if any, is the follower's own
         body = text or "The peer no longer knows this task (it may have restarted), so its result is lost. Send the request again if it is still needed."
     elif not text:
@@ -223,7 +262,69 @@ def format_result(rec: dict) -> str:
     if _norm_state(state) == protocol.STATE_INPUT_REQUIRED:
         body += (f"\n\n(The peer needs more input. Answer it by calling a2a_call with agent '{rec['peer']}' "
                  f"and context_id '{context_id}'.)")
-    return f"{head}\n\n{body}"
+    return body
+
+
+def _group_id(rec: Any) -> Optional[str]:
+    group = rec.get("group") if isinstance(rec, dict) else None
+    return str(group["id"]) if isinstance(group, dict) and group.get("id") else None
+
+
+def group_outcome(mode: Any, members: list[dict]) -> tuple[bool, Optional[dict]]:
+    """(complete, chosen member) of a fan-out group. ``first``: complete at its earliest completed
+    member; ``all`` / ``best``: once every member has a result; ``best`` then chooses the longest
+    completed reply (the blocking rule). No member completed: complete when all are done, none chosen."""
+    done = [m for m in members if isinstance(m.get("result"), dict)]
+    ok = [m for m in done if _norm_state(m["result"].get("state")) == protocol.STATE_COMPLETED]
+    if mode == "first" and ok:
+        return True, min(ok, key=lambda m: float(m["result"].get("at") or 0))
+    if len(done) < len(members):
+        return False, None
+    if mode == "best" and ok:
+        return True, max(ok, key=lambda m: len(m["result"].get("text") or ""))
+    return True, None
+
+
+def _member_head(rec: dict) -> str:
+    result = rec.get("result")
+    if not isinstance(result, dict):
+        return (f"--- peer={rec['peer']} task={security.safe_label(rec.get('task_id'))} state=not awaited "
+                f"(cancelled: mode first stops at the first success) ---")
+    if result.get("not_sent"):
+        return f"--- peer={rec['peer']} state=failed (not sent) ---"
+    return (f"--- peer={rec['peer']} task={security.safe_label(rec.get('task_id'))} "
+            f"context={security.safe_label(rec.get('context_id'))} state={short_state(result['state'])} ---")
+
+
+def _member_section(rec: dict) -> str:
+    """One member's section of a combined message; its text is cut at ``GROUP_TEXT_CAP`` characters."""
+    text = str(rec["result"].get("text") or "")
+    if len(text) <= GROUP_TEXT_CAP:
+        return f"{_member_head(rec)}\n{_result_body(rec)}"
+    body = _result_body({**rec, "result": {**rec["result"], "text": text[:GROUP_TEXT_CAP]}})
+    where = (f"a2a_task_get with agent '{rec['peer']}' and task_id '{security.safe_label(rec['task_id'])}' returns "
+             f"the full reply" if rec.get("task_id") and not rec.get("inline") else "no tool returns the rest")
+    return f"{_member_head(rec)}\n{body}\n[truncated: {len(text) - GROUP_TEXT_CAP} more characters; {where}]"
+
+
+def format_group(group: dict, members: list[dict]) -> str:
+    """The ONE message of a complete fan-out group: one framed section per member (``all``), or the
+    chosen member's section and one state line per other member (``first`` / ``best``)."""
+    mode = group.get("mode") if group.get("mode") in ("all", "first", "best") else "all"
+    _complete, chosen = group_outcome(mode, members)
+    head = (f"[A2A result] group={security.safe_label(group.get('id'))} mode={mode} "
+            f"capability={security.safe_label(group.get('capability'))} peers={len(members)}")
+    if mode == "all" or chosen is None:
+        intro = ("Combined result of an a2a_orchestrate fan-out, one section per peer:" if mode == "all"
+                 else "All peers failed; no peer completed successfully. Each peer's outcome:")
+        sections = [_member_section(m) for m in members]
+    else:
+        rule = ("the first peer to complete successfully (mode first); the others were cancelled or had failed"
+                if mode == "first" else "the longest completed reply (mode best)")
+        intro = f"Selected reply of peer {chosen['peer']}: {rule}."
+        sections = [_member_section(chosen), "Other peers:\n" + "\n".join(
+            _member_head(m) for m in members if m is not chosen)]
+    return "\n\n".join([head, intro, *sections])
 
 
 class ResultFollower:
@@ -238,6 +339,8 @@ class ResultFollower:
         self._records: dict[str, dict] = {}  # _key -> pending record (the dict also written to disk)
         self._followed: set[str] = set()  # keys with a live subscription thread
         self._delivered: set[str] = set()  # keys whose injection was accepted (or set aside)
+        self._in_flight: dict[str, float] = {}  # inbound task id -> injection time of its result turn not ended yet
+        self._lapsed: set[str] = set()  # inbound task ids whose result turn's end was never seen (RESULT_TURN_TIMEOUT)
         self._stop = threading.Event()
         self.running = False
         self._last_cleanup = time.time()  # the adapter's connect() ran one
@@ -270,26 +373,102 @@ class ResultFollower:
     # ── records ──────────────────────────────────────────────────────────────
     def _write(self, rec: dict) -> None:
         mkdir_under_hermes_home(self.pending_dir)
-        path = _record_path(self.pending_dir, rec)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
+        _write_json(_record_path(self.pending_dir, rec), rec)
 
-    def add(self, rec: dict) -> None:
-        """A new async call (tool thread): write its record, then follow it at once. The peer just
-        answered this SendMessage, so a delivered task of the same key is an old one: its tombstones
-        and delivered mark go, or the new result would never be delivered."""
+    def add(self, rec: dict) -> bool:
+        """A new async call (tool thread): write its record, then follow it at once; False, nothing
+        written, when its call is still pending here (the peer returned a task id in use: it belongs to
+        the older call). The peer just answered this SendMessage, so a delivered task of the same key is
+        an old one: its tombstones and delivered mark go, or the new result would never be delivered."""
         fresh: dict[str, Any] = {**rec, "attempts": 0}
-        key = _key(rec)
-        with self._lock:
-            self._delivered.discard(key)
-            for name in (f"{key}.json", _legacy_name(rec["task_id"])):
-                tomb = _tombstone(self.pending_dir / name)
-                if (old := _read(tomb)) is not None and _key(old) == key:
-                    with contextlib.suppress(FileNotFoundError):
-                        tomb.unlink()
+        with self._lock:  # check, write and track at once: a concurrent call cannot take the key between
+            if self._pending_here(fresh):
+                return False
+            self._forget_delivered(fresh)
             self._write(fresh)
-        self._track(fresh)
+            self._track(fresh)
+        return True
+
+    def add_group(self, recs: list[dict]) -> None:
+        """The pending members of one fan-out (tool thread), all sharing one ``group`` dict. Under the
+        delivery lock, a member whose task is still pending here (the peer returned a task id in use)
+        becomes a not-sent failure in ``group["members"]`` and gets no record; its task is left alone,
+        the id belongs to the older call. Every other record is written before any is followed, so no
+        member's delivery finds a sibling's record still missing (a missing one counts as lost). Only
+        the first record keeps the inline members' texts (``_holder_group``). A failed write removes
+        the records already written and raises: nothing of the group is followed."""
+        if not recs:
+            return
+        group = recs[0]["group"]
+        with self._lock:  # check, write and track at once: a concurrent call cannot take a key between
+            kept = self.drop_reused(group, recs)
+            light = {**group, "members": [m if m.get("task_id") else {
+                **m, "result": {k: v for k, v in m["result"].items() if k != "text"}} for m in group["members"]]}
+            fresh: list[dict[str, Any]] = [{**rec, "attempts": 0, "group": group if not i else light}
+                                           for i, rec in enumerate(kept)]
+            written = 0
+            try:
+                for rec in fresh:
+                    self._forget_delivered(rec)
+                    self._write(rec)
+                    written += 1
+            except (OSError, ValueError):
+                for rec in fresh:  # a scan that read a written file before its removal must not follow it
+                    self._delivered.add(_key(rec))
+                for rec in fresh[:written]:
+                    self._unwrite(rec)
+                raise
+            for rec in fresh:
+                self._track(rec)
+
+    def drop_reused(self, group: dict, recs: list[dict]) -> list[dict]:
+        """Under the lock: ``recs`` less those whose call is still pending here (the peer returned a task
+        id in use); each of those becomes a not-sent failure in ``group["members"]``. Its task is left
+        alone: the id belongs to the older call."""
+        live = {_key(rec) for rec in recs if self._pending_here(rec)}
+        group["members"] = [{"peer": m["peer"], "result": {"state": protocol.STATE_FAILED, "text": REUSED_TASK_ID,
+                                                           "not_sent": True}}
+                            if m.get("task_id") and _key(m) in live else m for m in group["members"]]
+        return [rec for rec in recs if _key(rec) not in live]
+
+    def _pending_here(self, rec: dict) -> bool:
+        """Under the lock: the call of ``rec``'s key is still pending in this profile: followed, or its
+        record file is on disk (written before this follower's scan loaded it), not delivered."""
+        key = _key(rec)
+        if key in self._records:
+            return True
+        if key in self._delivered:
+            return False
+        path = _record_path(self.pending_dir, rec)
+        return (old := _read(path)) is not None and _key(old) == key and not _tombstone(path).exists()
+
+    def _unwrite(self, rec: dict) -> None:
+        """Under the lock: remove the record file of a fan-out that was not started. One that cannot be
+        removed is set aside as ``.failed``, so a later scan (after a restart) never follows it."""
+        path = _record_path(self.pending_dir, rec)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+        except OSError:
+            logger.warning("A2A: could not remove the record %s of a fan-out not started; set aside as .failed",
+                           path, exc_info=True)
+            try:
+                os.replace(path, path.with_name(path.name + ".failed"))
+            except OSError:
+                logger.error("A2A: could not set aside the record %s of a fan-out not started; remove it by hand",
+                             path, exc_info=True)
+
+    def _forget_delivered(self, rec: dict) -> None:
+        """Under the lock: the peer just answered a SendMessage with this task id, so a delivered task of
+        the same key is an old one: its tombstones and delivered mark go."""
+        key = _key(rec)
+        self._delivered.discard(key)
+        for name in (f"{key}.json", _legacy_name(rec["task_id"])):
+            tomb = _tombstone(self.pending_dir / name)
+            if (old := _read(tomb)) is not None and _key(old) == key:
+                with contextlib.suppress(FileNotFoundError):
+                    tomb.unlink()
 
     def _track(self, rec: dict) -> None:
         key = _key(rec)
@@ -507,16 +686,32 @@ class ResultFollower:
         self.scan()
         with self._lock:
             records = list(self._records.values())
+        groups: set[str] = set()  # fan-out groups already checked in this tick
         for rec in records:
             if self._stop.is_set():
                 return
             try:
-                if isinstance(result := rec.get("result"), dict):
-                    self._deliver(rec, result["state"], result.get("text", ""))
-                elif (outcome := self._poll(rec)) is not None:
-                    self._deliver(rec, *outcome)
+                self._tick_one(rec, groups)
             except Exception:  # one bad record must not stop the others
                 logger.warning("A2A: async result follower tick failed for task %s", rec.get("task_id"), exc_info=True)
+
+    def _tick_one(self, rec: dict, groups: set[str]) -> None:
+        """Deliver a kept result, else GetTask. A fan-out group is checked (and a refused combined
+        injection retried) once per tick, by its first member in the tick."""
+        with self._lock:
+            if self._stale(rec):
+                return
+        gid = _group_id(rec)
+        first = gid is not None and gid not in groups
+        if gid is not None:
+            groups.add(gid)
+        if isinstance(result := rec.get("result"), dict):
+            if gid is None or first:
+                self._deliver(rec, result["state"], result.get("text", ""))
+        elif (outcome := self._poll(rec)) is not None:
+            self._deliver(rec, *outcome)
+        elif first:
+            self._deliver_group(rec)
 
     # ── delivery ─────────────────────────────────────────────────────────────
     def _stale(self, rec: dict) -> bool:
@@ -538,65 +733,271 @@ class ResultFollower:
     def _deliver(self, rec: dict, state: str, text: str) -> bool:
         """Persist and inject one terminal result; True when the injection was accepted. Holding the
         lock, the delivered set and the record file change together, so a second sighting (stream and
-        poll, or a reload) never injects again."""
-        tid, key = rec["task_id"], _key(rec)
+        poll, or a reload) never injects again. A fan-out member goes to its group instead."""
+        if rec.get("group"):
+            return self._deliver_member(rec, state, text)
+        from . import chain
+        # The gateway's authorization may read pairing state from disk: asked before the lock, decided under it.
+        allowed = chain.authorize_delivery(self, rec) if isinstance(rec.get("inbound"), dict) else None
         with self._lock:
-            if self._stop.is_set():
+            delivered = self._deliver_locked(rec, state, text, allowed)
+        if isinstance(delivered, str):  # made serving an inbound task it can no longer be delivered to
+            chain.undeliverable(self, rec, delivered)
+        return delivered is True
+
+    def _deliver_locked(self, rec: dict, state: str, text: str, allowed: bool | None = None) -> bool | str:
+        """``_deliver`` under the lock; for ``rec`` made serving an inbound task, the gate (``chain.ENDED``
+        or ``chain.DENIED``) that retires it undelivered (``allowed``: ``chain.authorize_delivery``)."""
+        tid, key = rec["task_id"], _key(rec)
+        if self._stop.is_set():
+            return False
+        if self._stale(rec):
+            return False
+        if "result" not in rec:
+            rec["result"] = {"state": state, "text": text}
+        if not rec.get("persisted"):
+            protocol.persist_message(rec["context_id"], "agent", text or f"[{short_state(state)}]", tid)
+            protocol.metrics.inbound_total += 1
+            rec["persisted"] = True
+        path = _record_path(self.pending_dir, rec)
+        if _norm_state(state) == protocol.STATE_CANCELED and (
+                rec.get("caller_cancelled") or (_read(path) or {}).get("caller_cancelled")):
+            # a2a_task_cancel asked for it and already told the caller: nothing to inject. The file
+            # is re-read because the tool may have marked it from another process.
+            self._delivered.add(key)
+            self._records.pop(key, None)
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+            logger.info("A2A: task %s from %s cancelled by the caller; no result injected", tid, rec["peer"])
+            return False
+        if isinstance(rec.get("inbound"), dict):
+            from . import chain
+            if (gate := chain.delivery_gate(self, rec, allowed)) != chain.OPEN:
+                if gate != chain.BUSY:
+                    return gate
+                self._write(rec)  # the inbound session runs (or is about to run) a turn: the next tick retries
                 return False
-            if self._stale(rec):
-                return False
-            if "result" not in rec:
-                rec["result"] = {"state": state, "text": text}
-            if not rec.get("persisted"):
-                protocol.persist_message(rec["context_id"], "agent", text or f"[{short_state(state)}]", tid)
-                protocol.metrics.inbound_total += 1
-                rec["persisted"] = True
-            path = _record_path(self.pending_dir, rec)
-            if _norm_state(state) == protocol.STATE_CANCELED and (
-                    rec.get("caller_cancelled") or (_read(path) or {}).get("caller_cancelled")):
-                # a2a_task_cancel asked for it and already told the caller: nothing to inject. The file
-                # is re-read because the tool may have marked it from another process.
-                self._delivered.add(key)
-                self._records.pop(key, None)
-                with contextlib.suppress(FileNotFoundError):
-                    path.unlink()
-                logger.info("A2A: task %s from %s cancelled by the caller; no result injected", tid, rec["peer"])
-                return False
-            if self._inject(rec, format_result(rec)):
-                # Accepted only means scheduled: keep the result as a tombstone, never re-delivered.
-                self._delivered.add(key)
-                self._records.pop(key, None)
-                rec["delivered_at"] = self.clock()
-                try:
-                    self._write(rec)
-                    os.replace(path, _tombstone(path))
-                except OSError:
-                    logger.warning("A2A: could not keep the delivered result of task %s", tid, exc_info=True)
-                    with contextlib.suppress(OSError):
-                        path.unlink()
-                logger.info("A2A: delivered async result of task %s (%s) from %s", tid, short_state(state), rec["peer"])
-                return True
-            rec["attempts"] = int(rec.get("attempts", 0)) + 1
-            if rec["attempts"] >= self.max_attempts:
-                logger.error("A2A: result of task %s from %s was refused %d times; kept as %s.failed (check "
-                             "plugins.entries.%s.allow_gateway_injection and the caller session)", tid, rec["peer"],
-                             rec["attempts"], path.name, getattr(self.ctx, "plugin_id", "?"))
+        if self._inject(rec, format_result(rec)):
+            # Accepted only means scheduled: keep the result as a tombstone, never re-delivered. The
+            # inbound task counts it as outstanding until the adapter sees its turn end (in_flight).
+            if inbound := _inbound_task(rec):
+                self._in_flight[inbound] = self.clock()
+                self._lapsed.discard(inbound)
+            self._delivered.add(key)
+            self._records.pop(key, None)
+            rec["delivered_at"] = self.clock()
+            try:
                 self._write(rec)
+                os.replace(path, _tombstone(path))
+            except OSError:
+                logger.warning("A2A: could not keep the delivered result of task %s", tid, exc_info=True)
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            logger.info("A2A: delivered async result of task %s (%s) from %s", tid, short_state(state), rec["peer"])
+            return True
+        rec["attempts"] = int(rec.get("attempts", 0)) + 1
+        if rec["attempts"] >= self.max_attempts:
+            logger.error("A2A: result of task %s from %s was refused %d times; kept as %s.failed (check "
+                         "plugins.entries.%s.allow_gateway_injection and the caller session)", tid, rec["peer"],
+                         rec["attempts"], path.name, getattr(self.ctx, "plugin_id", "?"))
+            self._write(rec)
+            with contextlib.suppress(OSError):
+                os.replace(path, path.with_name(path.name + ".failed"))
+            self._delivered.add(key)
+            self._records.pop(key, None)
+        else:
+            logger.warning("A2A: result of task %s not accepted for injection (attempt %d); retrying next tick",
+                           tid, rec["attempts"])
+            self._write(rec)
+        return False
+
+    # ── fan-out groups ───────────────────────────────────────────────────────
+    def _deliver_member(self, rec: dict, state: str, text: str) -> bool:
+        """A fan-out member's terminal result: kept in its record file, where a restarted follower finds
+        it, then the group is checked. A member cancelled by hand counts as cancelled."""
+        with self._lock:
+            if self._stop.is_set() or self._stale(rec):
+                return False
+            if "result" not in rec or not rec.get("persisted"):
+                rec.setdefault("result", {"state": state, "text": text, "at": self.clock()})
+                if not rec.get("persisted"):
+                    protocol.persist_message(rec["context_id"], "agent", text or f"[{short_state(state)}]", rec["task_id"])
+                    protocol.metrics.inbound_total += 1
+                    rec["persisted"] = True
+                self._write(rec)
+        return self._deliver_group(rec)
+
+    def _deliver_group(self, rec: dict) -> bool:
+        """Inject the ONE combined message of ``rec``'s group once it is complete; True when accepted.
+        Under the delivery lock the group is read back from its member records, so stream, poll, tick
+        and a restarted follower agree and only one of them injects; on acceptance every member becomes
+        a tombstone. Members still running then get a best-effort CancelTask, outside the lock."""
+        with self._lock:
+            if self._stop.is_set() or self._stale(rec):
+                return False
+            group = self._holder_group(rec["group"])
+            members, delivered = self._group_members(group)
+            if delivered:  # injected before a restart that came ahead of retiring every member
+                cancel = self._retire(members)
+            else:
+                if not group_outcome(group.get("mode"), members)[0]:
+                    return False
+                if not self._inject(rec, format_group(group, members)):
+                    self._group_refused(members)
+                    return False
+                cancel = self._retire(members)
+                logger.info("A2A: delivered the combined result of fan-out group %s (%d peers)", group["id"],
+                            len(members))
+        for target in cancel:
+            self._cancel_member(target)
+        return not delivered
+
+    def _holder_group(self, group: dict) -> dict:
+        """Under the lock: ``group`` as kept by its first member record (live or on disk), the only one
+        that keeps the inline members' texts (``add_group``); ``group`` itself when that record is gone."""
+        first = next((m for m in group.get("members") or [] if m.get("task_id")), None)
+        if first is None:
+            return group
+        rec = self._records.get(_key(first))
+        if _group_id(rec) != group["id"]:
+            rec = _read(_record_path(self.pending_dir, first))
+        return rec["group"] if rec is not None and _group_id(rec) == group["id"] else group
+
+    def _group_members(self, group: dict) -> tuple[list[dict], bool]:
+        """Under the lock: (members of ``group`` as records, already delivered). A member with a task
+        is its live or on-disk record; one without is its inline result (failed at send time, answered
+        at once); one whose record is gone is lost. A member tombstone of this group means delivered."""
+        gid, members, delivered = group["id"], [], False
+        for m in group.get("members") or []:
+            if not m.get("task_id"):
+                result = m.get("result") or {"state": _LOST, "text": ""}
+                if "text" not in result and not result.get("not_sent"):  # kept by a holder record now gone
+                    result = {"state": _LOST, "text": _INLINE_GONE}
+                members.append({"peer": m.get("peer", "?"), "task_id": "", "context_id": m.get("context_id", ""),
+                                "result": result, "inline": True})
+                continue
+            path = _record_path(self.pending_dir, m)
+            rec = self._records.get(_key(m))
+            if _group_id(rec) != gid:
+                rec = _read(path)
+            if rec is not None and _group_id(rec) == gid:
+                members.append(rec)
+            elif _group_id(_read(_tombstone(path))) == gid:
+                delivered = True
+            else:
+                members.append({**m, "context_id": "", "result": {"state": _LOST, "text": _MEMBER_GONE},
+                                "inline": True})
+        return members, delivered
+
+    def _retire(self, members: list[dict]) -> list[dict]:
+        """Under the lock: every member record of a delivered group becomes a tombstone; returns those
+        that had no result yet (mode first), kept as cancelled, to be sent CancelTask."""
+        cancel, now = [], self.clock()
+        for rec in members:
+            if rec.get("inline"):
+                continue
+            key, path = _key(rec), _record_path(self.pending_dir, rec)
+            if not isinstance(rec.get("result"), dict):
+                rec["result"] = {"state": protocol.STATE_CANCELED, "text": ""}
+                cancel.append(dict(rec))
+            self._delivered.add(key)
+            self._records.pop(key, None)
+            rec["delivered_at"] = now
+            try:
+                self._write(rec)
+                os.replace(path, _tombstone(path))
+            except OSError:
+                logger.warning("A2A: could not keep the delivered result of task %s", rec["task_id"], exc_info=True)
+                with contextlib.suppress(OSError):
+                    path.unlink()
+        return cancel
+
+    def _group_refused(self, members: list[dict]) -> None:
+        """Under the lock: the combined injection was refused. Every member record counts the attempt;
+        at ``max_attempts`` they are all set aside as ``.failed``."""
+        recs = [rec for rec in members if not rec.get("inline")]
+        attempts = max((int(rec.get("attempts", 0)) for rec in recs), default=0) + 1
+        gid = _group_id(recs[0]) if recs else "?"
+        for rec in recs:
+            rec["attempts"] = attempts
+            self._write(rec)
+            if attempts >= self.max_attempts:
+                path = _record_path(self.pending_dir, rec)
                 with contextlib.suppress(OSError):
                     os.replace(path, path.with_name(path.name + ".failed"))
-                self._delivered.add(key)
-                self._records.pop(key, None)
-            else:
-                logger.warning("A2A: result of task %s not accepted for injection (attempt %d); retrying next tick",
-                               tid, rec["attempts"])
-                self._write(rec)
-            return False
+                self._delivered.add(_key(rec))
+                self._records.pop(_key(rec), None)
+        if attempts >= self.max_attempts:
+            logger.error("A2A: combined result of fan-out group %s was refused %d times; its records are kept as "
+                         ".failed (check plugins.entries.%s.allow_gateway_injection and the caller session)", gid,
+                         attempts, getattr(self.ctx, "plugin_id", "?"))
+        else:
+            logger.warning("A2A: combined result of fan-out group %s not accepted for injection (attempt %d); "
+                           "retrying next tick", gid, attempts)
+
+    def _cancel_member(self, rec: dict) -> None:
+        """Best-effort CancelTask of a member no longer awaited."""
+        from . import tools
+        try:
+            tools._task_rpc("CancelTask", {**rec, "pending": True})
+        except Exception:
+            logger.debug("A2A: CancelTask of fan-out member %s at %s failed", rec["task_id"], rec["rpc_url"],
+                         exc_info=True)
+
+    # ── chained calls (made serving an inbound task, see chain.py) ─────────
+    def serving(self, task_id: str) -> list[dict]:
+        """The undelivered records of calls made serving inbound task ``task_id``."""
+        with self._lock:
+            return [rec for rec in self._records.values() if _inbound_task(rec) == task_id]
+
+    def outstanding(self, task_id: str) -> int:
+        """Calls of inbound task ``task_id`` not delivered yet, plus its result turn still running."""
+        with self._lock:
+            return len(self.serving(task_id)) + self.in_flight(task_id)
+
+    def in_flight(self, task_id: str) -> bool:
+        """A result injected for ``task_id`` whose turn has not ended. A mark older than
+        ``RESULT_TURN_TIMEOUT`` is dropped (logged): no turn ran for it (refused at dispatch)."""
+        with self._lock:
+            since = self._in_flight.get(task_id)
+            if since is not None and self.clock() - since > RESULT_TURN_TIMEOUT:
+                logger.warning("A2A: no end seen of the result turn injected for task %s %gs ago; it counts as "
+                               "ended with no reply", task_id, RESULT_TURN_TIMEOUT)
+                del self._in_flight[task_id]
+                self._lapsed.add(task_id)
+                since = None
+            return since is not None
+
+    def end_in_flight(self, task_id: str) -> bool:
+        """A turn other than ``task_id``'s own ended in its session: its result turn (if one ran) ended."""
+        with self._lock:
+            return self._in_flight.pop(task_id, None) is not None
+
+    def lapsed(self, task_id: str) -> bool:
+        """``task_id``'s last result turn was dropped by ``RESULT_TURN_TIMEOUT``, not seen to end."""
+        with self._lock:
+            return task_id in self._lapsed
+
+    def forget_task(self, task_id: str) -> None:
+        """Inbound task ``task_id`` ended: nothing of it stays in flight."""
+        with self._lock:
+            self._in_flight.pop(task_id, None)
+            self._lapsed.discard(task_id)
+
+    def retire_unserved(self, recs: list[dict]) -> list[dict]:
+        """Records whose inbound task ended become tombstones, nothing injected; returns those whose
+        peer task may still run (to be cancelled)."""
+        with self._lock:
+            live = [rec for rec in recs if not self._stale(rec)]
+            running = [dict(rec) for rec in live if not _peer_terminal(rec)]
+            self._retire(live)
+        return running
 
     # ── tool-side helpers ────────────────────────────────────────────────────
-    def at_capacity(self) -> bool:
-        """Whether this follower already tracks ``MAX_PENDING`` undelivered records."""
+    def at_capacity(self, adding: int = 1) -> bool:
+        """Whether ``adding`` more undelivered records would pass the ``MAX_PENDING`` this follower tracks."""
         with self._lock:
-            return len(self._records) >= MAX_PENDING
+            return len(self._records) + adding > MAX_PENDING
 
     def injection_allowed(self) -> bool:
         """Whether this profile's config grants the plugin gateway injection (same key the host reads)."""
@@ -657,6 +1058,39 @@ def _read(path: Path) -> Optional[dict]:
     return None
 
 
+def _inbound_task(rec: Any) -> str:
+    inbound = rec.get("inbound") if isinstance(rec, dict) else None
+    return str(inbound.get("task_id") or "") if isinstance(inbound, dict) else ""
+
+
+def _peer_terminal(rec: dict) -> bool:
+    """The record holds a result the peer will not change (input-required still runs there)."""
+    result = rec.get("result")
+    return isinstance(result, dict) and _norm_state(result.get("state")) in protocol.TERMINAL_STATES
+
+
+def retire_records(unserved) -> list[dict]:
+    """With no follower running yet (adapter ``connect``): each pending record of a call made serving
+    an inbound task for which ``unserved(task_id)`` holds becomes its tombstone, nothing injected;
+    returns those whose peer task may still run (to be cancelled)."""
+    cancel, pending_dir = [], get_hermes_home() / PENDING_DIR
+    for rec in list_records():
+        if not (task_id := _inbound_task(rec)) or not unserved(task_id):
+            continue
+        path = _record_path(pending_dir, rec)
+        if not _peer_terminal(rec):
+            cancel.append(dict(rec))
+        if not isinstance(rec.get("result"), dict):
+            rec["result"] = {"state": protocol.STATE_CANCELED, "text": ""}
+        rec["delivered_at"] = time.time()
+        try:
+            _write_json(_tombstone(path), rec)
+            path.unlink()
+        except OSError:
+            logger.warning("A2A: could not retire the record of task %s", rec["task_id"], exc_info=True)
+    return cancel
+
+
 def find_records(task_id: str) -> list[dict]:
     """This profile's pending records of ``task_id``: one per peer that returned that id, oldest first."""
     return [rec for rec in list_records() if rec["task_id"] == task_id]
@@ -696,9 +1130,7 @@ def update_record(target: dict, **fields: Any) -> Optional[dict]:
     if (rec := _read(path)) is None:
         return None
     rec.update(fields)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    _write_json(path, rec)
     return rec
 
 
@@ -711,8 +1143,11 @@ def new_record(*, peer: str, rpc_url: str, task_id: str, context_id: str, tenant
         rec["tenant"] = tenant
     if peer_url:  # the configured url of the peer now: what a later config change is compared with
         rec["peer_origin"] = origin_key(peer_url)
+    if caller.get("inbound"):  # made serving an inbound A2A task (chain.py)
+        rec["inbound"], rec["hop"] = dict(caller["inbound"]), int(caller.get("hop") or 0)
     return rec
 
 
-__all__ = ["ResultFollower", "capture_caller", "current_follower", "find_delivered", "find_records", "format_result",
+__all__ = ["ResultFollower", "capture_caller", "current_follower", "find_delivered", "find_records", "format_group",
+           "format_result", "group_outcome",
            "list_delivered", "list_records", "new_record", "register_context", "start_follower", "stop_follower", "task_request", "update_record"]

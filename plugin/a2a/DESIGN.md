@@ -27,6 +27,30 @@ must not touch core files.** A2A now lives entirely under
   `<profile home>/a2a_pending/`, and the result injected later by the
   follower (below); blocking fallback when the profile has no running
   follower, no `allow_gateway_injection` grant, or no caller session.
+  Inside a turn serving an inbound async task the call may be async too
+  (chain A -> B -> C, `chain.py`): the record names the inbound task and
+  its hop; the task stays working while calls are outstanding, a result
+  counting until its injected turn ends. That turn is recognised exactly,
+  never as "another turn on the context" (a process notice of the task's
+  own background process may run first): under a session authority (every
+  production gateway) the gateway runs it in the session's FIFO with no
+  adapter guard and no `on_processing_complete`, and its reply reaches
+  `send()` anchored to nothing (an internal event), so its end is read in
+  `send_final_ledgered`, whose event id is the producer identity
+  `["plugin", plugin id, session key, nonce]` for this plugin and the
+  task's session; without an authority, `on_processing_complete` sees the
+  event carrying this plugin's `hermes_plugin_injection` marker. A result
+  turn ending with no reply under an authority is seen by nothing: its
+  mark is dropped after 10 min (not while the runner's
+  `_is_session_running` still reports the session's turn) and the task
+  then fails. The delivery gate also asks that runner predicate, so a
+  result is never injected while the calling turn runs. One
+  result turn at a time per task; a result turn ending with no reply fails
+  a task that waits for nothing else; results go only into a still-open
+  task (else retired and cancelled at the peer); the calling peer must
+  pass the gateway's injection authorization (`A2A_ALLOWED_USERS`, ...)
+  when the call is made and again at delivery (else the call is retired
+  and the task fails), and the hop must be below 3.
 - `a2a_list()` — configured peers + persisted conversations + metrics.
 - `a2a_history(context_id, limit?)` — recall a persisted conversation
   (this is the production consumer of the persistence layer).
@@ -110,6 +134,54 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
   the base adapter holds no running or queued turn for its session key
   (`_active_sessions` / `_pending_messages`, read-only); an unknown session key
   is never failed.
+- **Async tasks across a gateway restart** (`resume.py`): each admitted
+  async task is recorded atomically (0600) in `a2a_inbound/<task id>.json`:
+  ids, peer/owner/agent slug/tenant, the framed request as the agent read it
+  (already `wrap_inbound`, file notes included), hop, created time, `resumes`.
+  The record goes at every terminal transition (`TaskStore.on_terminal`:
+  reply, CancelTask, orphan sweep, refusal), so a task cancelled after the
+  stop suspended it is never resumed. The hook runs after the task's watchers
+  resolve and is guarded (a failure is logged); a record that cannot be
+  removed is rewritten in place as `done` (or, failing that, its id is kept in
+  memory for the process lifetime), and restore drops a `done` record, one so
+  remembered, or one whose task is terminal in the store without dispatching
+  or failing it. Only a gateway stop suspends: at
+  `disconnect()` while the runner drains, or when the drain interrupts the
+  turn (outcome SUCCESS with no reply, or the expected cancel CANCELLED; a
+  FAILURE outcome fails the task as outside a drain). A recorded task is then
+  not failed: its Future resolves as `suspended` (never shown to a caller or
+  audited as a state), its streams end, nothing is recorded or retired, and
+  until `disconnect()` `chain.delivery_gate` answers BUSY for its chained
+  results (kept for the resumed task). The waiter records the suspension
+  only if the task is still live, under `_pending_lock` (the lock the
+  terminal hook clears it under, retiring its chained calls on a thread of
+  its own); the orphan sweep skips suspended tasks; and when the runner stops
+  draining without a restart (restart-when-idle abandoned), the watchdog
+  fails a task suspended for more than 120 s as interrupted. A disconnect without a drain (a
+  platform reconcile, whose old turn may still run) fails the task with
+  `[agent shutting down]` as before.
+  `connect()` restores each record before `chain.retire_orphaned_outbound`
+  (which therefore keeps the calls of restored tasks): same ids, WORKING,
+  `resumes` written as 1 *before* the turn is dispatched through the same
+  `_dispatch` path as a new task, the turn text being a fixed notice line
+  followed by the stored framed request (the peer's text stays inside its
+  delimiters, after the notice). Already resumed once, older than 24 h, or
+  `resume_after_restart: false`, the gateway not ready, or its session
+  running or queuing a turn (this adapter's guards or the runner's
+  `_is_session_running`) -> FAILED with the interrupted text (the caller's
+  single failure). Before dispatching, restore clears the gateway's own
+  resume-pending flag of the session (`session_store.clear_resume_pending`),
+  so the gateway's startup auto-resume does not run it a second time; it
+  clears it too when it fails the task, except when the session runs a turn.
+  Not handled: restore dispatches every resumable task at once, without
+  pacing; and a resumed turn that finishes before the follower's background
+  load of its records completes does not wait for its outstanding chained
+  calls (the agent's turn would have to beat a local file scan). A
+  symlinked `a2a_inbound` folder is not used; symlinked records are skipped
+  and records are opened with `O_NOFOLLOW`. A malformed record, unsafe ids or a context that
+  already has a live task -> renamed `*.bad`. Records and `*.bad` files older
+  than 7 days go with the periodic file clean-up. Blocking tasks are never
+  recorded and still fail at a restart.
 - **Background work of an async task:** the terminal tool caps foreground
   commands, so the agent may move a long one to a background process and end
   its turn with an interim answer, then answer for real in the turn the
@@ -225,6 +297,19 @@ Once per process run: `_deliver` checks and
 updates an in-memory delivered set and deletes the record under one lock, and
 stop takes the same lock, so stream + poll + reload cannot inject twice. A crash between an accepted
 injection and the tombstone rename delivers the result again after restart.
+An async `a2a_orchestrate` fan-out is a group: every member record carries
+`group` (id, mode, capability, and every member as peer + RPC URL + task id,
+or the inline result of a peer that failed at send time or answered at once).
+All member records are written under the delivery lock before any is
+followed. A member's terminal result is written into its own record file; the
+group is then read back from the member files under the same lock and, once
+complete, ONE combined message is injected and every member file becomes a
+tombstone. A member tombstone of the group means already delivered (the rest
+are retired silently); a missing member record counts as lost; a refused
+injection counts an attempt on every member file. Nothing lives only in
+memory, so a restart between members finishing still delivers once. Mode
+`first` completes at the earliest completed member and sends a best-effort
+`CancelTask` to the members still running.
 Injection prefers the caller's `session_key` (captured like kanban's notify
 target); the `SessionSource`-shaped origin is used only when no key was
 captured. The injected text ends with a note that it is a remote agent's
@@ -316,7 +401,11 @@ them (#11025 requirement). The `a2a_history` tool recalls them by context id.
   task. A blocking task queued behind another one's turn is only marked
   CANCELED and its waiter resolved: the running turn goes on, and its own
   turn, if it still runs, completes nothing. The caller's follower injects a
-  short "cancelled" note for a CANCELED result.
+  short "cancelled" note for a CANCELED result. A cancel that stops the turn
+  also stops, with the registry's `kill_process` (output consumed, so no exit
+  notice starts a turn; best effort per process), the task's background
+  processes: those of its session absent from the set recorded at dispatch,
+  which a blocking task gets only when it is first on its context.
 - **DID / Ed25519 identity, OAuth2 scopes, x402 micropayments** (#14559
   bindu) — heavy, niche; revisit if there's real demand.
 
@@ -330,6 +419,7 @@ plugins/platforms/a2a/
 ├── follower.py      # follows async tasks, injects their results
 ├── exchange.py      # same-host file exchange
 ├── ask.py           # side question on a running task (hermes/askTask)
+├── resume.py        # async tasks resumed after a gateway restart
 ├── card_signature.py # Agent Card signing and verification
 ├── protocol.py      # Agent Card, JSON-RPC framing, task store, persistence
 ├── security.py      # auth/identity, injection filters, redaction, audit

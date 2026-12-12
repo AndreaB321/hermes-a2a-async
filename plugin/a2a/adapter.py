@@ -32,7 +32,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.config import Platform
 from gateway.platforms._shared import coerce_port as _to_int, get_scoped_secret as _get_scoped_secret
 
-from . import ask, exchange, follower, protocol, security
+from . import ask, chain, exchange, follower, protocol, resume, security
 
 logger = logging.getLogger(__name__)
 
@@ -106,15 +106,16 @@ _QUEUED_BEHIND_CANCELLED_TEXT = ("[not run: this message was queued behind the t
                                  "the turn was stopped and this message discarded with it. Send it again.]")
 
 
-def _notifying_processes(session_key: str) -> frozenset[str]:
-    """Registry ids of the running background processes of gateway session ``session_key`` that will
-    notify the session when they exit (``notify_on_complete``; the per-session listing)."""
+def _session_processes(session_key: str, *, notifying: bool = False) -> frozenset[str]:
+    """Registry ids of the running background processes of gateway session ``session_key`` (the
+    per-session listing); with ``notifying``, only those that will notify the session when they exit
+    (``notify_on_complete``)."""
     if not session_key:
         return frozenset()
     try:
         from terminal_backends.process_registry import process_registry
         return frozenset(p["session_id"] for p in process_registry.list_sessions(session_key=session_key)
-                         if p.get("status") == "running" and p.get("notify_on_complete"))
+                         if p.get("status") == "running" and (p.get("notify_on_complete") or not notifying))
     except Exception:
         logger.debug("A2A: process registry unavailable", exc_info=True)
         return frozenset()
@@ -415,6 +416,7 @@ class A2AAdapter(BasePlatformAdapter):
         self._follower: Optional[follower.ResultFollower] = None  # async a2a_call results of this profile
         # Per-adapter protocol state (not module-global).
         self.tasks, self._turns, self._rate_limiter = protocol.TaskStore(), protocol.TurnTracker(), protocol.RateLimiter()
+        self.tasks.on_terminal = self._task_terminal
         # Pending reply futures: task_id -> (context_id, Future). _pending_order keeps per-context
         # FIFO so adapter.send() — which only knows the context — resolves the oldest task.
         self._pending: dict[str, tuple[str, Future]] = {}
@@ -432,10 +434,14 @@ class A2AAdapter(BasePlatformAdapter):
         # context_id -> task_id (one live async task per context; a new message there is refused).
         self._async_tasks: dict[str, tuple[str, str, float]] = {}
         self._async_contexts: dict[str, str] = {}
+        # context_id -> async task the stop suspended (resume.py) until disconnect: its chained results wait.
+        self._suspended: dict[str, str] = {}
+        self._suspended_at: dict[str, float] = {}  # task id -> when (``resume.fail_abandoned``)
         # context_id -> blocking tasks past the busy check and not yet pending (``_context_busy``).
         self._admitting: dict[str, set[str]] = {}
-        # task_id -> notifying processes its session already ran when it was dispatched (an earlier
-        # task's): the task never waits for them.
+        # task_id -> background processes its session already ran when it was dispatched (an earlier
+        # task's): the task never waits for them and its cancel never stops them. Recorded for an
+        # async task and for a blocking task dispatched first on its context (``_admit_task``).
         self._bg_baseline: dict[str, frozenset[str]] = {}
         # D9 result files. task_id -> session key of its turn; final reply text held until the
         # turn's attachments are in; attachment paths sent during the turn.
@@ -446,6 +452,7 @@ class A2AAdapter(BasePlatformAdapter):
         # Async tasks waiting for background work: task_id -> {"reply": the final reply that made it
         # wait, "idle_since": when the watchdog first saw no such process or turn (None meanwhile)}.
         self._awaiting_bg: dict[str, dict] = {}
+        self._task_hops: dict[str, int] = {}  # async task_id -> its chain hop (chain.py)
 
     @property
     def name(self) -> str:
@@ -487,6 +494,9 @@ class A2AAdapter(BasePlatformAdapter):
             logger.error("A2A: exposed on non-loopback bind %s with no A2A_TRUSTED_PEERS; every dispatch will be refused (403). "
                          "Set A2A_TRUSTED_PEERS, or A2A_ALLOW_ALL_USERS=true for a trusted network.", self.host)
         self._wire_plugin_handlers(None)  # plugin-registered native handlers
+        self._suspended.clear()  # a stop's late waiter thread may have added one after disconnect()
+        resume.restore(self)  # async tasks a restart interrupted come back first (resume.py) ...
+        chain.retire_orphaned_outbound(self)  # ... so this keeps their calls; before the follower delivers any
         self._follower = follower.start_follower(self._scope_ctx)
         scope = self._scope_ctx.copy()
         _daemon_thread(lambda: scope.run(follower.cleanup_files), "a2a-files-cleanup")
@@ -504,11 +514,17 @@ class A2AAdapter(BasePlatformAdapter):
                 self._httpd.shutdown()
                 self._httpd.server_close()
             self._httpd = None
-        # Fail any in-flight replies so blocked HTTP threads don't hang.
+        # Fail any in-flight replies so blocked HTTP threads don't hang. Only a gateway stop suspends a
+        # persisted async task for the next start (resume.py): after any other disconnect (a platform
+        # reconcile) its turn may still run, and a resume would run the request a second time.
+        draining = self._gateway_draining()
         with self._pending_lock:
             for tid in list(self._pending):
-                self._resolve_locked(tid, protocol.STATE_FAILED, "[agent shutting down]")
+                self._resolve_locked(tid, *((resume.SUSPENDED, "") if draining and resume.persisted(self, tid)
+                                            else (protocol.STATE_FAILED, "[agent shutting down]")))
             self._pending.clear()
+            self._suspended.clear()
+            self._suspended_at.clear()
             self._pending_order.clear()
             self._active_tasks.clear()
             self._async_tasks.clear()
@@ -518,6 +534,7 @@ class A2AAdapter(BasePlatformAdapter):
             self._deferred.clear()
             self._deferred_timers.clear()
             self._awaiting_bg.clear()
+            self._task_hops.clear()
 
     def _watchdog_loop(self) -> None:
         """Background thread that fails orphaned tasks (keeps them queryable)."""
@@ -529,9 +546,10 @@ class A2AAdapter(BasePlatformAdapter):
                 logger.debug("A2A: watchdog error", exc_info=True)
 
     def _fail_orphans_once(self) -> list[str]:
-        """Fail stale tasks that no request still owns."""
+        """Fail stale tasks that no request still owns (a task the stop suspended waits for the next start)."""
+        resume.fail_abandoned(self)
         with self._pending_lock:
-            active_tasks = set(self._active_tasks)
+            active_tasks = set(self._active_tasks) | set(self._suspended.values())
         timeout = _orphan_timeout()
         failed = self.tasks.fail_orphans(timeout, exclude=active_tasks)
         for tid in failed:
@@ -564,7 +582,9 @@ class A2AAdapter(BasePlatformAdapter):
                        for tid in self._awaiting_bg]
         settled = []
         for tid, session_key, baseline in waiting:
-            busy = self._session_running(session_key) or bool(_notifying_processes(session_key) - baseline)
+            busy = (chain.session_busy(self, session_key) or bool(_session_processes(session_key, notifying=True) - baseline)
+                    or chain.outstanding(self, tid) > 0)
+            unanswered = not busy and chain.lapsed(self, tid)  # its last result turn was never seen to end
             with self._pending_lock:
                 state = self._awaiting_bg.get(tid)
                 if state is None or busy or state["idle_since"] is None:
@@ -573,10 +593,12 @@ class A2AAdapter(BasePlatformAdapter):
                     continue
                 if now - state["idle_since"] < _BACKGROUND_SETTLE:
                     continue
-                done = self._resolve_locked(tid, protocol.STATE_COMPLETED, self._awaiting_bg.pop(tid)["reply"])
+                reply = self._awaiting_bg.pop(tid)["reply"]
+                done = self._resolve_locked(tid, *((protocol.STATE_FAILED, chain.NO_REPLY_AFTER_RESULT) if unanswered
+                                                   else (protocol.STATE_COMPLETED, reply)))
             if done:
-                logger.warning("A2A: async task %s completed with its last reply: no final reply %gs after "
-                               "its background processes ended", tid, _BACKGROUND_SETTLE)
+                logger.warning("A2A: async task %s %s: no final reply %gs after its background processes or calls "
+                               "ended", tid, "failed" if unanswered else "completed with its last reply", _BACKGROUND_SETTLE)
                 settled.append(tid)
         return settled
 
@@ -755,10 +777,14 @@ class A2AAdapter(BasePlatformAdapter):
             self._deferred_timers.pop(task_id, None)  # if still armed, it finds nothing to release
             self._task_files.pop(task_id, None)
             self._awaiting_bg.pop(task_id, None)
+            self._bg_baseline.pop(task_id, None)
             entry = self._pending.pop(task_id, None)
             order = self._pending_order.get(entry[0]) if entry else None
             if order and task_id in order:
                 order.remove(task_id)
+            # The next queued task's turn runs now: record its start-of-task set (it got none while queued).
+            if order and (nxt := order[0]) not in self._bg_baseline and nxt in self._task_sessions:
+                self._bg_baseline[nxt] = self._scope_ctx.copy().run(_session_processes, self._task_sessions[nxt])
             if entry is not None and order is not None and not order:
                 self._pending_order.pop(entry[0], None)
 
@@ -794,19 +820,30 @@ class A2AAdapter(BasePlatformAdapter):
         with self._pending_lock:
             session_key = self._async_tasks.get(task_id, ("", "", 0.0))[1]
             baseline = self._bg_baseline.get(task_id, frozenset())
-        if _notifying_processes(session_key) - baseline:
+        procs = bool(_session_processes(session_key, notifying=True) - baseline)
+        if procs or chain.outstanding(self, task_id):  # never under _pending_lock: it takes the follower's
             with self._pending_lock:
                 entry = self._pending.get(task_id)
                 waits = entry is not None and not entry[1].done()
                 if waits:
                     self._awaiting_bg[task_id] = {"reply": text, "idle_since": None}
             if waits:
-                logger.info("A2A: async task %s waits for the background processes of session %s", task_id, session_key)
-                self.tasks.set_progress(task_id, security.redact_outbound(_BACKGROUND_PREFIX + text.strip())[:_MAX_PROGRESS])
+                logger.info("A2A: async task %s waits for %s", task_id,
+                            f"the background processes of session {session_key}" if procs else "its calls to peers")
+                prefix = _BACKGROUND_PREFIX if procs else chain.WAITING_PREFIX
+                self.tasks.set_progress(task_id, security.redact_outbound(prefix + text.strip())[:_MAX_PROGRESS])
                 return True
         with self._pending_lock:
             self._awaiting_bg.pop(task_id, None)
         return self._resolve_task(task_id, protocol.STATE_COMPLETED, text)
+
+    def open_async_task(self, context_id: str = "", task_id: str = "") -> str:
+        """The live async task of ``context_id`` (or ``task_id`` when it is one) still waiting for its
+        reply, else "": a task whose turn may make chained async calls (chain.py)."""
+        with self._pending_lock:
+            tid = task_id or self._async_contexts.get(context_id, "")
+            entry = self._pending.get(tid)
+            return tid if tid in self._async_tasks and entry is not None and not entry[1].done() else ""
 
     def _awaiting_task_of(self, context_id: str) -> str:
         """The async task of ``context_id`` waiting for background work, or ""."""
@@ -851,6 +888,7 @@ class A2AAdapter(BasePlatformAdapter):
         with self._pending_lock:
             entry = self._async_tasks.pop(task_id, None)
             self._bg_baseline.pop(task_id, None)
+            self._task_hops.pop(task_id, None)
             if entry and self._async_contexts.get(entry[0]) == task_id:
                 self._async_contexts.pop(entry[0], None)
 
@@ -860,13 +898,29 @@ class A2AAdapter(BasePlatformAdapter):
 
     def _finish_async(self, pending: dict) -> None:
         """Waiter thread of a return-immediately task: record the agent's final reply whenever it
-        comes (disconnect() and the orphan sweep resolve the Future otherwise)."""
+        comes (disconnect() and the orphan sweep resolve the Future otherwise). ``resume.SUSPENDED``:
+        the gateway stops and the next start resumes the task, so nothing is recorded or retired."""
+        task_id, state = pending["task_id"], ""
         try:
-            deadline = float("inf")
-            self._finalize_task(pending, *self._await_future(pending["future"], deadline, lambda: None,
-                                                             (protocol.STATE_FAILED, "[agent did not reply in time]")))
+            state, reply = self._await_future(pending["future"], float("inf"), lambda: None,
+                                              (protocol.STATE_FAILED, "[agent did not reply in time]"))
+            if state == resume.SUSPENDED:  # before the release: its chained results wait (chain.delivery_gate)
+                if resume.suspend(self, pending["context_id"], task_id):
+                    self.tasks.release(task_id, (resume.SUSPENDED, ""))  # its streams end, it stays WORKING
+                else:
+                    state = ""  # a CancelTask ended it after the stop resolved it: its calls are retired below
+                self._pop_pending(task_id)
+            else:
+                self._finalize_task(pending, state, reply)
         finally:
-            self._release_async(pending["task_id"])
+            self._release_async(task_id)
+            if state != resume.SUSPENDED:
+                chain.task_ended(self, task_id)  # its calls still outstanding are cancelled
+                resume.discard(self, task_id)  # ended, even if recording it raised: nothing to resume
+
+    def _task_terminal(self, task_id: str) -> None:
+        """``TaskStore.on_terminal`` (``resume.ended``)."""
+        resume.ended(self, task_id)
 
     def _scope_for_agent(self, agent: Optional[dict]) -> tuple[str, str]:
         row = agent or self._agents[""]
@@ -915,6 +969,7 @@ class A2AAdapter(BasePlatformAdapter):
                    or self._context_busy(context_id, async_mode, reserve="" if forwarded else task_id))
         if refusal:
             rec = self.tasks.create(protocol.new_task_id(), context_id, peer, *self._scope_for_agent(agent), owner=owner)
+            security.audit("inbound", peer, rec["task_id"], refusal, state="rejected", context_id=context_id, event="refused")
             return self._end_task(rec, protocol.STATE_REJECTED, refusal)
         try:
             return self._admit_task(params, peer, agent, async_mode, remote, text, forwarded, message_id,
@@ -944,12 +999,16 @@ class A2AAdapter(BasePlatformAdapter):
         if turn > max_turns:
             protocol.metrics.anti_loop_triggers += 1
             logger.warning("A2A: anti-loop triggered for context %s (turn %d > %d)", context_id, turn, max_turns)
-            return self._end_task(rec, protocol.STATE_REJECTED, f"Anti-loop protection: context {context_id} exceeded "
-                                  f"{max_turns} turns. Start a new context or increase A2A_MAX_PINGPONG_TURNS.")
+            refusal = (f"Anti-loop protection: context {context_id} exceeded "
+                       f"{max_turns} turns. Start a new context or increase A2A_MAX_PINGPONG_TURNS.")
+            security.audit("inbound", peer, task_id, refusal, state="rejected", context_id=context_id, event="refused")
+            return self._end_task(rec, protocol.STATE_REJECTED, refusal)
         file_notes = self._scope_ctx.copy().run(self._receive_files, params, context_id, task_id, agent, remote=remote)
         text = "\n\n".join(filter(None, [text, file_notes]))
         framed = security.wrap_inbound(peer, text) + "\n\n" + self._scope_ctx.copy().run(_return_files_hint, context_id)
-        security.audit("inbound", peer, task_id, text)
+        security.audit("inbound", peer, task_id, text, message_id=message_id or protocol.extract_message_id(params),
+                       mode="async" if async_mode else "blocking", context_id=context_id,
+                       agent=self._scope_for_agent(agent)[0], event="request")
         if not retry:
             protocol.persist_message(context_id, "user", text, task_id, input_id=input_id or "")
             protocol.metrics.inbound_total += 1
@@ -962,23 +1021,34 @@ class A2AAdapter(BasePlatformAdapter):
                 return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"], files=files), None
             finally:
                 self._pop_pending(task_id)
+        return self._dispatch(rec, framed, async_mode, chain.read_hop(params))
+
+    def _dispatch(self, rec: dict, framed: str, async_mode: bool, hop: int = 0,
+                  persist: bool = True) -> tuple[Optional[dict], Optional[dict]]:
+        """Hand a recorded local task's turn (``framed``: the text the agent reads) to the gateway as
+        ``_admit_task`` admits it, or as ``resume.py`` resumes it after a restart (``persist`` False:
+        its record is already written) -> as ``_prepare_task``."""
+        task_id, context_id, peer = rec["task_id"], rec["context_id"], rec["peer"]
         if self._loop is None or self._message_handler is None:
             return self._end_task(rec, protocol.STATE_FAILED, "Agent gateway not ready to accept A2A tasks.")
         fut = self._add_pending(task_id, context_id)
-        event = MessageEvent(text=framed, message_type=MessageType.TEXT, message_id=task_id,
-                             source=self.build_source(chat_id=context_id, chat_name=f"a2a:{peer}", chat_type="dm", user_id=peer, user_name=peer))
-        session_key = ""  # unknown => the orphan sweep never fails the task
-        with contextlib.suppress(Exception):  # before dispatch: handle_message canonicalizes the same event
-            session_key = self._event_session_key(event)
+        event, session_key = self._task_event(task_id, context_id, peer, framed)
+        baseline = _session_processes(session_key)
         with self._pending_lock:
             self._task_sessions[task_id] = session_key
+            # Its turn runs next only when it is the context's oldest pending task (an async task always
+            # is: it is admitted only on an idle context). A blocking task queued behind another one's
+            # turn gets no set: processes that turn starts would pass as this task's.
+            if next(iter(self._pending_order.get(context_id, ())), "") == task_id:
+                self._bg_baseline[task_id] = baseline
         if async_mode:
             logger.info("A2A: async task %s of context %s recorded with session key %r", task_id, context_id, session_key)
-            baseline = _notifying_processes(session_key)
             with self._pending_lock:
                 self._async_tasks[task_id] = (context_id, session_key, time.time())
-                self._bg_baseline[task_id] = baseline
                 self._async_contexts[context_id] = task_id
+                self._task_hops[task_id] = hop
+            if persist:
+                resume.save_new(self, rec, framed, hop)  # resumed after a restart (resume.py)
         try:
             asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
         except Exception as e:  # any failure to hand the task over is answered as a failed task
@@ -995,6 +1065,16 @@ class A2AAdapter(BasePlatformAdapter):
             scope = self._scope_ctx.copy()  # the reply is persisted to this profile's conversation log
             _daemon_thread(lambda: scope.run(self._finish_async, pending), f"a2a-async-{task_id[:8]}")
         return None, pending
+
+    def _task_event(self, task_id: str, context_id: str, peer: str, framed: str) -> tuple[MessageEvent, str]:
+        """The gateway event of a task's turn and its session key ("" when unknown: the orphan sweep
+        then never fails the task); before dispatch, as handle_message canonicalizes the same event."""
+        event = MessageEvent(text=framed, message_type=MessageType.TEXT, message_id=task_id,
+                             source=self.build_source(chat_id=context_id, chat_name=f"a2a:{peer}", chat_type="dm", user_id=peer, user_name=peer))
+        session_key = ""
+        with contextlib.suppress(Exception):
+            session_key = self._event_session_key(event)
+        return event, session_key
 
     def _receive_files(self, params: dict, context_id: str, task_id: str, agent: dict, *, remote: bool = False) -> str:
         """Verify the message's file Parts (D9) and link them into the receiving profile's document
@@ -1054,7 +1134,7 @@ class A2AAdapter(BasePlatformAdapter):
         if state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
             reply, files = self._scope_ctx.copy().run(_export_results, task_id, context_id, reply, attachments)
         protocol.persist_message(context_id, "agent", reply, task_id)
-        security.audit("outbound", peer, task_id, reply)
+        security.audit("outbound", peer, task_id, reply, state=state, context_id=context_id, event="reply")
         m = protocol.metrics
         if state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
             m.outbound_total, m.tasks_completed = m.outbound_total + 1, m.tasks_completed + 1
@@ -1215,6 +1295,8 @@ class A2AAdapter(BasePlatformAdapter):
                                                   (updates, self._progress_emitter(handler, task_id, rec["context_id"], req_id)))
             finally:
                 self.tasks.unlisten(task_id, updates)
+            if state == resume.SUSPENDED:  # the gateway stops; the task is resumed after the restart
+                return self._sse_write(handler, protocol.sse_done())
             done = self.tasks.get(task_id, *self._task_scope(agent, peer)) or {}
             self._emit_terminal(handler, task_id, rec["context_id"], state, reply, req_id=req_id, files=done.get("files"))
         except (BrokenPipeError, ConnectionResetError):
@@ -1251,6 +1333,11 @@ class A2AAdapter(BasePlatformAdapter):
         with self._pending_lock:  # read first: once the Future resolves, the waiter thread releases it
             session_key = self._task_sessions.get(task_id, "")
             queued_behind = self._turn_tasks_locked(rec["context_id"], task_id)
+            # Only the running task's processes are its own: a queued task's would be the running turn's.
+            # Listed before the Future resolves frees the context for a next turn's processes.
+            baseline = self._bg_baseline.get(task_id) if queued_behind is not None else None
+            owned = (sorted(self._scope_ctx.copy().run(_session_processes, session_key) - baseline)
+                     if baseline is not None else [])
         self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
         self._turns.reset(rec["context_id"])
         self._resolve_task(task_id, protocol.STATE_CANCELED, "")
@@ -1260,6 +1347,12 @@ class A2AAdapter(BasePlatformAdapter):
             for other in queued_behind:
                 self._resolve_task(other, protocol.STATE_FAILED, _QUEUED_BEHIND_CANCELLED_TEXT.format(task_id))
             self._stop_turn(task_id, rec["context_id"], session_key, peer)
+        if owned:  # off this request thread (a process ignoring SIGTERM takes seconds), in this profile's
+            scope = self._scope_ctx.copy()  # scope: the registry checkpoints to the profile's home
+            try:
+                _daemon_thread(lambda: scope.run(self._stop_task_processes, task_id, owned), f"a2a-cancel-{task_id[:8]}")
+            except RuntimeError:  # the task is cancelled all the same: the peer gets it
+                logger.exception("A2A: processes of cancelled task %s not stopped: no thread", task_id)
         rec = self.tasks.get(task_id, *self._task_scope(agent, peer)) or rec
         return _ok(req_id, protocol.TaskStore.to_task(rec))
 
@@ -1331,6 +1424,27 @@ class A2AAdapter(BasePlatformAdapter):
             return False
         logger.info("A2A: task %s cancelled; stopping the turn of session %s", task_id, session_key)
         return True
+
+    @staticmethod
+    def _stop_task_processes(task_id: str, owned: list[str]) -> int:
+        """Stop the background processes of cancelled task ``task_id`` (``owned``: those of its session
+        not running when its turn started, listed by the cancel). The registry's own kill, as ``/stop``
+        reaches a chat's processes, with the output consumed so a stopped process's exit notice starts
+        no turn. Best effort per process; how many stopped."""
+        stopped = 0
+        for pid in owned:
+            try:
+                from terminal_backends.process_registry import process_registry
+                result = process_registry.kill_process(pid, source="a2a.cancel", consume_output=True)
+            except Exception:
+                logger.exception("A2A: could not stop process %s of cancelled task %s", pid, task_id)
+                continue
+            if result.get("status") in {"killed", "already_exited"} and "scope_stop_failed" not in result:
+                stopped += 1
+            else:
+                logger.warning("A2A: process %s of cancelled task %s not stopped: %s", pid, task_id, result.get("status"))
+        logger.info("A2A: task %s cancelled; stopped %d of its %d background process(es)", task_id, stopped, len(owned))
+        return stopped
 
     async def _stop_session_turn(self, session_key: str, source) -> None:
         """``cancel_session_processing`` alone cancels only the asyncio handler; the agent runs in an
@@ -1405,6 +1519,14 @@ class A2AAdapter(BasePlatformAdapter):
             return fail("got HTTP %d", status)
         protocol.metrics.push_sent += 1
         logger.debug("A2A: push notification sent for task %s", task_id)
+
+    async def send_final_ledgered(self, event: MessageEvent, session_key: str, text_content: str,
+                                  metadata: dict[str, Any], **kwargs: Any) -> Any:
+        """Every final reply of a turn passes here with its event, then reaches ``send()`` anchored to
+        nothing when the event is internal: a peer's result turn run by the session authority ends here
+        (``chain.reply_of_result_turn``), before ``send()`` weighs its reply."""
+        chain.reply_of_result_turn(self, event)
+        return await super().send_final_ledgered(event, session_key, text_content, metadata, **kwargs)
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None):
         """Fulfil a pending reply Future of this context (``chat_id`` = A2A context id).
@@ -1534,12 +1656,21 @@ class A2AAdapter(BasePlatformAdapter):
         _streamed = _streamed if isinstance(_streamed, str) else ""
         if awaiting := self._awaiting_task_of(str(getattr(getattr(event, "source", None), "chat_id", "") or "")):
             # The turn whose reply made the task wait has ended; any other turn on the context was
-            # started by the gateway (a process notice) and its final reply is the task's.
+            # started by the gateway (a peer's result or a process notice) and its final reply is the task's.
+            # Only the injected result's own turn ends the result in flight (a notice turn may run first).
+            result_turn = chain.injected_turn(self, event, awaiting) and chain.result_turn_ended(self, awaiting)
             held = self._take_deferred(awaiting) if awaiting != task_id else None
             if held is not None or (awaiting != task_id and outcome == ProcessingOutcome.SUCCESS and _streamed):
                 self._complete_reply(awaiting, _streamed if held is None else held)
+            elif result_turn:
+                chain.fail_unanswered(self, awaiting)
         elif task_id and (held := self._take_deferred(task_id)) is not None:
             self._complete_reply(task_id, held)  # final text + attachments are in
+        elif (task_id and self._gateway_draining() and outcome != ProcessingOutcome.FAILURE and not _streamed.strip()
+              and not self._task_files.get(task_id) and resume.persisted(self, task_id)):
+            # Interrupted by the stop (an interrupted turn's reply is dropped: SUCCESS with none, or the
+            # expected cancel: CANCELLED): resumed after it. A FAILURE fails the task as it would anyway.
+            self._resolve_task(task_id, resume.SUSPENDED, "")
         elif task_id and outcome in (ProcessingOutcome.FAILURE, ProcessingOutcome.CANCELLED):
             self._resolve_task(task_id, *{
                 ProcessingOutcome.FAILURE: (protocol.STATE_FAILED, "[agent processing failed]"),

@@ -1,7 +1,7 @@
 From 36ba3cd44409087292c8579c54a3bf72ef9e2a2a Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 21:58:42 +0000
-Subject: [PATCH 24/30] test(a2a): wait on conditions instead of the clock;
+Subject: [PATCH 24/43] test(a2a): wait on conditions instead of the clock;
  share fixtures through conftest
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

@@ -92,7 +92,8 @@ def test_a_forged_peer_state_shows_and_is_stored_as_unknown(monkeypatch, peer):
 
 def test_a_hostile_task_id_is_safe_labelled_in_every_tool_result_and_the_injected_header(monkeypatch, peer):
     _config(monkeypatch, peer.url)
-    peer.task_id, peer.context_id = "t-1]" + FORGED, "c-1]" + FORGED
+    # a task id with a control character is refused (test_a2a_orchestrate_async): the forged lines joined by spaces
+    peer.task_id, peer.context_id = "t-1]" + FORGED.replace("\n", " "), "c-1]" + FORGED
     shown_task, shown_ctx = security.safe_label(peer.task_id), security.safe_label(peer.context_id)
     ctx = FakeCtx()
     _start(ctx)

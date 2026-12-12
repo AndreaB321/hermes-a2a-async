@@ -1,0 +1,577 @@
+From 1ece015dc5d37b0f940a4c71b815ac3a0ebbdcf4 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 01:12:43 +0000
+Subject: [PATCH 39/43] fix(a2a): fan-out groups survive reused task ids, write
+ failures and early answers; combined message is capped
+
+- add_group refuses, under the follower lock, a member whose task id is still
+  pending here: it becomes a not-sent failure and its task is left to the
+  older call (no CancelTask). A single async a2a_call with such an id now
+  returns an error instead of merging into the older record.
+- A failed record write removes the records already written; the tool cancels
+  every accepted peer task and says the fan-out was not started.
+- Mode first with a peer that answered at once returns the combined result in
+  the call and cancels the members still working; no group is followed (the
+  initial group check in add_group is gone with it).
+- Each member's text in the combined message is cut at 64 KB with a note;
+  inline members' texts are kept only in the first member record.
+- README: what holds a combined message and how to release it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/README.md             |  15 ++
+ plugins/platforms/a2a/follower.py           |  71 ++++--
+ plugins/platforms/a2a/tools.py              |  91 ++++++--
+ tests/plugins/test_a2a_orchestrate_async.py | 226 +++++++++++++++++++-
+ 4 files changed, 364 insertions(+), 39 deletions(-)
+
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 08b1c67e0e..1a7e435f3d 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -67,6 +67,21 @@ longest completed reply), in mode `first` at the first completed peer, the
+ others then being cancelled. `a2a_task_list` shows each member's group;
+ cancelling one member by hand shows it as cancelled in the combined result.
+ 
++The combined message waits for every member (in mode `first`, until one
++completes). A member that stays `working`, or reports a state outside the
++known list (shown as `unknown`), holds it with no time limit; a member whose
++peer cannot be reached holds it for 24 hours and then counts as `lost`.
++`a2a_task_cancel` on that member's task id releases the group once the peer
++confirms the cancel (the member then counts as cancelled); an unreachable
++peer cannot confirm it, so its member holds the group until the 24 hours
++have passed. Each member's text in the combined message is cut
++at 64 KB (65,536 characters), with a note saying how much was left out;
++`a2a_task_get` with the member's task id returns its full reply. In mode
++`first`, a peer that answers at once ends the fan-out inside the call: the
++tool returns the combined result and cancels the others. A peer that
++returns a task id still pending for an earlier call counts as not sent
++(that task is left to the earlier call).
++
+ The result arrives later as a new message in the session that made the call:
+ 
+ ```
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index 0a9c2a7701..199c75e513 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -72,6 +72,8 @@ _PEER_MOVED = ("lost: the endpoint of peer '{peer}' changed in the config (a2a_a
+ _MEMBER_GONE = ("lost: the pending record of this task is gone (set aside or removed), so its result cannot "
+                 "be part of this combined result.")
+ _NOT_SENT = "not-sent"  # the frame label of a send-time error (no task id exists)
++REUSED_TASK_ID = "peer returned a task id that is still pending"  # a fan-out member refused by add_group
++GROUP_TEXT_CAP = 64 * 1024  # characters of one member's text in a combined fan-out message
+ _PEER_UNREACHABLE = ("lost: peer unreachable. GetTask has failed for {hours:g} h, so the result of this "
+                      "task is given up. Send the request again if it is still needed.")
+ 
+@@ -279,6 +281,17 @@ def _member_head(rec: dict) -> str:
+             f"context={security.safe_label(rec.get('context_id'))} state={short_state(result['state'])} ---")
+ 
+ 
++def _member_section(rec: dict) -> str:
++    """One member's section of a combined message; its text is cut at ``GROUP_TEXT_CAP`` characters."""
++    text = str(rec["result"].get("text") or "")
++    if len(text) <= GROUP_TEXT_CAP:
++        return f"{_member_head(rec)}\n{_result_body(rec)}"
++    body = _result_body({**rec, "result": {**rec["result"], "text": text[:GROUP_TEXT_CAP]}})
++    where = (f"a2a_task_get with agent '{rec['peer']}' and task_id '{security.safe_label(rec['task_id'])}' returns "
++             f"the full reply" if rec.get("task_id") and not rec.get("inline") else "no tool returns the rest")
++    return f"{_member_head(rec)}\n{body}\n[truncated: {len(text) - GROUP_TEXT_CAP} more characters; {where}]"
++
++
+ def format_group(group: dict, members: list[dict]) -> str:
+     """The ONE message of a complete fan-out group: one framed section per member (``all``), or the
+     chosen member's section and one state line per other member (``first`` / ``best``)."""
+@@ -289,12 +302,12 @@ def format_group(group: dict, members: list[dict]) -> str:
+     if mode == "all" or chosen is None:
+         intro = ("Combined result of an a2a_orchestrate fan-out, one section per peer:" if mode == "all"
+                  else "All peers failed; no peer completed successfully. Each peer's outcome:")
+-        sections = [f"{_member_head(m)}\n{_result_body(m)}" for m in members]
++        sections = [_member_section(m) for m in members]
+     else:
+         rule = ("the first peer to complete successfully (mode first); the others were cancelled or had failed"
+                 if mode == "first" else "the longest completed reply (mode best)")
+         intro = f"Selected reply of peer {chosen['peer']}: {rule}."
+-        sections = [f"{_member_head(chosen)}\n{_result_body(chosen)}", "Other peers:\n" + "\n".join(
++        sections = [_member_section(chosen), "Other peers:\n" + "\n".join(
+             _member_head(m) for m in members if m is not chosen)]
+     return "\n\n".join([head, intro, *sections])
+ 
+@@ -361,19 +374,40 @@ class ResultFollower:
+         self._track(fresh)
+ 
+     def add_group(self, recs: list[dict]) -> None:
+-        """The pending members of one fan-out (tool thread). Every record is written under the delivery
+-        lock before any is followed, so no member's delivery finds a sibling's record still missing (a
+-        missing one then counts as lost). The group is checked once at the end: in mode first a peer
+-        that answered at once already decides it."""
+-        fresh: list[dict[str, Any]] = [{**rec, "attempts": 0} for rec in recs]
++        """The pending members of one fan-out (tool thread), all sharing one ``group`` dict. Under the
++        delivery lock, a member whose task is still pending here (the peer returned a task id in use)
++        becomes a not-sent failure in ``group["members"]`` and gets no record; its task is left alone,
++        the id belongs to the older call. Every other record is written before any is followed, so no
++        member's delivery finds a sibling's record still missing (a missing one counts as lost). Only
++        the first record keeps the inline members' texts (``_holder_group``). A failed write removes
++        the records already written and raises: nothing of the group is followed."""
++        if not recs:
++            return
++        group = recs[0]["group"]
+         with self._lock:
+-            for rec in fresh:
+-                self._forget_delivered(rec)
+-                self._write(rec)
++            live = {_key(rec) for rec in recs if _key(rec) in self._records}
++            group["members"] = [{"peer": m["peer"], "result": {"state": protocol.STATE_FAILED, "text": REUSED_TASK_ID,
++                                                               "not_sent": True}}
++                                if m.get("task_id") and _key(m) in live else m for m in group["members"]]
++            light = {**group, "members": [m if m.get("task_id") else {
++                **m, "result": {k: v for k, v in m["result"].items() if k != "text"}} for m in group["members"]]}
++            fresh: list[dict[str, Any]] = [{**rec, "attempts": 0, "group": group if not i else light}
++                                           for i, rec in enumerate(r for r in recs if _key(r) not in live)]
++            written = 0
++            try:
++                for rec in fresh:
++                    self._forget_delivered(rec)
++                    self._write(rec)
++                    written += 1
++            except OSError:
++                for rec in fresh:  # a scan that read a written file before its removal must not follow it
++                    self._delivered.add(_key(rec))
++                for rec in fresh[:written]:
++                    with contextlib.suppress(OSError):
++                        _record_path(self.pending_dir, rec).unlink()
++                raise
+         for rec in fresh:
+             self._track(rec)
+-        if fresh:
+-            self._deliver_group(fresh[0])
+ 
+     def _forget_delivered(self, rec: dict) -> None:
+         """Under the lock: the peer just answered a SendMessage with this task id, so a delivered task of
+@@ -749,7 +783,7 @@ class ResultFollower:
+         with self._lock:
+             if self._stop.is_set() or self._stale(rec):
+                 return False
+-            group = rec["group"]
++            group = self._holder_group(rec["group"])
+             members, delivered = self._group_members(group)
+             if delivered:  # injected before a restart that came ahead of retiring every member
+                 cancel = self._retire(members)
+@@ -766,6 +800,17 @@ class ResultFollower:
+             self._cancel_member(target)
+         return not delivered
+ 
++    def _holder_group(self, group: dict) -> dict:
++        """Under the lock: ``group`` as kept by its first member record (live or on disk), the only one
++        that keeps the inline members' texts (``add_group``); ``group`` itself when that record is gone."""
++        first = next((m for m in group.get("members") or [] if m.get("task_id")), None)
++        if first is None:
++            return group
++        rec = self._records.get(_key(first))
++        if _group_id(rec) != group["id"]:
++            rec = _read(_record_path(self.pending_dir, first))
++        return rec["group"] if rec is not None and _group_id(rec) == group["id"] else group
++
+     def _group_members(self, group: dict) -> tuple[list[dict], bool]:
+         """Under the lock: (members of ``group`` as records, already delivered). A member with a task
+         is its live or on-disk record; one without is its inline result (failed at send time, answered
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 09a0060bc4..b6386ed436 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -295,10 +295,15 @@ def a2a_call(args: dict, **_: Any) -> str:
+     if not task_id or not state or _follower.is_client_terminal(state):  # answered at once: no pending record
+         return _format_reply(agent, *_record_reply(payload, ctx, rpc_id), note=_BLOCKING_TERMINAL if task_id else "")
+     reply_ctx = str(payload.get("contextId") or ctx)
+-    fol.add(_follower.new_record(peer=agent, rpc_url=rpc_url, task_id=task_id, context_id=reply_ctx,
+-                                 tenant=tenant, caller=caller, state=state,
+-                                 peer_url=str(peer.get("url") or "")))
+     shown_task = security.safe_label(task_id)  # the peer chose both ids; the record keeps them raw
++    rec = _follower.new_record(peer=agent, rpc_url=rpc_url, task_id=task_id, context_id=reply_ctx,
++                               tenant=tenant, caller=caller, state=state, peer_url=str(peer.get("url") or ""))
++    with fol._lock:  # checked together with the add: a concurrent call cannot take the same id in between
++        if _follower._key(rec) in fol._records:  # the older call's record would absorb this one
++            return (f"Error: peer '{agent}' returned task id {shown_task}, which is still pending for an earlier "
++                    f"call; this call's result cannot be followed, so none will arrive. The earlier call is "
++                    f"unaffected.")
++        fol.add(rec)
+     return (f"[{agent} · context {security.safe_label(reply_ctx)} · {_follower.short_state(state)}]\n"
+             f"Task {shown_task} accepted; the peer is working on it asynchronously. Its result will arrive later "
+             f"as a new message starting with '[A2A result] peer={agent} task={shown_task}'. Do not poll or call "
+@@ -733,20 +738,51 @@ def _send_async(name: str, entry: dict, message: str, context_id: str) -> tuple[
+ def _orchestrate_async(fol: Any, caller: dict, group: dict, message: str, context_id: str,
+                        matches: list[tuple[str, dict]]) -> str:
+     """Send to every matched peer at once; the pending members go to the follower as one group whose
+-    combined result is injected later. A peer that errs or answers at once is an inline member."""
++    combined result is injected later. A peer that errs or answers at once is an inline member. When
++    the inline members already complete the group (mode first: one answered successfully), the
++    combined result is returned now and the members still working are cancelled."""
+     from . import follower as _follower
+     with ThreadPoolExecutor(max_workers=min(len(matches), _ORCHESTRATE_MAX_WORKERS)) as pool:
+         futures = [pool.submit(contextvars.copy_context().run, _send_async, name, entry, message, context_id)
+                    for name, entry in matches]  # each send keeps this call's profile and session scope
+         sent = sorted((f.result() for f in futures), key=lambda r: r[0])
++    group["members"], records, lines = _fanout_members(sent, matches, caller)
++    if _follower.group_outcome(group["mode"], _inline_view(group))[0]:
++        return _fanout_inline(fol, group, records)
++    for rec in records:
++        rec["group"] = group
++    try:
++        fol.add_group(records)  # refuses a member whose task id is still pending (group["members"])
++    except OSError as e:
++        logger.warning("A2A: could not write the pending records of fan-out group %s", group["id"], exc_info=True)
++        kept = {m["peer"] for m in group["members"] if m.get("task_id")}
++        for rec in records:
++            if rec["peer"] in kept:
++                fol._cancel_member(rec)
++        return "\n".join([f"Error: fan-out '{group['capability']}' was not started: its pending records could not "
++                          f"be written ({e}). Every peer that accepted the task was sent CancelTask; no result will "
++                          f"arrive.", *_fanout_lines(group, lines)])
++    if not any(m.get("task_id") for m in group["members"]):
++        return _fanout_inline(fol, group, [])
++    gid = security.safe_label(group["id"])
++    return "\n".join([f"Fan-out '{group['capability']}' (mode {group['mode']}) sent asynchronously to "
++                      f"{len(matches)} peer(s) as group {gid}:", *_fanout_lines(group, lines),
++                      f"The combined result of all of them will arrive later as ONE new message starting with "
++                      f"'[A2A result] group={gid}'. Do not poll or call again for it; carry on with other work."])
++
++
++def _fanout_members(sent: list[tuple[str, Any]], matches: list[tuple[str, dict]],
++                    caller: dict) -> tuple[list[dict], list[dict], dict[str, str]]:
++    """(group members, pending records, one line per peer) of a fan-out's sends."""
++    from . import follower as _follower
+     urls = {name: str(entry.get("url") or "") for name, entry in matches}
+     members: list[dict] = []
+     records: list[dict] = []
+-    lines: list[str] = []
++    lines: dict[str, str] = {}
+     for name, out in sent:
+         if isinstance(out, str):
+             members.append({"peer": name, "result": {"state": protocol.STATE_FAILED, "text": out, "not_sent": True}})
+-            lines.append(f"  - {name}: not sent: {out}")
++            lines[name] = f"  - {name}: not sent: {out}"
+             continue
+         payload, ctx, rpc_url, rpc_id, tenant = out
+         task_id = str(payload.get("id") or "") if isinstance(payload, dict) else ""
+@@ -756,26 +792,39 @@ def _orchestrate_async(fol: Any, caller: dict, group: dict, message: str, contex
+             state = _follower._norm_state(reply_state) or protocol.STATE_COMPLETED
+             members.append({"peer": name, "context_id": str(reply_ctx or ""),
+                             "result": {"state": state, "text": reply, "at": 0}})
+-            lines.append(f"  - {name}: answered at once ({_follower.short_state(state)})")
++            lines[name] = f"  - {name}: answered at once ({_follower.short_state(state)})"
+             continue
+         reply_ctx = str(payload.get("contextId") or ctx)
+         records.append(_follower.new_record(peer=name, rpc_url=rpc_url, task_id=task_id, context_id=reply_ctx,
+                                             tenant=tenant, caller=caller, state=state, peer_url=urls[name]))
+         members.append({"peer": name, "rpc_url": rpc_url, "task_id": task_id})
+-        lines.append(f"  - {name}: task {security.safe_label(task_id)} accepted ({_follower.short_state(state)})")
+-    group["members"] = members
+-    if not records:  # nothing left running: the combined result is complete now
+-        inline = [{**m, "task_id": "", "context_id": m.get("context_id", "")} for m in members]
+-        return (_follower.format_group(group, inline)
+-                + "\n\n(No peer is still working on it, so no async result will follow.)")
+-    for rec in records:
+-        rec["group"] = group
+-    fol.add_group(records)
+-    gid = security.safe_label(group["id"])
+-    return "\n".join([f"Fan-out '{group['capability']}' (mode {group['mode']}) sent asynchronously to "
+-                      f"{len(matches)} peer(s) as group {gid}:", *lines,
+-                      f"The combined result of all of them will arrive later as ONE new message starting with "
+-                      f"'[A2A result] group={gid}'. Do not poll or call again for it; carry on with other work."])
++        lines[name] = f"  - {name}: task {security.safe_label(task_id)} accepted ({_follower.short_state(state)})"
++    return members, records, lines
++
++
++def _inline_view(group: dict) -> list[dict]:
++    """The members of ``group`` as ``format_group`` takes them now: a member with a task has no result."""
++    return [{**m, "task_id": m.get("task_id", ""), "context_id": m.get("context_id", "")} for m in group["members"]]
++
++
++def _fanout_lines(group: dict, lines: dict[str, str]) -> list[str]:
++    """The per-peer lines, a member refused by the follower (task id still pending) shown as not sent."""
++    from . import follower as _follower
++    refused = {m["peer"] for m in group["members"] if (m.get("result") or {}).get("text") == _follower.REUSED_TASK_ID}
++    return [f"  - {m['peer']}: not sent: {_follower.REUSED_TASK_ID}" if m["peer"] in refused else lines[m["peer"]]
++            for m in group["members"]]
++
++
++def _fanout_inline(fol: Any, group: dict, cancel: list[dict]) -> str:
++    """The combined result of a fan-out complete at send time; the members in ``cancel`` (still working
++    in mode first) are sent CancelTask and no group is followed."""
++    from . import follower as _follower
++    for rec in cancel:
++        fol._cancel_member(rec)
++    tail = ("(A peer answered at once in mode first; the peers still working on it were sent CancelTask, so no "
++            "async result will follow.)" if cancel else "(No peer is still working on it, so no async result "
++                                                          "will follow.)")
++    return f"{_follower.format_group(group, _inline_view(group))}\n\n{tail}"
+ 
+ 
+ def _str(description: str) -> dict:
+diff --git a/tests/plugins/test_a2a_orchestrate_async.py b/tests/plugins/test_a2a_orchestrate_async.py
+index 9b45786ffb..543dc423a6 100644
+--- a/tests/plugins/test_a2a_orchestrate_async.py
++++ b/tests/plugins/test_a2a_orchestrate_async.py
+@@ -31,6 +31,7 @@ class GroupPeer:
+         self.name, self.task_id, self.context_id, self.reply = name, f"task-{name}", f"ctx-{name}", f"REPLY OF {name.upper()}"
+         self.state = protocol.STATE_WORKING
+         self.send_error = ""  # non-empty: SendMessage answers this JSON-RPC error
++        self.answer_at_once = False  # True: SendMessage completes with the reply even with returnImmediately
+         self.sends: list[dict] = []
+         self.cancels: list[str] = []
+         peer = self
+@@ -63,6 +64,7 @@ class GroupPeer:
+                     if peer.send_error:
+                         return self._json(protocol.jsonrpc_error(rid, -32000, peer.send_error))
+                     immediate = (params.get("configuration") or {}).get("returnImmediately") is True
++                    immediate = immediate and not peer.answer_at_once
+                     state = protocol.STATE_WORKING if immediate else protocol.STATE_COMPLETED
+                     task = protocol.build_task(peer.task_id, peer.context_id, state, "" if immediate else peer.reply)
+                     return self._json(protocol.jsonrpc_result(rid, protocol.send_message_response(task)))
+@@ -113,12 +115,17 @@ def _config(monkeypatch, peers: list[GroupPeer], *, is_async=(True,)):
+ 
+ 
+ def _orch(args: dict, *, platform: str = "telegram") -> str:
++    return _as_caller(tools.a2a_orchestrate, {"capability": "research", "message": "find it", **args}, platform)
++
++
++def _as_caller(tool, args: dict, platform: str = "telegram") -> str:
++    """``tool(args)`` run in the caller session (the one a later result is injected into)."""
+     from gateway.session_context import clear_session_vars, set_session_vars
+ 
+     def run():
+         tokens = set_session_vars(platform=platform, chat_id="123", chat_type="dm", session_key=SESSION_KEY)
+         try:
+-            return tools.a2a_orchestrate({"capability": "research", "message": "find it", **args})
++            return tool(args)
+         finally:
+             clear_session_vars(tokens)
+     return contextvars.copy_context().run(run)
+@@ -397,11 +404,220 @@ def test_hostile_member_text_and_ids_are_framed_and_safe_labelled(monkeypatch, p
+ 
+ 
+ def test_fanout_whose_peers_all_answer_at_once_returns_the_combined_result(monkeypatch, peers):
+-    a, b = peers("a", "b")
+-    a.send_error = b.send_error = "refused"
+-    _config(monkeypatch, [a, b])
++    a, b, c = peers("a", "b", "c")
++    a.answer_at_once = b.answer_at_once = True
++    c.send_error = "refused"
++    _config(monkeypatch, [a, b, c])
+     ctx = FakeCtx()
+     _start(ctx)
+     out = _orch({"wait": False})
+     assert out.startswith("[A2A result] group=g-") and "no async result will follow" in out
+-    assert out.count("state=failed (not sent)") == 2 and not _files() and not ctx.calls
++    assert "--- peer=a task=? context=ctx-a state=completed ---\n" in out
++    assert "\nREPLY OF A\n" + END in out and "\nREPLY OF B\n" + END in out
++    assert out.count("state=failed (not sent)") == 1 and not _files() and not ctx.calls
++
++
++# ── review fixes: reused task ids, write failures, early answers, size ─────
++
++def test_fanout_whose_peer_reuses_a_pending_task_id_refuses_that_member(monkeypatch, peers):
++    a, b = peers("a", "b")
++    _config(monkeypatch, [a, b])
++    ctx = FakeCtx()
++    _start(ctx)
++    _orch({})
++    first = _files()[0]["group"]["id"]
++    (c,) = peers("c")
++    _config(monkeypatch, [a, b, c])
++    out = _orch({})  # a and b answer with the task ids still pending in the first group
++    assert "  - a: not sent: peer returned a task id that is still pending" in out
++    assert "  - b: not sent: peer returned a task id that is still pending" in out
++    assert "  - c: task task-c accepted (working)" in out
++    groups = {r["peer"]: r["group"]["id"] for r in _files()}
++    second = groups["c"]
++    assert groups == {"a": first, "b": first, "c": second} and second != first
++    again = _orch({})  # every member reused: nothing to follow, the combined result at once
++    assert again.startswith("[A2A result] group=g-") and "no async result will follow" in again
++    assert again.count("state=failed (not sent)") == 3 and len(_files()) == 3
++    assert not a.cancels and not b.cancels and not c.cancels  # the ids belong to the older tasks
++    a.state = b.state = c.state = protocol.STATE_COMPLETED
++    wait_until(lambda: len(ctx.calls) == 2, what="both combined injections")
++    texts = {call["content"].split()[2]: call["content"] for call in ctx.calls}
++    assert "REPLY OF A" in texts[f"group={first}"] and "REPLY OF B" in texts[f"group={first}"]
++    assert "REPLY OF C" in texts[f"group={second}"] and "REPLY OF A" not in texts[f"group={second}"]
++    assert texts[f"group={second}"].count("peer returned a task id that is still pending") == 2
++
++
++def test_async_call_whose_peer_reuses_a_pending_task_id_is_an_error(monkeypatch, peers):
++    a, b = peers("a", "b")
++    _config(monkeypatch, [a, b])
++    _start(FakeCtx())
++    _orch({})
++    out = _as_caller(tools.a2a_call, {"agent": "a", "message": "again", "wait": False})
++    assert out.startswith("Error: peer 'a' returned task id task-a, which is still pending for an earlier call")
++    assert len(_files()) == 2 and all(r.get("group") for r in _files()) and not a.cancels
++
++
++def test_fanout_whose_records_cannot_be_written_cancels_every_accepted_task(monkeypatch, peers):
++    a, b = peers("a", "b")
++    _config(monkeypatch, [a, b])
++    ctx = FakeCtx()
++    fol = _start(ctx, poll_interval=3600)
++    write = fol._write
++
++    def failing(rec):
++        if rec["peer"] == "b":
++            raise OSError("disk full")
++        write(rec)
++    monkeypatch.setattr(fol, "_write", failing)
++    out = _orch({})
++    assert out.startswith("Error: fan-out 'research' was not started: its pending records could not be written "
++                          "(disk full).")
++    assert "  - a: task task-a accepted (working)" in out and "  - b: task task-b accepted (working)" in out
++    assert a.cancels == ["task-a"] and b.cancels == ["task-b"]
++    assert not _files() and not fol._records
++    a.state = b.state = protocol.STATE_COMPLETED
++    fol.tick()
++    assert not ctx.calls and not _files()
++
++
++def test_first_mode_with_a_peer_answering_at_once_returns_it_and_cancels_the_rest(monkeypatch, peers):
++    a, b = peers("a", "b")
++    a.answer_at_once = True
++    _config(monkeypatch, [a, b])
++    ctx = FakeCtx()
++    _start(ctx)
++    out = _orch({"mode": "first"})
++    assert out.startswith("[A2A result] group=g-") and "Selected reply of peer a: the first peer" in out
++    assert "\nREPLY OF A\n" + END in out and "were sent CancelTask, so no async result will follow" in out
++    assert "--- peer=b task=task-b state=not awaited (cancelled: mode first stops at the first success) ---" in out
++    assert b.cancels == ["task-b"] and not a.cancels and not _files() and not ctx.calls
++
++
++def test_combined_message_caps_each_members_text(monkeypatch, peers):
++    cap = follower.GROUP_TEXT_CAP
++    a, b = peers("a", "b")
++    a.reply, b.reply = "A" * (cap + 10), "B" * (cap + 20)
++    b.answer_at_once = True
++    _config(monkeypatch, [a, b])
++    ctx = FakeCtx()
++    _start(ctx)
++    assert "  - b: answered at once (completed)" in _orch({})
++    a.state = protocol.STATE_COMPLETED
++    wait_until(lambda: ctx.calls, what="the combined injection")
++    text = ctx.calls[0]["content"]
++    assert "\n" + "A" * cap + "\n" + END in text and "\n" + "B" * cap + "\n" + END in text
++    assert ("[truncated: 10 more characters; a2a_task_get with agent 'a' and task_id 'task-a' returns the full "
++            "reply]") in text
++    assert "[truncated: 20 more characters; no tool returns the rest]" in text
++    assert len(text) < 2 * cap + 4000
++    assert "\n" + "A" * (cap + 10) + "\n" in tools.a2a_task_get({"task_id": "task-a", "agent": "a"})
++
++
++def test_inline_reply_is_kept_in_one_record_and_survives_a_restart(monkeypatch, peers):
++    a, b, c = peers("a", "b", "c")
++    c.answer_at_once = True
++    c.reply = "INLINE REPLY OF C"
++    _config(monkeypatch, [a, b, c])
++    ctx = FakeCtx()
++    fol = _start(ctx)
++    _orch({})
++    assert sum("INLINE REPLY OF C" in json.dumps(r) for r in _files()) == 1
++    a.state = protocol.STATE_COMPLETED
++    wait_until(lambda: _result_kept(a), what="member a's result kept in its record file")
++    follower.stop_follower(fol)
++    b.state = protocol.STATE_COMPLETED
++    _start(ctx, poll_interval=3600)  # no tick: member b (not the record keeping c's text) completes the group
++    wait_until(lambda: ctx.calls, what="the combined injection after the restart")
++    text = ctx.calls[0]["content"]
++    assert "--- peer=c task=? context=ctx-c state=completed ---\n" in text and "\nINLINE REPLY OF C\n" + END in text
++    assert "\nREPLY OF A\n" in text and "\nREPLY OF B\n" in text and len(ctx.calls) == 1
++
++
++# ── rules pinned: choice, retry, lost members, set-aside, notes, arguments ─
++
++def _done(peer: str, at: float, text: str) -> dict:
++    return {"peer": peer, "result": {"state": protocol.STATE_COMPLETED, "text": text, "at": at}}
++
++
++def test_first_mode_picks_the_earliest_completion():
++    late, early = _done("late", 2.0, "a long reply"), _done("early", 1.0, "short")
++    assert follower.group_outcome("first", [late, early]) == (True, early)
++
++
++def test_best_mode_picks_the_longest_reply():
++    short, long_ = _done("short", 1.0, "short"), _done("long", 2.0, "a long reply")
++    assert follower.group_outcome("best", [short, long_]) == (True, long_)
++
++
++def test_first_mode_cancels_only_after_the_injection_is_accepted_and_the_tick_retries(monkeypatch, peers):
++    """b decides the group, but a comes first in the tick and has no result: the tick must still retry
++    the refused combined injection; a is cancelled only once an injection is accepted."""
++    a, b = peers("a", "b")
++    _config(monkeypatch, [a, b])
++    ctx = FakeCtx(results=[False, False, True])
++    fol = _start(ctx, poll_interval=3600)  # no tick loop: the test ticks
++    _orch({"mode": "first"})
++    b.state = protocol.STATE_COMPLETED
++    wait_until(lambda: ctx.calls, what="the first (refused) combined injection")
++    assert not a.cancels
++    fol.tick()
++    assert len(ctx.calls) == 2 and not a.cancels
++    fol.tick()
++    assert len(ctx.calls) == 3 and a.cancels == ["task-a"]
++    assert "Selected reply of peer b" in ctx.calls[2]["content"]
++
++
++def test_member_whose_record_file_is_gone_counts_as_lost(monkeypatch, peers):
++    a, b = peers("a", "b")
++    _config(monkeypatch, [a, b])
++    ctx = FakeCtx()
++    fol = _start(ctx)
++    _orch({})
++    follower.stop_follower(fol)
++    pending = _home() / "a2a_pending"
++    next(p for p in pending.glob("*.json") if json.loads(p.read_text())["peer"] == "b").unlink()
++    a.state = protocol.STATE_COMPLETED
++    _start(ctx)
++    wait_until(lambda: ctx.calls, what="the combined injection with b lost")
++    text = ctx.calls[0]["content"]
++    assert "--- peer=b task=task-b context=? state=lost ---\nlost: the pending record of this task is gone" in text
++    assert "REPLY OF A" in text
++
++
++def test_group_refused_max_attempts_times_is_set_aside(monkeypatch, peers):
++    a, b = peers("a", "b")
++    _config(monkeypatch, [a, b])
++    ctx = FakeCtx(results=[False] * 5)
++    fol = _start(ctx, poll_interval=3600, max_attempts=2)
++    _orch({})
++    a.state = protocol.STATE_COMPLETED
++    wait_until(lambda: _result_kept(a), what="member a's result kept in its record file")
++    b.state = protocol.STATE_COMPLETED
++    wait_until(lambda: ctx.calls, what="the first (refused) combined injection")
++    fol.tick()
++    assert len(ctx.calls) == 2 and not _files()
++    failed = _files(".failed")
++    assert len(failed) == 2 and all(r["attempts"] == 2 for r in failed)
++    fol.tick()
++    assert len(ctx.calls) == 2
++
++
++def test_task_get_of_a_finished_member_names_its_group(monkeypatch, peers):
++    a, b = peers("a", "b")
++    _config(monkeypatch, [a, b])
++    _start(FakeCtx())
++    _orch({})
++    b.state = protocol.STATE_COMPLETED
++    wait_until(lambda: _result_kept(b), what="member b's result kept in its record file")
++    out = tools.a2a_task_get({"task_id": "task-b"})
++    assert out.endswith("(The follower still delivers this result as an '[A2A result]' message (the combined "
++                        "result of its fan-out group).)")
++
++
++def test_wait_given_as_the_string_false_runs_async(monkeypatch, peers):
++    a, b = peers("a", "b")
++    _config(monkeypatch, [a, b], is_async=(False,))
++    _start(FakeCtx())
++    out = _orch({"wait": "false"})
++    assert "sent asynchronously to 2 peer(s) as group g-" in out and len(_files()) == 2
++    assert a.sends[-1]["configuration"] == {"returnImmediately": True}
+-- 
+2.47.3
+

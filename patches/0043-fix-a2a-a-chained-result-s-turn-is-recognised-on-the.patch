@@ -1,0 +1,648 @@
+From 807ee3017a2a4f6ede8745d5054daaf8f32737a5 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 01:46:49 +0000
+Subject: [PATCH 43/43] fix(a2a): a chained result's turn is recognised on the
+ session-authority lane, so its reply completes the task
+
+Under a session authority (every production gateway) an injected result's turn
+runs in the session FIFO with no adapter guard and no on_processing_complete,
+and its reply reaches send() anchored to nothing, so the in-flight mark stayed
+set: the task parked with the real answer and failed after the 600 s fallback.
+
+- The result turn is recognised in send_final_ledgered, whose event id is the
+  gateway's producer identity for this plugin and the task's session
+  (chain.reply_of_result_turn); without an authority, by the event's
+  hermes_plugin_injection marker in on_processing_complete
+  (chain.injected_turn), no longer "any other turn on the context", so a
+  process-notice turn no longer ends the mark.
+- The delivery gate and the settle rule also ask the runner's
+  _is_session_running, which sees authority-lane turns: no injection while
+  the calling turn runs, no lapse while a result turn runs.
+- A record with no inbound.peer is authorized for the task's stored peer.
+- The gateway authorization is asked before the follower's lock.
+- Tests run the core chain scenarios on both lanes and pin the drain check of
+  fail_unanswered.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md   |  17 +-
+ plugins/platforms/a2a/adapter.py  |  13 +-
+ plugins/platforms/a2a/chain.py    | 109 +++++++++++--
+ plugins/platforms/a2a/follower.py |  12 +-
+ tests/plugins/test_a2a_chain.py   | 254 ++++++++++++++++++++++++++++--
+ 5 files changed, 364 insertions(+), 41 deletions(-)
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index 474cf1ab4b..315d1f2c12 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -30,8 +30,21 @@ must not touch core files.** A2A now lives entirely under
+   Inside a turn serving an inbound async task the call may be async too
+   (chain A -> B -> C, `chain.py`): the record names the inbound task and
+   its hop; the task stays working while calls are outstanding, a result
+-  counting until its injected turn ends (seen as a turn on the task's
+-  context other than its own; dropped after 10 min if never seen); one
++  counting until its injected turn ends. That turn is recognised exactly,
++  never as "another turn on the context" (a process notice of the task's
++  own background process may run first): under a session authority (every
++  production gateway) the gateway runs it in the session's FIFO with no
++  adapter guard and no `on_processing_complete`, and its reply reaches
++  `send()` anchored to nothing (an internal event), so its end is read in
++  `send_final_ledgered`, whose event id is the producer identity
++  `["plugin", plugin id, session key, nonce]` for this plugin and the
++  task's session; without an authority, `on_processing_complete` sees the
++  event carrying this plugin's `hermes_plugin_injection` marker. A result
++  turn ending with no reply under an authority is seen by nothing: its
++  mark is dropped after 10 min (not while the runner's
++  `_is_session_running` still reports the session's turn) and the task
++  then fails. The delivery gate also asks that runner predicate, so a
++  result is never injected while the calling turn runs. One
+   result turn at a time per task; a result turn ending with no reply fails
+   a task that waits for nothing else; results go only into a still-open
+   task (else retired and cancelled at the peer); the calling peer must
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 95e93b434d..a6fdef154e 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -582,7 +582,7 @@ class A2AAdapter(BasePlatformAdapter):
+                        for tid in self._awaiting_bg]
+         settled = []
+         for tid, session_key, baseline in waiting:
+-            busy = (self._session_running(session_key) or bool(_session_processes(session_key, notifying=True) - baseline)
++            busy = (chain.session_busy(self, session_key) or bool(_session_processes(session_key, notifying=True) - baseline)
+                     or chain.outstanding(self, tid) > 0)
+             unanswered = not busy and chain.lapsed(self, tid)  # its last result turn was never seen to end
+             with self._pending_lock:
+@@ -1520,6 +1520,14 @@ class A2AAdapter(BasePlatformAdapter):
+         protocol.metrics.push_sent += 1
+         logger.debug("A2A: push notification sent for task %s", task_id)
+ 
++    async def send_final_ledgered(self, event: MessageEvent, session_key: str, text_content: str,
++                                  metadata: dict[str, Any], **kwargs: Any) -> Any:
++        """Every final reply of a turn passes here with its event, then reaches ``send()`` anchored to
++        nothing when the event is internal: a peer's result turn run by the session authority ends here
++        (``chain.reply_of_result_turn``), before ``send()`` weighs its reply."""
++        chain.reply_of_result_turn(self, event)
++        return await super().send_final_ledgered(event, session_key, text_content, metadata, **kwargs)
++
+     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None):
+         """Fulfil a pending reply Future of this context (``chat_id`` = A2A context id).
+         Only sends carrying ``metadata['notify']`` (the base adapter's final-reply marker) satisfy
+@@ -1649,7 +1657,8 @@ class A2AAdapter(BasePlatformAdapter):
+         if awaiting := self._awaiting_task_of(str(getattr(getattr(event, "source", None), "chat_id", "") or "")):
+             # The turn whose reply made the task wait has ended; any other turn on the context was
+             # started by the gateway (a peer's result or a process notice) and its final reply is the task's.
+-            result_turn = awaiting != task_id and chain.result_turn_ended(self, awaiting)  # before its reply counts
++            # Only the injected result's own turn ends the result in flight (a notice turn may run first).
++            result_turn = chain.injected_turn(self, event, awaiting) and chain.result_turn_ended(self, awaiting)
+             held = self._take_deferred(awaiting) if awaiting != task_id else None
+             if held is not None or (awaiting != task_id and outcome == ProcessingOutcome.SUCCESS and _streamed):
+                 self._complete_reply(awaiting, _streamed if held is None else held)
+diff --git a/plugins/platforms/a2a/chain.py b/plugins/platforms/a2a/chain.py
+index ad95b9866d..e98235f600 100644
+--- a/plugins/platforms/a2a/chain.py
++++ b/plugins/platforms/a2a/chain.py
+@@ -5,17 +5,23 @@ turn will be authorized by the gateway, and the chain is not too deep (``route``
+ of that call names the inbound task (``inbound``) and its depth (``hop``). B's final reply is then
+ interim while the task has outstanding calls (``outstanding``): the task stays WORKING and the reply
+ of the turn the result injects completes it. A result counts as outstanding from its injection until
+-its turn ends (``result_turn_ended``): the adapter sees that end as a turn on the task's context other
+-than the task's own (an injected event carries no message id), one result turn runs at a time per task,
+-and a turn end never seen is dropped after ``follower.RESULT_TURN_TIMEOUT``. A result turn that ends
+-with no reply fails a task that waits for nothing else (``fail_unanswered``). The follower injects a
+-result only into a task still open, not while its session runs a turn or another of its result turns is
+-in flight, and only while the gateway still authorizes that turn (``delivery_gate``); calls of a task
+-that ended are retired and cancelled at their peers (``task_ended``), and so are those of every task a
+-restart lost (``retire_orphaned_outbound``)."""
++its turn ends (``result_turn_ended``). That turn is recognised exactly, never as "some other turn on
++the context" (a process notice of the task's own background process is one too): under a session
++authority its event carries the gateway's producer identity for this plugin and the task's session,
++seen when its final reply is sent (``reply_of_result_turn``); without one, its ``on_processing_complete``
++event carries this plugin's injection marker (``injected_turn``). One result turn runs at a time per
++task, and a turn end never seen is dropped after ``follower.RESULT_TURN_TIMEOUT`` (not while the
++gateway reports the session running a turn: ``session_busy``). A result turn that ends with no reply
++fails a task that waits for nothing else (``fail_unanswered``). The follower injects a result only into
++a task still open, not while its session runs a turn or another of its result turns is in flight, and
++only while the gateway still authorizes that turn (``delivery_gate``, with the verdict
++``authorize_delivery`` obtained before the follower's lock); calls of a task that ended are retired and
++cancelled at their peers (``task_ended``), and so are those of every task a restart lost
++(``retire_orphaned_outbound``)."""
+ 
+ from __future__ import annotations
+ 
++import json
+ import logging
+ from typing import Any
+ 
+@@ -27,6 +33,7 @@ HOP_KEY = "hermes.a2a.hop"  # Message metadata: async hops before the task carry
+ MAX_HOP = 3  # an async call from a task at this hop or deeper runs blocking
+ _HOP_CAP = 16  # a peer-supplied hop is clamped into [0, _HOP_CAP]
+ WAITING_PREFIX = "waiting for peers: "
++PLUGIN_PRODUCER = "plugin"  # gateway/run_plugin_injection.py _PLUGIN_PRODUCER: an injected turn's identity head
+ OPEN, BUSY, ENDED, DENIED = "open", "busy", "ended", "denied"
+ 
+ BLOCKING_HOPS = ("ran blocking: this task is already {hop} async A2A hops deep (limit {limit}); deeper calls "
+@@ -104,12 +111,41 @@ def outstanding(adapter: Any, task_id: str) -> int:
+     return fol.outstanding(task_id) if fol is not None else 0
+ 
+ 
+-def delivery_gate(fol: Any, rec: dict) -> str:
++def session_busy(adapter: Any, session_key: str) -> bool:
++    """A turn runs or is queued in ``session_key``: the adapter's guards, or the gateway runner's
++    running-turn slot, which also holds a turn the session authority runs outside those guards."""
++    from .resume import _session_busy
++    return _session_busy(adapter, session_key)
++
++
++def _inbound_peer(adapter: Any, inbound: dict) -> str:
++    """The peer whose task the call serves; a record written before it named one (``inbound.peer``)
++    falls back to the peer of the task in the adapter's store ("" when that is gone too)."""
++    if peer := inbound.get("peer"):
++        return peer
++    with adapter.tasks._lock:
++        task = adapter.tasks._tasks.get(inbound.get("task_id", "")) or {}
++    return task.get("peer", "")
++
++
++def authorize_delivery(fol: Any, rec: dict) -> bool | None:
++    """The gateway's verdict on the result turn of ``rec`` (a call made serving an inbound task), asked
++    before the follower's lock is taken: it may read pairing state from disk. None: nobody to ask."""
++    inbound, adapter = rec["inbound"], adapter_of(fol)
++    if adapter is None:
++        return None
++    return _result_turn_authorized(adapter, fol, inbound.get("context_id", ""), _inbound_peer(adapter, inbound),
++                                   f"a2a chain delivery task={inbound.get('task_id')}")
++
++
++def delivery_gate(fol: Any, rec: dict, allowed: bool | None) -> str:
+     """OPEN: inject the result of ``rec`` (a call made serving an inbound task); BUSY: retry later (that
+     task's session runs or queues a turn, whose reply must still see the call outstanding; another of
+     its result turns is in flight; no adapter or runner to ask, as while connecting; the gateway stop
+     suspended the task, resume.py resumes it after the restart); ENDED: the task ended, retire it;
+-    DENIED: the gateway would refuse the result turn, retire it and fail the task."""
++    DENIED: the gateway would refuse the result turn (``allowed``, from ``authorize_delivery``), retire
++    it and fail the task. The session's turn is asked first: a result turn still running is never
++    counted as one whose end was not seen."""
+     inbound = rec["inbound"]
+     adapter = adapter_of(fol)
+     task_id, context_id = inbound.get("task_id"), inbound.get("context_id", "")
+@@ -117,10 +153,8 @@ def delivery_gate(fol: Any, rec: dict) -> str:
+         return BUSY
+     if adapter.open_async_task(context_id) != task_id:
+         return BUSY if adapter._suspended.get(context_id) == task_id else ENDED
+-    if fol.in_flight(task_id) or adapter._session_running(inbound.get("session_key", "")):
++    if session_busy(adapter, inbound.get("session_key", "")) or fol.in_flight(task_id):
+         return BUSY
+-    allowed = _result_turn_authorized(adapter, fol, context_id, inbound.get("peer", ""),
+-                                      f"a2a chain delivery task={task_id}")
+     return BUSY if allowed is None else OPEN if allowed else DENIED
+ 
+ 
+@@ -133,7 +167,8 @@ def undeliverable(fol: Any, rec: dict, gate: str) -> None:
+         retire_unserved(fol, [rec], f"inbound task {task_id} ended before the result")
+         return
+     retire_unserved(fol, [rec], f"the result turn of inbound task {task_id} is no longer authorized")
+-    adapter, peer = adapter_of(fol), inbound.get("peer", "")
++    adapter = adapter_of(fol)
++    peer = _inbound_peer(adapter, inbound) if adapter is not None else inbound.get("peer", "")
+     text = RESULT_UNAUTHORIZED.format(peer=security.safe_label(peer))
+     if adapter is not None and adapter._resolve_task(task_id, protocol.STATE_FAILED, text):
+         logger.warning("A2A: async task %s failed: the gateway no longer authorizes result turns from %s",
+@@ -143,13 +178,53 @@ def undeliverable(fol: Any, rec: dict, gate: str) -> None:
+ 
+ 
+ def result_turn_ended(adapter: Any, task_id: str) -> bool:
+-    """A turn other than its own ended on async task ``task_id``'s context: the gateway ran it (an
+-    injected result, or a process notice), so the result turn in flight, if any, has ended. True when
+-    one was in flight. Called before that turn's reply is weighed (``_complete_reply``)."""
++    """A result turn of async task ``task_id`` ended (``reply_of_result_turn``, ``injected_turn``): the
++    one in flight, if any, has ended. True when one was in flight. Called before that turn's reply is
++    weighed (``_complete_reply``)."""
+     fol = adapter._follower
+     return fol is not None and fol.end_in_flight(task_id)
+ 
+ 
++def _is_result_turn(adapter: Any, task_id: str, plugin_id: Any, session_key: Any) -> bool:
++    """A turn this plugin's follower injected (``plugin_id``) into the session of ``task_id``."""
++    fol = adapter._follower
++    with adapter._pending_lock:
++        own_key = adapter._task_sessions.get(task_id, "")
++    return (fol is not None and bool(task_id) and bool(own_key) and session_key == own_key
++            and plugin_id == getattr(fol.ctx, "plugin_id", None))
++
++
++def reply_of_result_turn(adapter: Any, event: Any) -> bool:
++    """Session-authority lane: the final reply of ``event``'s turn is about to be sent. When the gateway
++    admitted that turn for a result this plugin injected into the session of the async task waiting on
++    the event's context, its id is the producer identity ``["plugin", plugin id, session key, nonce]``
++    (``GatewayRunner._admit_plugin_injection``): that result turn ended. No ``on_processing_complete``
++    follows such a turn, and its reply is sent anchored to nothing (an internal event). True when the
++    turn was one; any other identity or id changes nothing."""
++    identity = getattr(event, "message_id", None)
++    try:
++        parts = json.loads(identity) if isinstance(identity, str) and identity.startswith("[") else None
++    except ValueError:
++        return False
++    if not (isinstance(parts, list) and len(parts) == 4 and all(isinstance(p, str) for p in parts)
++            and parts[0] == PLUGIN_PRODUCER):
++        return False
++    task_id = adapter._awaiting_task_of(str(getattr(getattr(event, "source", None), "chat_id", "") or ""))
++    if not _is_result_turn(adapter, task_id, parts[1], parts[2]):
++        return False
++    result_turn_ended(adapter, task_id)
++    return True
++
++
++def injected_turn(adapter: Any, event: Any, task_id: str) -> bool:
++    """Lane without a session authority: ``event`` (whose turn ended) is the one this plugin injected
++    into ``task_id``'s session (``hermes_plugin_injection``), not a process notice or any other turn."""
++    meta = getattr(event, "metadata", None)
++    meta = meta if isinstance(meta, dict) else {}
++    return meta.get("hermes_plugin_injection") is True and _is_result_turn(
++        adapter, task_id, meta.get("hermes_plugin_id"), meta.get("gateway_session_key"))
++
++
+ def fail_unanswered(adapter: Any, task_id: str) -> None:
+     """A result turn of ``task_id`` ended with no reply (failed, cancelled, empty). A task waiting for
+     nothing else (no call outstanding, no background process of its own) fails now; the settle rule
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index 76403e3a05..3b0f8cdde2 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -736,16 +736,18 @@ class ResultFollower:
+         poll, or a reload) never injects again. A fan-out member goes to its group instead."""
+         if rec.get("group"):
+             return self._deliver_member(rec, state, text)
++        from . import chain
++        # The gateway's authorization may read pairing state from disk: asked before the lock, decided under it.
++        allowed = chain.authorize_delivery(self, rec) if isinstance(rec.get("inbound"), dict) else None
+         with self._lock:
+-            delivered = self._deliver_locked(rec, state, text)
++            delivered = self._deliver_locked(rec, state, text, allowed)
+         if isinstance(delivered, str):  # made serving an inbound task it can no longer be delivered to
+-            from . import chain
+             chain.undeliverable(self, rec, delivered)
+         return delivered is True
+ 
+-    def _deliver_locked(self, rec: dict, state: str, text: str) -> bool | str:
++    def _deliver_locked(self, rec: dict, state: str, text: str, allowed: bool | None = None) -> bool | str:
+         """``_deliver`` under the lock; for ``rec`` made serving an inbound task, the gate (``chain.ENDED``
+-        or ``chain.DENIED``) that retires it undelivered."""
++        or ``chain.DENIED``) that retires it undelivered (``allowed``: ``chain.authorize_delivery``)."""
+         tid, key = rec["task_id"], _key(rec)
+         if self._stop.is_set():
+             return False
+@@ -770,7 +772,7 @@ class ResultFollower:
+             return False
+         if isinstance(rec.get("inbound"), dict):
+             from . import chain
+-            if (gate := chain.delivery_gate(self, rec)) != chain.OPEN:
++            if (gate := chain.delivery_gate(self, rec, allowed)) != chain.OPEN:
+                 if gate != chain.BUSY:
+                     return gate
+                 self._write(rec)  # the inbound session runs (or is about to run) a turn: the next tick retries
+diff --git a/tests/plugins/test_a2a_chain.py b/tests/plugins/test_a2a_chain.py
+index 3771d68124..a1b08e5ee3 100644
+--- a/tests/plugins/test_a2a_chain.py
++++ b/tests/plugins/test_a2a_chain.py
+@@ -27,7 +27,7 @@ class Runner:
+     """Stand-in for the gateway runner's injection authorization (``GatewayRunner._plugin_injection_authorized``)."""
+ 
+     def __init__(self, allowed: bool = True):
+-        self.allowed, self.sources = allowed, []
++        self.allowed, self.sources, self.running = allowed, [], set()
+ 
+     def _plugin_injection_authorized(self, source, *, plugin_id: str, target: str) -> bool:
+         self.sources.append(source)
+@@ -36,6 +36,9 @@ class Runner:
+     def _profile_name_for_source(self, source, adapter_profile=None):  # build_source asks the real runner
+         return adapter_profile
+ 
++    def _is_session_running(self, session_key: str) -> bool:  # GatewayRunner's running-turn slot
++        return session_key in self.running
++
+ 
+ def _harness(monkeypatch, peers: dict, *, ctx: FakeCtx | None = None, allowed: bool = True):
+     """Agent B: a live adapter whose turns the test plays, its follower injecting into ``ctx``; peers
+@@ -82,11 +85,13 @@ def _b_call(event, key: str, agent: str = "peer", **args) -> str:
+         clear_session_vars(tokens)
+ 
+ 
+-def _injected_event(event, ctx: FakeCtx, n: int) -> MessageEvent:
+-    """The event the gateway builds for the n-th injected result: internal, and no message id (as
+-    ``GatewayRunner._dispatch_plugin_message_injection`` builds it)."""
++def _injected_event(event, ctx: FakeCtx, n: int, *, plugin_id: str = FakeCtx.plugin_id) -> MessageEvent:
++    """The event the gateway builds for the n-th injected result with no session authority: internal,
++    no message id, the injection marker (as ``GatewayRunner._dispatch_plugin_message_injection``)."""
+     return MessageEvent(text=ctx.calls[n - 1]["content"], message_type=MessageType.TEXT, source=event.source,
+-                        internal=True)
++                        internal=True, allow_gateway_control=False, metadata={
++                            "hermes_plugin_id": plugin_id, "hermes_plugin_injection": True,
++                            "gateway_session_key": ctx.calls[n - 1]["session_key"]})
+ 
+ 
+ def _injected_turn(adapter, event, key: str, ctx: FakeCtx, n: int, reply: str) -> None:
+@@ -94,6 +99,40 @@ def _injected_turn(adapter, event, key: str, ctx: FakeCtx, n: int, reply: str) -
+     bw._turn(adapter, _injected_event(event, ctx, n), key, reply, reply_to=None, running=True)
+ 
+ 
++def _identity(plugin_id: str, session_key: str) -> str:
++    """The producer identity ``GatewayRunner._admit_plugin_injection`` gives an injected turn."""
++    import uuid
++    from gateway.run_plugin_injection import _PLUGIN_PRODUCER
++    return json.dumps([_PLUGIN_PRODUCER, plugin_id, session_key, uuid.uuid4().hex], separators=(",", ":"))
++
++
++def _authority_event(event, ctx: FakeCtx, n: int, *, plugin_id: str = FakeCtx.plugin_id,
++                     session_key: str | None = None) -> MessageEvent:
++    """The event the session authority runs for the n-th injected result: internal, its id the producer
++    identity, the session metadata (``_admit_plugin_injection``; restored by ``restore_local_automation``)."""
++    key = ctx.calls[n - 1]["session_key"]
++    return MessageEvent(text=ctx.calls[n - 1]["content"], message_type=MessageType.TEXT, source=event.source,
++                        internal=True, allow_gateway_control=False,
++                        message_id=_identity(plugin_id, key if session_key is None else session_key),
++                        metadata={"gateway_session_key": key, "gateway_session_id": "sid-" + key})
++
++
++def _authority_turn(adapter, event, key: str, ctx: FakeCtx, n: int, reply: str, **identity) -> None:
++    """The result turn as the session authority runs it: no adapter guard, no ``on_processing_complete``;
++    its reply goes out through the gateway's own ``deliver_response`` (send anchored to nothing)."""
++    from gateway.session_ingress import deliver_response
++    turn = _authority_event(event, ctx, n, **identity)
++    assert bw._on_loop(adapter, deliver_response(adapter, turn, key, reply)) is True
++
++
++def _lane_turn(lane: str):
++    """The result-turn player of ``lane``: ``fallback`` (no session authority) or ``authority``."""
++    return _injected_turn if lane == "fallback" else _authority_turn
++
++
++LANES = pytest.mark.parametrize("lane", ["fallback", "authority"])
++
++
+ def _finish(peer: FakePeer, reply: str, state: str = protocol.STATE_COMPLETED) -> None:
+     peer.reply, peer.state = reply, state
+ 
+@@ -102,9 +141,11 @@ def _state(url: str, task_id: str) -> str:
+     return bw._get_task(url, task_id)["status"]["state"]
+ 
+ 
+-def test_full_chain_a_gets_one_result_written_after_cs(monkeypatch, peer, tmp_path):
++@LANES
++def test_full_chain_a_gets_one_result_written_after_cs(monkeypatch, peer, tmp_path, lane):
+     """A follows B's task; B calls C async and replies interim (progress, not completion); C's result is
+-    injected into B's session once; that turn's reply completes A's task, and A gets only that."""
++    injected into B's session once; that turn's reply completes A's task, and A gets only that. On both
++    lanes the gateway runs that turn by (with a session authority: no guard, no processing end)."""
+     adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer})
+     ctx_a = FakeCtx()
+     home_a = tmp_path / "home-a"
+@@ -137,7 +178,7 @@ def test_full_chain_a_gets_one_result_written_after_cs(monkeypatch, peer, tmp_pa
+         adapter._follower.tick()
+         wait_until(lambda: ctx.calls, what="C's result injected into B's session")
+         assert ctx.calls[0]["session_key"] == key and "C SAYS 42" in ctx.calls[0]["content"]
+-        _injected_turn(adapter, event, key, ctx, 1, "FINAL: C said 42")
++        _lane_turn(lane)(adapter, event, key, ctx, 1, "FINAL: C said 42")
+         done = bw._wait_terminal(url, task["id"])
+         wait_until(lambda: ctx_a.calls, what="B's final reply delivered to A")
+         fol_a.tick()
+@@ -350,7 +391,8 @@ def test_restart_retires_calls_of_lost_inbound_tasks(monkeypatch, peer):
+     assert follower.find_delivered(peer.task_id) and not ctx.calls
+ 
+ 
+-def test_task_completes_only_after_both_outstanding_calls(monkeypatch, peer):
++@LANES
++def test_task_completes_only_after_both_outstanding_calls(monkeypatch, peer, lane):
+     peer2 = FakePeer()
+     peer2.task_id = "task-2"
+     adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer, "peer2": peer2})
+@@ -363,12 +405,12 @@ def test_task_completes_only_after_both_outstanding_calls(monkeypatch, peer):
+             _finish(peer, "ONE")
+             adapter._follower.tick()
+             wait_until(lambda: ctx.calls, what="the first result")
+-            _injected_turn(adapter, event, key, ctx, 1, "got ONE")
++            _lane_turn(lane)(adapter, event, key, ctx, 1, "got ONE")
+             first = bw._get_task(url, task["id"])
+             _finish(peer2, "TWO")
+             adapter._follower.tick()
+             wait_until(lambda: len(ctx.calls) == 2, what="the second result")
+-            _injected_turn(adapter, event, key, ctx, 2, "got ONE and TWO")
++            _lane_turn(lane)(adapter, event, key, ctx, 2, "got ONE and TWO")
+             return first, bw._wait_terminal(url, task["id"])
+ 
+         first, done = bw._live(adapter, flow)
+@@ -448,9 +490,10 @@ def test_record_without_inbound_is_delivered_as_before(monkeypatch, peer):
+     assert "inbound" not in follower.find_delivered(peer.task_id)[0] and "PLAIN" in ctx.calls[0]["content"]
+ 
+ 
+-def test_two_results_in_one_tick_run_one_result_turn_at_a_time(monkeypatch, peer):
++@LANES
++def test_two_results_in_one_tick_run_one_result_turn_at_a_time(monkeypatch, peer, lane):
+     """C and D end together: one result turn at a time; A's task completes only after both, with the
+-    reply to the second."""
++    reply to the second, which is injected as soon as the first turn's reply is in (no timeout)."""
+     peer2 = FakePeer()
+     peer2.task_id = "task-2"
+     adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer, "peer2": peer2})
+@@ -467,11 +510,11 @@ def test_two_results_in_one_tick_run_one_result_turn_at_a_time(monkeypatch, peer
+             wait_until(lambda: ctx.calls, what="the first result")
+             fol.tick()
+             assert len(ctx.calls) == 1 and chain.outstanding(adapter, task["id"]) == 2
+-            _injected_turn(adapter, event, key, ctx, 1, "got the first")
++            _lane_turn(lane)(adapter, event, key, ctx, 1, "got the first")
+             first = bw._get_task(url, task["id"])
+             fol.tick()
+             wait_until(lambda: len(ctx.calls) == 2, what="the second result")
+-            _injected_turn(adapter, event, key, ctx, 2, "got both")
++            _lane_turn(lane)(adapter, event, key, ctx, 2, "got both")
+             return first, bw._wait_terminal(url, task["id"])
+ 
+         first, done = bw._live(adapter, flow)
+@@ -602,3 +645,184 @@ def test_result_waits_while_runner_or_adapter_is_missing(monkeypatch, peer, miss
+ 
+     assert bw._live(adapter, flow) == [peer.task_id]
+     assert len(ctx.calls) == 1 and not cancels
++
++
++def test_chain_recognises_the_gateways_producer_identity_head():
++    """Fails when core renames the head of the identity it gives an injected turn (``reply_of_result_turn``
++    compares against it) or stops passing the reply's event to ``send_final_ledgered``."""
++    from gateway.platforms.base import BasePlatformAdapter
++    from gateway.run_plugin_injection import _PLUGIN_PRODUCER
++    assert _PLUGIN_PRODUCER == chain.PLUGIN_PRODUCER
++    assert list(inspect.signature(BasePlatformAdapter.send_final_ledgered).parameters)[:3] == ["self", "event", "session_key"]
++
++
++def _parked_with_result(adapter, url, seen, ctx, peer, reply: str = "asked C; waiting"):
++    """B's task T called C and is parked; C's result is injected (its result turn in flight)."""
++    task = _send(url)
++    event, key = _dispatched(adapter, seen)
++    assert "accepted" in _b_call(event, key)
++    bw._turn(adapter, event, key, reply, reply_to=event.message_id, running=False)
++    _finish(peer, "C SAYS 42")
++    adapter._follower.tick()
++    wait_until(lambda: ctx.calls, what="C's result injected")
++    return task, event, key
++
++
++@LANES
++def test_interim_reply_of_a_result_turn_that_calls_again_keeps_the_task_open(monkeypatch, peer, lane):
++    """The result turn calls D async and replies interim: T stays WORKING; D's result turn completes it."""
++    peer2 = FakePeer()
++    peer2.task_id = "task-2"
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer, "peer2": peer2})
++    try:
++        def flow():
++            task, event, key = _parked_with_result(adapter, url, seen, ctx, peer)
++            assert "accepted" in _b_call(event, key, agent="peer2")  # from the result turn
++            _lane_turn(lane)(adapter, event, key, ctx, 1, "C said 42; asked D")
++            interim = bw._get_task(url, task["id"])
++            _finish(peer2, "D SAYS 7")
++            adapter._follower.tick()
++            wait_until(lambda: len(ctx.calls) == 2, what="D's result injected")
++            _lane_turn(lane)(adapter, event, key, ctx, 2, "42 and 7")
++            return interim, bw._wait_terminal(url, task["id"])
++
++        interim, done = bw._live(adapter, flow)
++    finally:
++        peer2.close()
++    assert interim["status"]["state"] == protocol.STATE_WORKING
++    assert bw._status_text(interim) == chain.WAITING_PREFIX + "C said 42; asked D"
++    assert done["status"]["state"] == protocol.STATE_COMPLETED and protocol.extract_text(done["artifacts"][0]) == "42 and 7"
++
++
++def test_notice_turn_while_a_result_is_in_flight_does_not_end_it(monkeypatch, peer):
++    """B's own background process ends and its notice turn runs before the result turn: its reply is
++    progress (the result is still outstanding), and the result turn's reply completes T."""
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        task = _send(url)
++        event, key = _dispatched(adapter, seen)
++        assert "accepted" in _b_call(event, key)
++        proc = bw._background_process(monkeypatch, key)
++        bw._turn(adapter, event, key, "asked C; running a job", reply_to=event.message_id, running=False)
++        _finish(peer, "C SAYS 42")
++        adapter._follower.tick()
++        wait_until(lambda: ctx.calls, what="C's result injected")
++        bw.process_registry._running.pop(proc.id, None)  # the job ended; its notice turn runs first
++        notice = MessageEvent(text="[process finished]", message_type=MessageType.TEXT, source=event.source,
++                              internal=True, message_id="notice-1")
++        bw._turn(adapter, notice, key, "the job is done", reply_to=notice.message_id, running=True)
++        after_notice = bw._get_task(url, task["id"]), chain.outstanding(adapter, task["id"])
++        _injected_turn(adapter, event, key, ctx, 1, "job done and C said 42")
++        return after_notice, bw._wait_terminal(url, task["id"])
++
++    (got, outstanding), done = bw._live(adapter, flow)
++    assert got["status"]["state"] == protocol.STATE_WORKING and outstanding == 1
++    assert done["status"]["state"] == protocol.STATE_COMPLETED
++    assert protocol.extract_text(done["artifacts"][0]) == "job done and C said 42"
++
++
++@pytest.mark.parametrize("other", ["plugin", "session", "malformed"])
++def test_reply_with_another_identity_does_not_end_the_result_turn(monkeypatch, peer, other):
++    """A reply whose event id names another plugin, another session, or is no producer identity is not
++    the result turn's: the result stays outstanding and T stays WORKING."""
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        task, event, key = _parked_with_result(adapter, url, seen, ctx, peer)
++        turn = _authority_event(event, ctx, 1, **({"plugin_id": "platforms/other"} if other == "plugin" else
++                                                  {"session_key": "another-session"} if other == "session" else {}))
++        if other == "malformed":
++            turn.message_id = json.dumps(["plugin", FakeCtx.plugin_id, key])
++        from gateway.session_ingress import deliver_response
++        assert bw._on_loop(adapter, deliver_response(adapter, turn, key, "not the result turn")) is True
++        return bw._get_task(url, task["id"]), chain.outstanding(adapter, task["id"])
++
++    got, outstanding = bw._live(adapter, flow)
++    assert got["status"]["state"] == protocol.STATE_WORKING and outstanding == 1
++
++
++def test_authority_result_turn_with_no_reply_is_failed_after_the_timeout_not_while_running(monkeypatch, peer):
++    """Under a session authority a result turn that ends with no reply is seen by nothing: its mark lapses
++    after RESULT_TURN_TIMEOUT and the settle rule fails T; never while the runner still runs its turn."""
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        task, _event, key = _parked_with_result(adapter, url, seen, ctx, peer)
++        fol, t0 = adapter._follower, 1_000_000.0
++        fol._in_flight[task["id"]] -= follower.RESULT_TURN_TIMEOUT + 1
++        adapter.gateway_runner.running.add(key)  # the result turn still runs, outside the adapter's guards
++        assert adapter._settle_background_once(now=t0) == []
++        assert adapter._settle_background_once(now=t0 + 6000) == []
++        assert not chain.lapsed(adapter, task["id"]) and _state(url, task["id"]) == protocol.STATE_WORKING
++        adapter.gateway_runner.running.discard(key)
++        assert adapter._settle_background_once(now=t0 + 7000) == []
++        assert adapter._settle_background_once(now=t0 + 7000 + 600) == [task["id"]]
++        return bw._wait_terminal(url, task["id"])
++
++    done = bw._live(adapter, flow)
++    assert done["status"]["state"] == protocol.STATE_FAILED and bw._status_text(done) == chain.NO_REPLY_AFTER_RESULT
++
++
++def test_result_waits_while_the_runner_runs_a_turn_of_the_session(monkeypatch, peer):
++    """A turn the session authority runs holds no adapter guard: the runner's running-turn slot still
++    keeps the result from being injected until it ends."""
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        _send(url)
++        event, key = _dispatched(adapter, seen)
++        assert "accepted" in _b_call(event, key)
++        bw._turn(adapter, event, key, "asked C", reply_to=event.message_id, running=False)
++        adapter.gateway_runner.running.add(key)
++        _finish(peer, "C SAYS 42")
++        adapter._follower.tick()
++        injected_while_running = len(ctx.calls)
++        adapter.gateway_runner.running.discard(key)
++        adapter._follower.tick()
++        wait_until(lambda: ctx.calls, what="C's result injected after the turn")
++        return injected_while_running
++
++    assert bw._live(adapter, flow) == 0
++    assert len(ctx.calls) == 1
++
++
++def test_result_turn_failing_while_the_gateway_stops_leaves_the_task_to_disconnect(monkeypatch, peer):
++    """A result turn ending with no reply while the gateway stops fails nothing: ``disconnect`` decides."""
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        task, event, _key = _parked_with_result(adapter, url, seen, ctx, peer)
++        adapter.gateway_runner._draining = True
++        try:
++            bw._on_loop(adapter, adapter.on_processing_complete(_injected_event(event, ctx, 1),
++                                                                ProcessingOutcome.FAILURE))
++            return bw._get_task(url, task["id"])
++        finally:
++            adapter.gateway_runner._draining = False
++
++    got = bw._live(adapter, flow)
++    assert got["status"]["state"] == protocol.STATE_WORKING
++
++
++def test_record_without_inbound_peer_is_authorized_for_the_tasks_peer(monkeypatch, peer):
++    """A record written before ``inbound.peer`` existed: the delivery asks the gateway about the peer of
++    the task in the adapter's store, not about user ''."""
++    adapter, url, seen, ctx, _ = _harness(monkeypatch, {"peer": peer})
++
++    def flow():
++        _send(url)
++        event, key = _dispatched(adapter, seen)
++        assert "accepted" in _b_call(event, key)
++        bw._turn(adapter, event, key, "asked C", reply_to=event.message_id, running=False)
++        fol = adapter._follower
++        for rec in list(fol._records.values()):
++            del rec["inbound"]["peer"]
++            fol._write(rec)
++        _finish(peer, "C SAYS 42")
++        fol.tick()
++        wait_until(lambda: ctx.calls, what="C's result injected")
++        return event.source.user_id
++
++    user = bw._live(adapter, flow)
++    assert user and adapter.gateway_runner.sources[-1].user_id == user
+-- 
+2.47.3
+

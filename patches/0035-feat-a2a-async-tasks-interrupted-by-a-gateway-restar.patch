@@ -1,0 +1,873 @@
+From 06c749f873f88db3224f3224d5aacae0f4cfc22b Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:18:19 +0000
+Subject: [PATCH 35/43] feat(a2a): async tasks interrupted by a gateway restart
+ are resumed once
+
+An admitted async (returnImmediately) inbound task is recorded in
+<profile home>/a2a_inbound/<task id>.json until it is terminal. A gateway
+stop no longer fails it: its streams end and it stays WORKING. connect()
+restores each record (resume.py) before retire_orphaned_outbound, with the
+same task and context ids, and dispatches one turn through the adapter's
+own dispatch path: a fixed notice followed by the stored framed request.
+resumes is written before that dispatch. A task already resumed once,
+older than 24 h, or with plugins.entries.<id>.resume_after_restart false
+is failed as interrupted, once. Untrusted records are set aside as *.bad;
+records older than 7 days go with the periodic file clean-up. Blocking
+tasks are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md   |  19 ++
+ plugins/platforms/a2a/README.md   |  18 +-
+ plugins/platforms/a2a/adapter.py  |  48 +++-
+ plugins/platforms/a2a/chain.py    |   8 +-
+ plugins/platforms/a2a/follower.py |   6 +-
+ plugins/platforms/a2a/protocol.py |  10 +
+ plugins/platforms/a2a/resume.py   | 207 +++++++++++++++++
+ tests/plugins/test_a2a_resume.py  | 367 ++++++++++++++++++++++++++++++
+ 8 files changed, 665 insertions(+), 18 deletions(-)
+ create mode 100644 plugins/platforms/a2a/resume.py
+ create mode 100644 tests/plugins/test_a2a_resume.py
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index bdc8afe2fc..9816a8cc64 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -116,6 +116,24 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
+   the base adapter holds no running or queued turn for its session key
+   (`_active_sessions` / `_pending_messages`, read-only); an unknown session key
+   is never failed.
++- **Async tasks across a gateway restart** (`resume.py`): each admitted
++  async task is recorded atomically (0600) in `a2a_inbound/<task id>.json`:
++  ids, peer/owner/agent slug/tenant, the framed request as the agent read it
++  (already `wrap_inbound`, file notes included), hop, created time, `resumes`.
++  The record goes when the task is terminal. At shutdown (`disconnect()`, or
++  a turn the drain interrupts) a recorded task is not failed: its Future
++  resolves as `suspended`, its streams end, nothing is recorded or retired.
++  `connect()` restores each record before `chain.retire_orphaned_outbound`
++  (which therefore keeps the calls of restored tasks): same ids, WORKING,
++  `resumes` written as 1 *before* the turn is dispatched through the same
++  `_dispatch` path as a new task, the turn text being a fixed notice line
++  followed by the stored framed request (the peer's text stays inside its
++  delimiters, after the notice). Already resumed once, older than 24 h, or
++  `resume_after_restart: false` -> FAILED with the interrupted text (the
++  caller's single failure); a malformed record, unsafe ids or a context that
++  already has a live task -> renamed `*.bad`. Records and `*.bad` files older
++  than 7 days go with the periodic file clean-up. Blocking tasks are never
++  recorded and still fail at a restart.
+ - **Background work of an async task:** the terminal tool caps foreground
+   commands, so the agent may move a long one to a background process and end
+   its turn with an interim answer, then answer for real in the turn the
+@@ -353,6 +371,7 @@ plugins/platforms/a2a/
+ ├── follower.py      # follows async tasks, injects their results
+ ├── exchange.py      # same-host file exchange
+ ├── ask.py           # side question on a running task (hermes/askTask)
++├── resume.py        # async tasks resumed after a gateway restart
+ ├── card_signature.py # Agent Card signing and verification
+ ├── protocol.py      # Agent Card, JSON-RPC framing, task store, persistence
+ ├── security.py      # auth/identity, injection filters, redaction, audit
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 27e0218b1b..96e84e849c 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -163,7 +163,8 @@ Chained calls (A -> B -> C): a turn serving an inbound **async** task may call
+ another peer async. The task then stays working: B's reply is shown to A as
+ progress (`waiting for peers: ...`), C's result arrives in B's session as a new
+ turn, and the reply of the turn after the last outstanding result completes
+-A's task. Cancelling B's task, or B's task ending otherwise (also a restart),
++A's task. Cancelling B's task, or B's task ending otherwise (also a restart that
++does not resume it),
+ cancels its outstanding calls at their peers and delivers nothing. Such a call
+ runs blocking, with a note saying why, when the inbound task is blocking, when
+ the calling peer is not authorized for that later turn (add its name to
+@@ -223,6 +224,21 @@ answered at once with `TASK_STATE_REJECTED` and the text `context busy: ...`
+ (which points the caller to `a2a_task_get` and `a2a_task_cancel`); start a new
+ context or wait for the task.
+ 
++A gateway restart does not fail a running return-immediately task. The task is
++recorded in `<profile home>/a2a_inbound/` while it runs; when the gateway
++stops, its `SubscribeToTask` streams end without a result and it stays
++`TASK_STATE_WORKING`. At the next start it is back under the same task id and
++context id, and the agent gets one new turn in the same session: a notice that
++the gateway restarted (it is told to check what it already did before
++repeating any action) followed by the original request. That turn's reply
++completes the task as usual, so a caller polling `GetTask` sees one result. A
++task is resumed only once: if the gateway restarts again before it finishes,
++or it is older than 24 hours, it fails with `[interrupted: the agent's gateway
++restarted before the task finished; the work did not complete]`. Blocking
++tasks still fail at a restart. Set
++`plugins.entries.platforms/a2a.resume_after_restart: false` to fail every
++running task at a restart as before.
++
+ **Task progress.** While a task runs, each interim message the agent writes
+ during its turn (the text it says before calling tools) becomes the task's
+ latest status message, in state `TASK_STATE_WORKING`: `GetTask` returns it in
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index b00240175f..bdbf6909e7 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -32,7 +32,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+ from gateway.config import Platform
+ from gateway.platforms._shared import coerce_port as _to_int, get_scoped_secret as _get_scoped_secret
+ 
+-from . import ask, chain, exchange, follower, protocol, security
++from . import ask, chain, exchange, follower, protocol, resume, security
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -490,7 +490,8 @@ class A2AAdapter(BasePlatformAdapter):
+             logger.error("A2A: exposed on non-loopback bind %s with no A2A_TRUSTED_PEERS; every dispatch will be refused (403). "
+                          "Set A2A_TRUSTED_PEERS, or A2A_ALLOW_ALL_USERS=true for a trusted network.", self.host)
+         self._wire_plugin_handlers(None)  # plugin-registered native handlers
+-        chain.retire_orphaned_outbound(self)  # before the follower could deliver one of them
++        resume.restore(self)  # async tasks a restart interrupted come back first (resume.py) ...
++        chain.retire_orphaned_outbound(self)  # ... so this keeps their calls; before the follower delivers any
+         self._follower = follower.start_follower(self._scope_ctx)
+         scope = self._scope_ctx.copy()
+         _daemon_thread(lambda: scope.run(follower.cleanup_files), "a2a-files-cleanup")
+@@ -510,8 +511,9 @@ class A2AAdapter(BasePlatformAdapter):
+             self._httpd = None
+         # Fail any in-flight replies so blocked HTTP threads don't hang.
+         with self._pending_lock:
+-            for tid in list(self._pending):
+-                self._resolve_locked(tid, protocol.STATE_FAILED, "[agent shutting down]")
++            for tid in list(self._pending):  # a persisted async task is resumed by the next start (resume.py)
++                self._resolve_locked(tid, *((resume.SUSPENDED, "") if resume.persisted(self, tid)
++                                            else (protocol.STATE_FAILED, "[agent shutting down]")))
+             self._pending.clear()
+             self._pending_order.clear()
+             self._active_tasks.clear()
+@@ -879,14 +881,22 @@ class A2AAdapter(BasePlatformAdapter):
+ 
+     def _finish_async(self, pending: dict) -> None:
+         """Waiter thread of a return-immediately task: record the agent's final reply whenever it
+-        comes (disconnect() and the orphan sweep resolve the Future otherwise)."""
++        comes (disconnect() and the orphan sweep resolve the Future otherwise). ``resume.SUSPENDED``:
++        the gateway stops and the next start resumes the task, so nothing is recorded or retired."""
++        task_id, state = pending["task_id"], ""
+         try:
+-            deadline = float("inf")
+-            self._finalize_task(pending, *self._await_future(pending["future"], deadline, lambda: None,
+-                                                             (protocol.STATE_FAILED, "[agent did not reply in time]")))
++            state, reply = self._await_future(pending["future"], float("inf"), lambda: None,
++                                              (protocol.STATE_FAILED, "[agent did not reply in time]"))
++            if state == resume.SUSPENDED:
++                self.tasks.release(task_id, (resume.SUSPENDED, ""))  # its streams end, it stays WORKING
++                self._pop_pending(task_id)
++            else:
++                self._finalize_task(pending, state, reply)
+         finally:
+-            self._release_async(pending["task_id"])
+-            chain.task_ended(self, pending["task_id"])  # its calls still outstanding are cancelled
++            self._release_async(task_id)
++            if state != resume.SUSPENDED:
++                chain.task_ended(self, task_id)  # its calls still outstanding are cancelled
++                resume.discard(self, task_id)  # ended: nothing to resume
+ 
+     def _scope_for_agent(self, agent: Optional[dict]) -> tuple[str, str]:
+         row = agent or self._agents[""]
+@@ -987,6 +997,14 @@ class A2AAdapter(BasePlatformAdapter):
+                 return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"], files=files), None
+             finally:
+                 self._pop_pending(task_id)
++        return self._dispatch(rec, framed, async_mode, chain.read_hop(params))
++
++    def _dispatch(self, rec: dict, framed: str, async_mode: bool, hop: int = 0,
++                  persist: bool = True) -> tuple[Optional[dict], Optional[dict]]:
++        """Hand a recorded local task's turn (``framed``: the text the agent reads) to the gateway as
++        ``_admit_task`` admits it, or as ``resume.py`` resumes it after a restart (``persist`` False:
++        its record is already written) -> as ``_prepare_task``."""
++        task_id, context_id, peer = rec["task_id"], rec["context_id"], rec["peer"]
+         if self._loop is None or self._message_handler is None:
+             return self._end_task(rec, protocol.STATE_FAILED, "Agent gateway not ready to accept A2A tasks.")
+         fut = self._add_pending(task_id, context_id)
+@@ -1008,7 +1026,9 @@ class A2AAdapter(BasePlatformAdapter):
+             with self._pending_lock:
+                 self._async_tasks[task_id] = (context_id, session_key, time.time())
+                 self._async_contexts[context_id] = task_id
+-                self._task_hops[task_id] = chain.read_hop(params)
++                self._task_hops[task_id] = hop
++            if persist:
++                resume.save_new(self, rec, framed, hop)  # resumed after a restart (resume.py)
+         try:
+             asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
+         except Exception as e:  # any failure to hand the task over is answered as a failed task
+@@ -1019,6 +1039,7 @@ class A2AAdapter(BasePlatformAdapter):
+             finally:
+                 self._pop_pending(task_id)
+                 self._release_async(task_id)
++                resume.discard(self, task_id)
+         self.tasks.set_state(task_id, protocol.STATE_WORKING)
+         pending = {"task_id": task_id, "context_id": context_id, "peer": peer, "future": fut, "created_iso": rec["created_iso"], "started": time.time()}
+         if async_mode:
+@@ -1245,6 +1266,8 @@ class A2AAdapter(BasePlatformAdapter):
+                                                   (updates, self._progress_emitter(handler, task_id, rec["context_id"], req_id)))
+             finally:
+                 self.tasks.unlisten(task_id, updates)
++            if state == resume.SUSPENDED:  # the gateway stops; the task is resumed after the restart
++                return self._sse_write(handler, protocol.sse_done())
+             done = self.tasks.get(task_id, *self._task_scope(agent, peer)) or {}
+             self._emit_terminal(handler, task_id, rec["context_id"], state, reply, req_id=req_id, files=done.get("files"))
+         except (BrokenPipeError, ConnectionResetError):
+@@ -1598,6 +1621,9 @@ class A2AAdapter(BasePlatformAdapter):
+                 self._complete_reply(awaiting, _streamed if held is None else held)
+         elif task_id and (held := self._take_deferred(task_id)) is not None:
+             self._complete_reply(task_id, held)  # final text + attachments are in
++        elif (task_id and self._gateway_draining() and not _streamed.strip() and not self._task_files.get(task_id)
++              and resume.persisted(self, task_id)):
++            self._resolve_task(task_id, resume.SUSPENDED, "")  # interrupted by the stop: resumed after it
+         elif task_id and outcome in (ProcessingOutcome.FAILURE, ProcessingOutcome.CANCELLED):
+             self._resolve_task(task_id, *{
+                 ProcessingOutcome.FAILURE: (protocol.STATE_FAILED, "[agent processing failed]"),
+diff --git a/plugins/platforms/a2a/chain.py b/plugins/platforms/a2a/chain.py
+index cc5082cdfd..71f6d5aacb 100644
+--- a/plugins/platforms/a2a/chain.py
++++ b/plugins/platforms/a2a/chain.py
+@@ -126,10 +126,10 @@ def task_ended(adapter: Any, task_id: str) -> None:
+ 
+ 
+ def retire_orphaned_outbound(adapter: Any) -> list[dict]:
+-    """At ``connect()``, before the follower follows anything: the calls made serving inbound tasks
+-    that are not live in this process (a restart failed them) are retired, nothing injected, and
+-    cancelled at their peers (in a thread: connect runs on the event loop). Kept apart on purpose:
+-    once inbound tasks survive a restart, this keeps their calls instead."""
++    """At ``connect()``, after ``resume.restore`` and before the follower follows anything: the calls
++    made serving inbound tasks that are not live in this process (a restart failed them, or they were
++    not resumed) are retired, nothing injected, and cancelled at their peers (in a thread: connect runs
++    on the event loop). The calls of a task resumed after the restart are kept: it waits on them again."""
+     scope = adapter._scope_ctx.copy()
+     cancel = scope.run(follower.retire_records, lambda task_id: not adapter.open_async_task(task_id=task_id))
+     if cancel:
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index 6b490bd8c7..abcac1f12b 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -76,13 +76,15 @@ _PEER_UNREACHABLE = ("lost: peer unreachable. GetTask has failed for {hours:g} h
+ 
+ 
+ def cleanup_files(now: Optional[float] = None) -> int:
+-    """Delete exchange and received files, and delivered-record tombstones, older than 7 days (this
+-    profile's scope). Never raises."""
++    """Delete exchange and received files, delivered-record tombstones and inbound task records
++    (resume.py), older than 7 days (this profile's scope). Never raises."""
+     removed = 0
+     try:
+         removed += exchange.cleanup(now=now)
+     except Exception:
+         logger.warning("A2A: file clean-up failed", exc_info=True)
++    from . import resume
++    removed += resume.cleanup(get_hermes_home(), now)
+     cutoff = (now if now is not None else time.time()) - DELIVERED_KEPT
+     with contextlib.suppress(OSError):
+         for path in (get_hermes_home() / PENDING_DIR).glob("*" + DELIVERED_SUFFIX):
+diff --git a/plugins/platforms/a2a/protocol.py b/plugins/platforms/a2a/protocol.py
+index ae7eba44e9..bc718f2ab6 100644
+--- a/plugins/platforms/a2a/protocol.py
++++ b/plugins/platforms/a2a/protocol.py
+@@ -461,6 +461,16 @@ class TaskStore:
+                 fut.set_result((state, reply))
+         return out
+ 
++    def release(self, task_id: str, result: tuple[str, str]) -> None:
++        """End the live streams of a running task without making it terminal (the gateway stops and
++        the task is resumed after the restart): its watchers resolve with ``result``."""
++        with self._lock:
++            watchers = self._watchers.pop(task_id, [])
++            self._listeners.pop(task_id, None)
++        for fut in watchers:
++            if not fut.done():
++                fut.set_result(result)
++
+     def watch(self, task_id: str, agent_slug: str = "", tenant: str = "", owner: str = "") -> Optional[Future]:
+         with self._lock:
+             if not (rec := self._scoped(task_id, agent_slug, tenant, owner)):
+diff --git a/plugins/platforms/a2a/resume.py b/plugins/platforms/a2a/resume.py
+new file mode 100644
+index 0000000000..d69e22a951
+--- /dev/null
++++ b/plugins/platforms/a2a/resume.py
+@@ -0,0 +1,207 @@
++"""Async inbound A2A tasks that a gateway restart interrupted are resumed once.
++
++An admitted async (``returnImmediately``) task is recorded in ``<profile home>/a2a_inbound/<task id>.json``
++until it ends: the ids, its scope (peer, owner, agent slug, tenant), the framed request exactly as the
++agent read it (already wrapped by ``security.wrap_inbound``, file notes included), its chain hop, when it
++was created and ``resumes``. When the gateway stops, such a task is not failed: its streams end and it
++stays WORKING. At the next ``connect()``, ``restore`` brings each record back into the task store with
++the same ids: in WORKING with one new turn (``NOTICE`` + the stored request) dispatched through the
++adapter's own dispatch path, or, when it was already resumed once, is older than ``RESUME_WINDOW``, or
++``plugins.entries.<plugin id>.resume_after_restart`` is false, FAILED with the adapter's interrupted
++text, which the caller then receives once as before. A record that cannot be trusted is set aside as
++``*.bad``. Blocking tasks are never recorded."""
++
++from __future__ import annotations
++
++import contextlib
++import json
++import logging
++import os
++import tempfile
++import time
++from pathlib import Path
++from typing import Any, Optional
++
++from hermes_constants import get_hermes_home, mkdir_under_hermes_home
++
++from . import follower, protocol, security
++
++logger = logging.getLogger(__name__)
++
++INBOUND_DIR = "a2a_inbound"
++SUSPENDED = "suspended"  # not an A2A state: resolves a task's Future when the stop leaves it to the next start
++NOTICE = ("[A2A task resumed: the gateway restarted while you were working on the request below. Your "
++          "conversation history is intact. Check what you already did before repeating any action, then "
++          "finish the task.]")
++RESUME_WINDOW = 24 * 3600.0  # an older interrupted task is failed, not resumed
++MAX_AGE_SECONDS = 7 * 86400  # the clean-up removes older files (``*.bad`` included)
++_FIELDS = {"task_id": str, "context_id": str, "peer": str, "owner": str, "agent_slug": str, "tenant": str,
++           "text": str, "hop": int, "created": (int, float), "resumes": int}
++
++
++def _run(adapter: Any, fn, *args):
++    """``fn(*args)`` in the adapter's profile scope (its home and config)."""
++    return adapter._scope_ctx.copy().run(fn, *args)
++
++
++def _folder(adapter: Any) -> Path:
++    return Path(_run(adapter, get_hermes_home)) / INBOUND_DIR
++
++
++def _path(adapter: Any, task_id: str) -> Optional[Path]:
++    return _folder(adapter) / f"{task_id}.json" if protocol.is_file_safe_context_id(task_id) else None
++
++
++def enabled(adapter: Any) -> bool:
++    """``plugins.entries.<plugin id>.resume_after_restart`` (default true), read as the follower reads
++    ``allow_gateway_injection``."""
++    from . import tools
++    home_key = _run(adapter, follower._home_key)
++    with follower._registry_lock:
++        ctx = follower._contexts.get(home_key)
++    cfg = _run(adapter, tools._load_config)
++    entry = ((cfg.get("plugins") or {}).get("entries") or {}).get(getattr(ctx, "plugin_id", "") or "platforms/a2a")
++    return not (isinstance(entry, dict) and entry.get("resume_after_restart") is False)
++
++
++def _write(adapter: Any, path: Path, record: dict) -> None:
++    """Atomic: a temporary file (mode 0600) replaces ``path``; a failed write leaves nothing behind."""
++    _run(adapter, mkdir_under_hermes_home, path.parent)
++    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
++    try:
++        with os.fdopen(fd, "w", encoding="utf-8") as fh:
++            json.dump(record, fh)
++        os.chmod(tmp, 0o600)
++        os.replace(tmp, path)
++    except BaseException:
++        with contextlib.suppress(OSError):
++            os.unlink(tmp)
++        raise
++
++
++def save_new(adapter: Any, rec: dict, framed: str, hop: int) -> None:
++    """Record a just-admitted async task (``rec``: its task-store record). Never raises: a task that
++    could not be recorded only loses its resume."""
++    path = _path(adapter, rec["task_id"])
++    try:
++        if path is None or not enabled(adapter):
++            return
++        _write(adapter, path, {"task_id": rec["task_id"], "context_id": rec["context_id"], "peer": rec["peer"],
++                               "owner": rec.get("owner", ""), "agent_slug": rec.get("agent_slug", ""),
++                               "tenant": rec.get("tenant", ""), "text": framed, "hop": int(hop),
++                               "created": time.time(), "resumes": 0})
++    except Exception:
++        logger.warning("A2A: async task %s not recorded; a restart will fail it", rec["task_id"], exc_info=True)
++
++
++def persisted(adapter: Any, task_id: str) -> bool:
++    """Whether ``task_id`` is a recorded async task (the next start resumes or fails it)."""
++    path = _path(adapter, task_id)
++    return path is not None and path.is_file()
++
++
++def discard(adapter: Any, task_id: str) -> None:
++    """The task ended: its record goes."""
++    if (path := _path(adapter, task_id)) is not None:
++        with contextlib.suppress(OSError):
++            path.unlink(missing_ok=True)
++
++
++def _load(path: Path) -> Optional[dict]:
++    """The record in ``path`` when it is well formed and its ids are safe (the file is named after its task)."""
++    with contextlib.suppress(OSError, ValueError):
++        rec = json.loads(path.read_text(encoding="utf-8-sig"))
++        if (isinstance(rec, dict) and all(isinstance(rec.get(k), t) and not isinstance(rec.get(k), bool)
++                                          for k, t in _FIELDS.items())
++                and rec["text"] and protocol.is_file_safe_context_id(rec["task_id"])
++                and protocol.is_file_safe_context_id(rec["context_id"]) and path.name == f"{rec['task_id']}.json"):
++            return rec
++    return None
++
++
++def _set_aside(path: Path, why: str) -> None:
++    logger.warning("A2A: inbound task record %s set aside as .bad: %s", path.name, why)
++    with contextlib.suppress(OSError):
++        path.replace(path.with_name(path.name + ".bad"))
++
++
++def _fail(adapter: Any, rec: dict, path: Path, why: str) -> None:
++    """End the restored task as interrupted (the caller receives that failure once) and drop its record."""
++    from .adapter import _INTERRUPTED_TEXT
++    _run(adapter, adapter._record_outcome, rec["task_id"], rec["context_id"], rec["peer"],
++         protocol.STATE_FAILED, _INTERRUPTED_TEXT)
++    security.audit("inbound", rec["peer"], rec["task_id"], f"not resumed ({why}): failed as interrupted",
++                   event="resume", state=protocol.STATE_FAILED, context_id=rec["context_id"])
++    with contextlib.suppress(OSError):
++        path.unlink(missing_ok=True)
++
++
++def _restore_one(adapter: Any, path: Path, allowed: bool) -> str:
++    """Restore the task recorded in ``path`` -> its id when it was resumed, else ""."""
++    rec = _load(path)
++    if rec is None:
++        _set_aside(path, "malformed, or an unsafe task/context id")
++        return ""
++    task_id, context_id = rec["task_id"], rec["context_id"]
++    if adapter._context_busy(context_id, True, reserve=task_id):
++        _set_aside(path, f"context {context_id} has another live task")
++        return ""
++    try:
++        restored = adapter.tasks.create(task_id, context_id, rec["peer"], rec["agent_slug"], rec["tenant"],
++                                        owner=rec["owner"])
++        why = ("resume disabled" if not allowed else "already resumed once" if rec["resumes"] >= 1
++               else "older than 24 h" if time.time() - rec["created"] > RESUME_WINDOW else "")
++        if not why:
++            try:  # before the turn: a crash during the resumed turn must not resume it again
++                _write(adapter, path, {**rec, "resumes": rec["resumes"] + 1})
++            except (OSError, ValueError):
++                logger.warning("A2A: record of async task %s not updated", task_id, exc_info=True)
++                why = "record not writable"
++        if why:
++            _fail(adapter, rec, path, why)
++            return ""
++        security.audit("inbound", rec["peer"], task_id, "resumed after a gateway restart", event="resume",
++                       state=protocol.STATE_WORKING, context_id=context_id)
++        logger.info("A2A: async task %s of context %s resumed after a gateway restart", task_id, context_id)
++        # The stored request is already the framed peer text (wrap_inbound): the notice stands outside it.
++        _, pending = adapter._dispatch(restored, NOTICE + "\n\n" + rec["text"], True, rec["hop"], persist=False)
++        if pending is None:
++            path.unlink(missing_ok=True)
++        return task_id if pending is not None else ""
++    finally:
++        adapter._unreserve(context_id, task_id)
++
++
++def restore(adapter: Any) -> list[str]:
++    """At ``connect()``, before the chained calls are judged (``chain.retire_orphaned_outbound``):
++    every recorded async task is resumed or failed (module doc) -> the ids resumed. Never raises."""
++    try:
++        paths = sorted(_folder(adapter).glob("*.json"))
++    except OSError:
++        logger.warning("A2A: inbound task records not listed", exc_info=True)
++        return []
++    if not paths:
++        return []
++    allowed = enabled(adapter)
++    resumed: list[str] = []
++    for path in paths:
++        try:
++            if task_id := _restore_one(adapter, path, allowed):
++                resumed.append(task_id)
++        except Exception:
++            logger.exception("A2A: restoring inbound task record %s failed", path.name)
++            _set_aside(path, "restore failed")
++    return resumed
++
++
++def cleanup(home: Path, now: Optional[float] = None) -> int:
++    """Remove records (``*.bad`` included) older than ``MAX_AGE_SECONDS`` -> how many. Never raises."""
++    cutoff = (now if now is not None else time.time()) - MAX_AGE_SECONDS
++    removed = 0
++    with contextlib.suppress(OSError):
++        for path in (home / INBOUND_DIR).iterdir():
++            with contextlib.suppress(OSError):
++                if path.is_file() and path.stat().st_mtime < cutoff:
++                    path.unlink()
++                    removed += 1
++    return removed
+diff --git a/tests/plugins/test_a2a_resume.py b/tests/plugins/test_a2a_resume.py
+new file mode 100644
+index 0000000000..72ecdaebaf
+--- /dev/null
++++ b/tests/plugins/test_a2a_resume.py
+@@ -0,0 +1,367 @@
++"""Async inbound A2A tasks survive a gateway restart (resume.py): the running task is recorded in
++``a2a_inbound/``, the stop leaves it WORKING, and the next start restores it with the same ids and
++dispatches one turn (a notice + the original request) whose reply completes it. A task already resumed
++once, older than 24 h, or with ``resume_after_restart: false`` is failed as interrupted instead (once).
++A restart is simulated by disconnecting the adapter and connecting a new one over the same home."""
++
++from __future__ import annotations
++
++import asyncio
++import contextvars
++import json
++import os
++import stat
++import threading
++import time
++from types import SimpleNamespace
++
++import pytest
++
++from gateway.platforms.event import ProcessingOutcome
++from hermes_constants import get_hermes_home
++from plugins.platforms.a2a import chain, follower, protocol, resume, tools
++from plugins.platforms.a2a.adapter import _INTERRUPTED_TEXT
++from tests.plugins import test_a2a_background_wait as bw
++from tests.plugins import test_a2a_chain as ch
++from tests.plugins.test_a2a_async_client import FakeCtx, _in_home, _start
++from tests.waiting import wait_until
++
++pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
++
++
++class _Crash(BaseException):
++    """The process dies while the resumed turn is being dispatched (not an error the adapter handles)."""
++
++
++def _gateway(monkeypatch, port: int | None = None, handle=None):
++    """A live-able adapter on ``port`` (one gateway life) whose agent never replies by itself."""
++    from gateway.config import PlatformConfig
++    from plugins.platforms.a2a.adapter import A2AAdapter
++
++    port = port or bw._free_port()
++    monkeypatch.setenv("A2A_PORT", str(port))
++    adapter = A2AAdapter(PlatformConfig(enabled=True, extra={"port": port}))
++    seen: list = []
++
++    def record(event):
++        seen.append(event)
++        if handle is not None:
++            handle(event)
++
++        async def done():
++            return None
++        return done()
++
++    adapter.handle_message = record  # type: ignore[method-assign]
++    adapter._message_handler = object()
++    return adapter, port, f"http://127.0.0.1:{port}/", seen
++
++
++def _folder():
++    return get_hermes_home() / resume.INBOUND_DIR
++
++
++def _record(task_id: str) -> dict:
++    return json.loads((_folder() / f"{task_id}.json").read_text(encoding="utf-8"))
++
++
++def _edit(task_id: str, **fields) -> None:
++    path = _folder() / f"{task_id}.json"
++    path.write_text(json.dumps({**_record(task_id), **fields}), encoding="utf-8")
++
++
++def _first_life(monkeypatch, text: str = "write the report", drain: bool = False, extra=None):
++    """Gateway life 1: an async task is admitted and its turn runs when the gateway stops (``drain``:
++    the stop interrupts the turn first). -> (task, port)."""
++    adapter, port, url, seen = _gateway(monkeypatch)
++
++    def flow():
++        task = bw._send(url, text)
++        wait_until(lambda: seen, what="the task's turn")
++        if drain:
++            adapter.gateway_runner = SimpleNamespace(_draining=True)
++            bw._on_loop(adapter, adapter.on_processing_complete(seen[0], ProcessingOutcome.SUCCESS))
++            assert bw._get_task(url, task["id"])["status"]["state"] == protocol.STATE_WORKING
++        if extra is not None:
++            extra(adapter, url, task)
++        return task
++
++    return bw._live(adapter, flow), port
++
++
++def _audit() -> list[dict]:
++    path = get_hermes_home() / "a2a_audit.jsonl"
++    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
++
++
++def test_running_task_is_resumed_with_its_id_and_completed_once_for_the_caller(monkeypatch, tmp_path):
++    """The stop leaves the task WORKING; the next start dispatches the notice + the request into its
++    session under the same task id; that turn's reply completes it, and the caller's follower gets
++    exactly that one result."""
++    ctx_a, home_a = FakeCtx(), tmp_path / "home-a"
++    home_a.mkdir()
++    fol_a: list = []
++
++    def follow(adapter, url, task):
++        rec = _record(task["id"])
++        assert stat.S_IMODE((_folder() / f"{task['id']}.json").stat().st_mode) == 0o600
++        assert rec["resumes"] == 0 and rec["context_id"] == task["contextId"] and "write the report" in rec["text"]
++        monkeypatch.setattr(tools, "_load_config", lambda: {"a2a_agents": {"b": {"url": url}}})  # A's peer B
++        fol_a.append(_start(ctx_a, home=home_a))
++        _in_home(home_a, lambda: fol_a[0].add(follower.new_record(
++            peer="b", rpc_url=url.rstrip("/"), task_id=task["id"], context_id=task["contextId"], tenant="",
++            caller={"session_key": "a-session", "origin": None})))
++        fol_a[0].tick()
++
++    task, port = _first_life(monkeypatch, drain=True, extra=follow)
++    fol_a[0].tick()  # the peer is down: transient, nothing delivered
++    assert not ctx_a.calls and _record(task["id"])["resumes"] == 0
++
++    adapter, _port, url, seen = _gateway(monkeypatch, port)
++
++    def flow():
++        wait_until(lambda: seen, what="the resumed turn")
++        event = seen[0]
++        assert event.message_id == task["id"] and event.source.chat_id == task["contextId"]
++        assert event.text.startswith(resume.NOTICE + "\n\n")
++        assert "write the report" in event.text and event.text[len(resume.NOTICE) + 2:] == _record(task["id"])["text"]
++        assert _record(task["id"])["resumes"] == 1
++        assert bw._get_task(url, task["id"])["status"]["state"] == protocol.STATE_WORKING
++        fol_a[0].tick()
++        assert not ctx_a.calls
++        bw._turn(adapter, event, adapter._task_sessions[task["id"]], "REPORT DONE", reply_to=task["id"], running=False)
++        done = bw._wait_terminal(url, task["id"])
++        fol_a[0].tick()
++        wait_until(lambda: ctx_a.calls, what="the result delivered to the caller")
++        return done
++
++    done = bw._live(adapter, flow)
++    assert done["status"]["state"] == protocol.STATE_COMPLETED
++    assert protocol.extract_text(done["artifacts"][0]) == "REPORT DONE"
++    assert len(seen) == 1 and len(ctx_a.calls) == 1 and "REPORT DONE" in ctx_a.calls[0]["content"]
++    assert "interrupted" not in ctx_a.calls[0]["content"]
++    assert not list(_folder().iterdir())  # terminal: the record is gone
++    assert [(a["event"], a["state"]) for a in _audit() if a.get("event") == "resume"] == [
++        ("resume", protocol.STATE_WORKING)]
++
++
++def _restart(monkeypatch, port: int, *, crash_on_dispatch: bool = False):
++    """One more gateway life on ``port`` that dispatches nothing itself -> (states of the tasks in the
++    store, turns dispatched). ``crash_on_dispatch``: the process dies dispatching a resumed turn."""
++    def crash(_event):
++        raise _Crash
++
++    adapter, _port, _url, seen = _gateway(monkeypatch, port, handle=crash if crash_on_dispatch else None)
++
++    async def run():
++        try:
++            if crash_on_dispatch:
++                with pytest.raises(_Crash):
++                    await adapter.connect()
++            else:
++                assert await adapter.connect() is True
++            return {r["task_id"]: (r["state"], r["reply"]) for r in adapter.tasks.list(page_size=100)[0]}
++        finally:
++            await adapter.disconnect()
++    return asyncio.run(run()), seen
++
++
++def test_second_restart_during_the_resumed_turn_fails_the_task_once(monkeypatch):
++    task, port = _first_life(monkeypatch)
++    states, seen = _restart(monkeypatch, port)
++    assert states[task["id"]][0] == protocol.STATE_WORKING and len(seen) == 1  # resumed, then stopped again
++    states, seen = _restart(monkeypatch, port)
++    assert states == {task["id"]: (protocol.STATE_FAILED, _INTERRUPTED_TEXT)} and not seen
++    assert not list(_folder().iterdir())
++    states, seen = _restart(monkeypatch, port)
++    assert states == {} and not seen  # reported once
++    assert [a["state"] for a in _audit() if a.get("event") == "resume"] == [protocol.STATE_WORKING, protocol.STATE_FAILED]
++
++
++def test_resumes_is_written_before_the_turn_is_dispatched(monkeypatch):
++    """A crash while the resumed turn is handed over must not resume the task a second time."""
++    task, port = _first_life(monkeypatch)
++    _restart(monkeypatch, port, crash_on_dispatch=True)
++    states, seen = _restart(monkeypatch, port)
++    assert states == {task["id"]: (protocol.STATE_FAILED, _INTERRUPTED_TEXT)} and not seen
++
++
++def test_task_older_than_a_day_is_failed_not_resumed(monkeypatch):
++    task, port = _first_life(monkeypatch)
++    _edit(task["id"], created=time.time() - resume.RESUME_WINDOW - 60)
++    states, seen = _restart(monkeypatch, port)
++    assert states == {task["id"]: (protocol.STATE_FAILED, _INTERRUPTED_TEXT)} and not seen
++    assert not list(_folder().iterdir())
++
++
++def _resume_setting(monkeypatch, value: bool) -> None:
++    cfg = {"plugins": {"entries": {"platforms/a2a": {"resume_after_restart": value}}}}
++    monkeypatch.setattr(tools, "_load_config", lambda: cfg)
++
++
++def test_setting_false_keeps_todays_interrupted_failure(monkeypatch):
++    """Nothing is recorded; the stop fails the running task as interrupted, as before."""
++    _resume_setting(monkeypatch, False)
++
++    def check(adapter, url, task):
++        assert not _folder().exists() or not list(_folder().iterdir())
++        adapter.gateway_runner = SimpleNamespace(_draining=True)
++        event = SimpleNamespace(message_id=task["id"], _streamed_final_response="",
++                                source=SimpleNamespace(chat_id=task["contextId"]))
++        bw._on_loop(adapter, adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS))
++        done = bw._wait_terminal(url, task["id"])
++        assert (done["status"]["state"], bw._status_text(done)) == (protocol.STATE_FAILED, _INTERRUPTED_TEXT)
++
++    _first_life(monkeypatch, extra=check)
++
++
++def test_setting_false_at_start_fails_a_recorded_task(monkeypatch):
++    task, port = _first_life(monkeypatch)
++    _resume_setting(monkeypatch, False)
++    states, seen = _restart(monkeypatch, port)
++    assert states == {task["id"]: (protocol.STATE_FAILED, _INTERRUPTED_TEXT)} and not seen
++
++
++def test_blocking_task_is_not_recorded_and_fails_at_shutdown(monkeypatch):
++    adapter, _port, url, seen = _gateway(monkeypatch)
++    answers: list = []
++
++    async def run():
++        assert await adapter.connect() is True
++        sender = threading.Thread(target=lambda: answers.append(bw._send(url, "blocking job", immediate=False)))
++        sender.start()
++        try:
++            await asyncio.to_thread(wait_until, lambda: seen, what="the blocking turn")
++            assert not _folder().exists() or not list(_folder().iterdir())
++        finally:
++            await adapter.disconnect()
++        await asyncio.to_thread(sender.join, 10)
++
++    asyncio.run(run())
++    assert answers[0]["status"]["state"] == protocol.STATE_FAILED
++    assert bw._status_text(answers[0]) == "[agent shutting down]"
++
++
++def test_completed_and_cancelled_tasks_leave_no_record(monkeypatch):
++    adapter, port, url, seen = _gateway(monkeypatch)
++
++    def flow():
++        done_task, cancelled = bw._send(url, "first"), None
++        wait_until(lambda: seen, what="the first turn")
++        assert (_folder() / f"{done_task['id']}.json").is_file()
++        bw._turn(adapter, seen[0], "k1", "FIRST DONE", reply_to=done_task["id"], running=False)
++        bw._wait_terminal(url, done_task["id"])
++        wait_until(lambda: not (_folder() / f"{done_task['id']}.json").exists(), what="the completed task's record removed")
++        cancelled = bw._send(url, "second")
++        wait_until(lambda: len(seen) == 2, what="the second turn")
++        assert (_folder() / f"{cancelled['id']}.json").is_file()
++        assert "error" not in bw._rpc(url, "CancelTask", {"id": cancelled["id"]})
++        wait_until(lambda: not (_folder() / f"{cancelled['id']}.json").exists(), what="the cancelled task's record removed")
++
++    bw._live(adapter, flow)
++    states, again = _restart(monkeypatch, port)
++    assert states == {} and not again
++
++
++def test_untrusted_records_are_set_aside_and_the_others_still_resume(monkeypatch):
++    def plant(adapter, url, task):
++        good = _record(task["id"])
++        (_folder() / "task-broken.json").write_text("{not json", encoding="utf-8")
++        unsafe = {**good, "task_id": "task-unsafe", "context_id": "../other-profile"}
++        (_folder() / "task-unsafe.json").write_text(json.dumps(unsafe), encoding="utf-8")
++        renamed = {**good, "task_id": "task-elsewhere"}  # its name is not its task id
++        (_folder() / "task-renamed.json").write_text(json.dumps(renamed), encoding="utf-8")
++
++    task, port = _first_life(monkeypatch, extra=plant)
++    states, seen = _restart(monkeypatch, port)
++    assert [e.message_id for e in seen] == [task["id"]] and list(states) == [task["id"]]
++    assert sorted(p.name for p in _folder().iterdir()) == sorted(
++        ["task-broken.json.bad", "task-unsafe.json.bad", "task-renamed.json.bad", f"{task['id']}.json"])
++
++
++def test_a_context_with_another_live_task_is_not_hijacked(monkeypatch):
++    """Two records on one context: the first restored owns it; the other is set aside, not dispatched."""
++    def twin(adapter, url, task):
++        rec = _record(task["id"])
++        twin_id = "task-twin"
++        (_folder() / f"{twin_id}.json").write_text(json.dumps({**rec, "task_id": twin_id}), encoding="utf-8")
++
++    task, port = _first_life(monkeypatch, extra=twin)
++    states, seen = _restart(monkeypatch, port)
++    assert len(seen) == 1 and len(states) == 1
++    assert [p.name.endswith(".bad") for p in sorted(_folder().iterdir())].count(True) == 1
++    assert all(e.source.chat_id == task["contextId"] for e in seen)
++
++
++def test_chain_calls_of_a_resumed_task_are_kept_and_delivered_others_retired(monkeypatch, peer):
++    """B serves A's async task and waits on C; B restarts. The call record of the resumed task is kept,
++    C's result is injected into it and its reply completes the task; a call whose inbound task is not
++    restored is retired (CancelTask at its peer)."""
++    adapter, url, seen, ctx, cancels = ch._harness(monkeypatch, {"peer": peer})
++    port = adapter.port
++
++    def flow():
++        task = ch._send(url)
++        event, key = ch._dispatched(adapter, seen)
++        assert "accepted" in ch._b_call(event, key)
++        bw._turn(adapter, event, key, "asked C; waiting", reply_to=event.message_id, running=True)
++        return task, key
++
++    task, key = bw._live(adapter, flow)
++    lost = follower.new_record(peer="peer", rpc_url=peer.url, task_id="task-gone-call", context_id="c9", tenant="",
++                               caller={"session_key": "s", "origin": None, "hop": 1,
++                                       "inbound": {"task_id": "task-gone", "context_id": "x", "session_key": "s"}})
++    follower.ResultFollower(get_hermes_home(), contextvars.copy_context(), ctx)._write(lost)
++
++    adapter2, _port, url2, seen2 = _gateway(monkeypatch, port)
++    adapter2.gateway_runner = ch.Runner()
++
++    def resumed():
++        event, key2 = ch._dispatched(adapter2, seen2)
++        assert key2 == key and event.message_id == task["id"]
++        wait_until(lambda: cancels, what="CancelTask of the call whose task was not restored")
++        assert [r["task_id"] for r in follower.list_records()] == [peer.task_id]
++        # The follower loads its records in its own thread: the resumed task waits on the call once it has.
++        wait_until(lambda: chain.outstanding(adapter2, task["id"]), what="the follower to load the kept call")
++        bw._turn(adapter2, event, key, "still waiting on C", reply_to=event.message_id, running=True)
++        assert bw._get_task(url2, task["id"])["status"]["state"] == protocol.STATE_WORKING
++        ch._finish(peer, "C SAYS 42")
++        adapter2._follower.tick()
++        wait_until(lambda: ctx.calls, what="C's result injected into the resumed task's session")
++        assert ctx.calls[0]["session_key"] == key and "C SAYS 42" in ctx.calls[0]["content"]
++        ch._injected_turn(adapter2, event, key, ctx, 1, "FINAL: C said 42")
++        return bw._wait_terminal(url2, task["id"])
++
++    done = bw._live(adapter2, resumed)
++    assert done["status"]["state"] == protocol.STATE_COMPLETED
++    assert protocol.extract_text(done["artifacts"][0]) == "FINAL: C said 42"
++    assert cancels == [("CancelTask", "task-gone-call")] and len(ctx.calls) == 1
++
++
++def test_write_is_atomic_and_private(monkeypatch):
++    fake = SimpleNamespace(_scope_ctx=contextvars.copy_context())
++    path = _folder() / "task-0123456789abcdef.json"
++    resume._write(fake, path, {"a": 1})
++    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and json.loads(path.read_text(encoding="utf-8")) == {"a": 1}
++
++    def broken(obj, fh):
++        fh.write('{"half": ')
++        raise OSError("disk full")
++
++    monkeypatch.setattr(resume.json, "dump", broken)
++    with pytest.raises(OSError):
++        resume._write(fake, path, {"a": 2})
++    assert sorted(p.name for p in _folder().iterdir()) == [path.name]
++    assert json.loads(path.read_text(encoding="utf-8")) == {"a": 1}
++
++
++def test_cleanup_removes_records_older_than_seven_days(monkeypatch):
++    folder = _folder()
++    folder.mkdir(parents=True)
++    old = time.time() - resume.MAX_AGE_SECONDS - 60
++    for name in ("task-old.json", "task-old2.json.bad", "task-new.json"):
++        (folder / name).write_text("{}", encoding="utf-8")
++    for name in ("task-old.json", "task-old2.json.bad"):
++        os.utime(folder / name, (old, old))
++    follower.cleanup_files()
++    assert [p.name for p in folder.iterdir()] == ["task-new.json"]
+-- 
+2.47.3
+

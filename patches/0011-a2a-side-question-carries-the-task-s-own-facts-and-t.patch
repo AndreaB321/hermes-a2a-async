@@ -1,7 +1,7 @@
 From 6222bc79d1ea808b0c75d658626e14290020e4e0 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:16:39 +0000
-Subject: [PATCH 11/30] a2a: side question carries the task's own facts and the
+Subject: [PATCH 11/43] a2a: side question carries the task's own facts and the
  union of transcript and live messages
 
 During a session's first turn neither the live agent nor the stored transcript holds the

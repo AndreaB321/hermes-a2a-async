@@ -370,12 +370,20 @@ def post_callback(url: str, body: bytes, headers: dict, *, localhost_mode: bool,
         return response.status_code  # the peer's body is never read: only the status matters
 
 
-def audit(direction: str, peer: str, task_id: str, summary: str) -> None:
-    """Append an audit record (direction: inbound | outbound | push). Never raises."""
+_AUDIT_EXTRA = ("message_id", "mode", "state", "context_id", "agent", "rpc_id", "event")
+
+
+def audit(direction: str, peer: str, task_id: str, summary: str, **extra: Any) -> None:
+    """Append an audit record (direction: inbound | outbound | push). Never raises.
+    ``extra``: only the keys of ``_AUDIT_EXTRA``, kept when not empty, as strings cut at 200 chars
+    (``peer`` and ``task_id`` too: both can come from a peer). Written ASCII-escaped, so a lone
+    surrogate cannot fail the write and U+2028 / U+0085 cannot split the line for a reader."""
     try:
         from hermes_constants import get_hermes_home, mkdir_under_hermes_home
-        rec = {"ts": time.time(), "direction": direction, "peer": peer, "task_id": task_id, "summary": (summary or "")[:500]}
+        rec = {"ts": time.time(), "direction": direction, "peer": str(peer)[:200], "task_id": str(task_id)[:200],
+               "summary": (summary or "")[:500]}
+        rec.update({k: str(extra[k])[:200] for k in _AUDIT_EXTRA if extra.get(k) not in (None, "")})
         with (mkdir_under_hermes_home(get_hermes_home()) / "a2a_audit.jsonl").open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(rec) + "\n")
     except Exception:
         logger.debug("A2A: audit write failed", exc_info=True)
