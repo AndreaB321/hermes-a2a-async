@@ -204,8 +204,24 @@ scripts/a2a_override.sh status       # installed revision per home, and upstream
 ```
 
 When `install` or `remove` edits a `config.yaml`, it keeps the previous file as
-`config.yaml.a2a-override.bak`. A config it cannot edit safely is left unchanged, with a warning.
-`bash scripts/test_a2a_override.sh` tests the script against temporary roots.
+`config.yaml.a2a-override.bak` (`config.yaml.a2a-monitor.bak` for the monitor's entry). A config it cannot edit
+safely is left unchanged, with a warning. `bash scripts/test_a2a_override.sh` tests the script against
+temporary roots.
+
+`install` can also set up the [live view](#live-view-in-the-dashboard), in the root home only:
+
+```bash
+scripts/a2a_override.sh install --monitor web       # dashboard tab: <root>/plugins/a2a-monitor, enabled in the root config
+scripts/a2a_override.sh install --monitor desktop   # Desktop app page: <root>/desktop-plugins/a2a-monitor
+scripts/a2a_override.sh install --monitor both      # the dashboard tab; the Desktop app on this machine takes its page from it
+scripts/a2a_override.sh install --monitor none      # no live view
+```
+
+Without `--monitor`, `install` updates the monitor pieces it installed before. If there are none and it runs on
+a terminal, it asks once: `1) web dashboard tab`, `2) Desktop app page`, `3) both`, `4) none` (the default on
+an empty answer). Run without a terminal, it installs no monitor and prints the option to add it. With
+`--monitor web|desktop|both` and no override installed anywhere yet, the override is left out unless `--all`
+or `--profile` is also given, so the monitor can be installed on its own.
 
 Once the override is installed somewhere, `install` only updates the homes that already have it. A profile
 created later is left alone and listed as `skipped`. To add it:
@@ -269,6 +285,8 @@ scripts/a2a_override.sh remove && systemctl --user restart hermes-gateway.servic
 ```
 
 `remove` deletes the installed copy and also removes `platforms/a2a` from `plugins.enabled` in that home's `config.yaml` (the original is kept as `config.yaml.a2a-override.bak`).
+It also removes the monitor pieces it installed and `a2a-monitor` from the root `plugins.enabled`; a desktop
+folder managed by the Desktop app is left alone.
 
 ## After every `hermes update`
 
@@ -360,20 +378,28 @@ Tests: `python3 scripts/test_a2a_tasks.py`.
 
 The plugin is read-only: its API (`GET /api/plugins/a2a-monitor/tasks` and `/task`) reads the audit logs and
 async records under the Hermes root (`$HERMES_ROOT`, else the root of `$HERMES_HOME`, else `~/.hermes`),
-writes nothing and calls no gateway. The installer will set it up. By hand, the layout is: copy
-`monitor/a2a-monitor` to `~/.hermes/plugins/a2a-monitor`, copy `scripts/a2a_tasks.py` into its `dashboard/`,
-run `hermes plugins enable a2a-monitor` and restart the dashboard. Tests:
-`~/.hermes/hermes-agent/venv/bin/python -m pytest monitor/tests -q -p no:cacheprovider`.
+writes nothing and calls no gateway. Install it on the Hermes host and restart the dashboard:
+
+```bash
+scripts/a2a_override.sh install --monitor web     # copies the package and scripts/a2a_tasks.py, enables a2a-monitor
+systemctl --user restart hermes-dashboard.service # or restart `hermes dashboard`
+```
+
+`status` shows the installed revision and whether `a2a-monitor` is enabled; `remove` deletes the copy and the
+entry. Tests: `~/.hermes/hermes-agent/venv/bin/python -m pytest monitor/tests -q -p no:cacheprovider`.
 
 The same package also carries the page for the native Hermes Desktop app: `monitor/a2a-monitor/desktop/plugin.js`
 adds an **A2A** entry to the sidebar with the same summary, agent map, task table, filters and detail panel,
-polling the same two read-only routes through `ctx.rest` every 2 seconds while the page is on screen. Nothing
-extra has to be installed: when the package is in `~/.hermes/plugins/a2a-monitor/` on the machine where the
-desktop app runs, the app copies `desktop/plugin.js` into `~/.hermes/desktop-plugins/a2a-monitor/` by itself
-(on start, on an install or update through the app, or on **Rescan** in the Plugins page) and loads it. Like
-every desktop half it starts disabled: switch it on in the app's Plugins page. Against a remote backend the
-app cannot see that machine's `~/.hermes/plugins`; there, install the desktop half from Git with the Desktop
-target, as the app's Plugins page offers.
+polling the same two read-only routes through `ctx.rest` every 2 seconds while the page is on screen, so the
+web package must be installed on the Hermes host the app connects to. When the app runs on that same machine,
+`install --monitor both` is enough: the app copies `desktop/plugin.js` into
+`~/.hermes/desktop-plugins/a2a-monitor/` by itself (on start, on an install or update through the app, or on
+**Rescan** in the Plugins page) and loads it; the installer never touches that app-managed folder. Like every
+desktop half it starts disabled: switch it on in the app's Plugins page.
+
+When the app runs on another computer against a remote backend, it cannot see the host's `~/.hermes/plugins`.
+Clone this repository on that computer and run `scripts/a2a_override.sh install --monitor desktop` there (again
+to update it); it places only the page and installs no override.
 
 ## Tests
 
