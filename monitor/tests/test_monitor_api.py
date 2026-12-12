@@ -259,6 +259,158 @@ class MonitorApiTest(unittest.TestCase):
             self.assertTrue(self.get("/tasks")["ok"])
             self.assertTrue(self.get("/task", key=self.get("/tasks")["rows"][0]["key"])["ok"])
 
+    # ── incremental reading ──────────────────────────────────────────────────
+    def payloads(self, now: float) -> list:
+        """Every payload the page can ask for: three windows, with and without problems, and the detail
+        of every task they show."""
+        out = [plugin_api.tasks_payload(self.root.path, since, "0", problems, now)
+               for since in ("1h", "24h", "7d") for problems in ("0", "1")]
+        keys = sorted({r["key"] for doc in out for r in doc["rows"]})
+        return out + [{key: plugin_api.task_payload(self.root.path, key) for key in keys}]
+
+    def assert_same_as_a_full_rebuild(self) -> None:
+        now = time.time()
+        incremental = self.payloads(now)
+        full = plugin_api._Snapshot(plugin_api.tasks.load(self.root.path))  # every line read, none dropped
+        with mock.patch.object(plugin_api, "snapshot", return_value=full):
+            self.assertEqual(incremental, self.payloads(now))
+
+    def spy_parsing(self) -> list:
+        """The audit lines parsed from now on."""
+        parsed, real = [], plugin_api.tasks.parse_lines
+
+        def spy(lines, *args):
+            lines = list(lines)
+            parsed.extend(lines)
+            return real(lines, *args)
+        patcher = mock.patch.object(plugin_api.tasks, "parse_lines", side_effect=spy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return parsed
+
+    def test_only_the_appended_bytes_are_parsed(self):
+        self.traffic()
+        self.get("/tasks")
+        parsed = self.spy_parsing()
+        new = [line(self.now - 2, "outbound", "alpha", "rpc-a1", "first new call", "request", mode="blocking"),
+               line(self.now - 1, "outbound", "alpha", "rpc-a2", "second new call", "request", mode="blocking")]
+        self.root.audit("gamma", *new)
+        doc = self.get("/tasks")
+        self.assertEqual([json.loads(text) for text in parsed], new)
+        self.assertEqual([r["request"] for r in doc["rows"][:2]], ["second new call", "first new call"])
+        parsed.clear()
+        self.root.audit("beta", line(self.now - 1, "outbound", "alpha", "task-2", "rotated", "reply",
+                                     state="TASK_STATE_COMPLETED"))
+        self.get("/tasks")
+        self.assertEqual(len(parsed), 1)
+        self.assert_same_as_a_full_rebuild()
+
+    def test_a_replaced_or_truncated_log_is_read_again(self):
+        self.traffic()
+        self.assertEqual(len(self.get("/tasks")["rows"]), 4)
+        beta = self.root.home("beta") / "a2a_audit.jsonl"
+        kept = beta.read_text(encoding="utf-8").splitlines(keepends=True)[:2]  # the completed call only
+        rotated = beta.with_name("rotated.tmp")
+        rotated.write_text("".join(kept), encoding="utf-8")
+        os.replace(rotated, beta)  # another inode, a shorter file
+        self.assertEqual({r["state"] for r in self.get("/tasks")["rows"]}, {"completed", "open", "refused"})
+        self.assert_same_as_a_full_rebuild()
+        alpha = self.root.home("alpha") / "a2a_audit.jsonl"
+        bigger = "".join(json.dumps(line(self.now - 50 + i, "outbound", "beta", f"rpc-n{i}", f"call {i}", "request",
+                                         message_id=f"m-n{i}", mode="blocking")) + "\n" for i in range(20))
+        rotated.write_text(bigger, encoding="utf-8")
+        self.assertGreater(len(bigger.encode()), alpha.stat().st_size)
+        os.replace(rotated, alpha)  # another inode, a longer file: read from its start all the same
+        doc = self.get("/tasks")
+        self.assertEqual(sum(r["request"].startswith("call ") for r in doc["rows"]), 20)
+        self.assertNotIn("rotate the logs", [r["request"] for r in doc["rows"]])
+        self.assert_same_as_a_full_rebuild()
+        with beta.open("r+", encoding="utf-8") as fh:  # the same inode, emptied and written again
+            fh.truncate(0)
+            fh.write(json.dumps(line(self.now - 5, "inbound", "gamma", "task-t", "after truncation", "request",
+                                     mode="blocking")) + "\n")
+        doc = self.get("/tasks")
+        self.assertIn("after truncation", [r["request"] for r in doc["rows"]])
+        self.assertNotIn("completed", {r["state"] for r in doc["rows"]})
+        self.assert_same_as_a_full_rebuild()
+
+    def test_a_partial_last_line_waits_for_its_end(self):
+        self.traffic()
+        before = self.get("/tasks")
+        parsed = self.spy_parsing()
+        text = json.dumps(line(self.now - 1, "outbound", "alpha", "rpc-p", "a late call", "request", mode="blocking"))
+        with (self.root.home("gamma") / "a2a_audit.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(text[:25])
+        during = self.get("/tasks")
+        self.assertEqual(parsed, [])
+        self.assertEqual((during["rows"], during["summary"]["skipped"]), (before["rows"], 0))
+        with (self.root.home("gamma") / "a2a_audit.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(text[25:] + "\n")
+        after = self.get("/tasks")
+        self.assertEqual([json.loads(t) for t in parsed], [json.loads(text)])
+        self.assertEqual((after["rows"][0]["request"], after["summary"]["skipped"]), ("a late call", 0))
+        self.assert_same_as_a_full_rebuild()
+
+    def test_appends_give_the_payload_of_a_full_rebuild(self):
+        self.traffic()
+        self.get("/tasks")
+        self.assert_same_as_a_full_rebuild()
+        t = self.now - 60
+        steps = [
+            ("alpha", [line(t, "outbound", "gamma", "rpc-9", "summarise the week", "request", message_id="m-9",
+                            mode="async", context_id="ctx-9")]),
+            ("gamma", [line(t + 0.2, "inbound", "alpha", "task-9", "summarise the week", "request",
+                            message_id="m-9", mode="async", context_id="ctx-9"), "{not json"]),
+            ("alpha", [line(t + 0.3, "outbound", "gamma", "task-9", "", "outcome", rpc_id="rpc-9",
+                            state="TASK_STATE_WORKING", mode="async", context_id="ctx-9"),
+                       line(t + 1, "outbound", "gamma", "", "file refused (credentials): /y/.env")]),
+            ("gamma", [line(t + 20, "outbound", "alpha", "task-9", "the week in short", "reply",
+                            state="TASK_STATE_COMPLETED"),
+                       line(t + 21, "outbound", "alpha", "task-9", "a second reply", "reply",
+                            state="TASK_STATE_COMPLETED"),
+                       line(t + 22, "outbound", "beta", "task-3", "[the chain failed]", "chain",
+                            state="TASK_STATE_FAILED")]),
+            ("beta", [line(t + 30, "inbound", "gamma", "task-3", "draft the note again", "request")]),
+        ]
+        for profile, lines in steps:
+            self.root.audit(profile, *lines)
+            self.assert_same_as_a_full_rebuild()
+        self.root.record("alpha", "k9.delivered.json", {"peer": "gamma", "task_id": "task-9", "context_id": "ctx-9",
+                                                        "created_at": t + 0.4, "delivered_at": t + 25,
+                                                        "result": {"state": "TASK_STATE_COMPLETED", "text": "ok"}})
+        self.assert_same_as_a_full_rebuild()
+
+    def test_lines_older_than_the_kept_window_are_dropped_unless_their_task_is_open(self):
+        self.traffic()
+        old = self.now - 10 * 86400
+        self.root.audit("alpha",
+                        line(old, "outbound", "beta", "", "file refused (credentials): /old/.env"),
+                        line(old + 1, "outbound", "beta", "rpc-old", "an old call", "request", message_id="m-old",
+                             mode="blocking", context_id="ctx-old"),
+                        line(old + 2, "outbound", "beta", "rpc-stuck", "a stuck call", "request",
+                             message_id="m-stuck", mode="async", context_id="ctx-stuck"),
+                        line(old + 3, "outbound", "beta", "task-stuck", "", "outcome", rpc_id="rpc-stuck",
+                             state="TASK_STATE_WORKING", mode="async", context_id="ctx-stuck"))
+        self.root.audit("beta",
+                        line(old + 1.1, "inbound", "alpha", "task-oldb", "an old call", "request", message_id="m-old",
+                             mode="blocking", context_id="ctx-old"),
+                        line(old + 9, "outbound", "alpha", "task-oldb", "old answer", "reply",
+                             state="TASK_STATE_COMPLETED", context_id="ctx-old"),
+                        line(old + 2.1, "inbound", "alpha", "task-stuck", "a stuck call", "request",
+                             message_id="m-stuck", mode="async", context_id="ctx-stuck"))
+        self.root.record("alpha", "stuck.json", {"peer": "beta", "task_id": "task-stuck", "context_id": "ctx-stuck",
+                                                 "created_at": old + 3})
+        self.root.audit("alpha", line(self.now - 1, "outbound", "beta", "", "file refused (credentials): /z/.env"))
+        doc = self.get("/tasks", since="7d")
+        kept = [ln.summary for tail in plugin_api._tails.values() for ln in tail.lines]
+        self.assertNotIn("an old call", kept)
+        self.assertNotIn("old answer", kept)
+        self.assertEqual(kept.count("a stuck call"), 2)  # the caller's and the peer's request lines
+        stuck = [r for r in doc["rows"] if r["state"] == "open" and r["task_id"] == "task-stuck"]
+        self.assertEqual([(r["key"], r["request"]) for r in stuck], [("request|alpha|rpc-stuck", "a stuck call")])
+        self.assertIn("refused|alpha|3", [r["key"] for r in doc["rows"]])  # numbered as by a full read
+        self.assert_same_as_a_full_rebuild()
+
     def test_nothing_under_the_root_is_written(self):
         self.traffic()
         before = self.root.listing()

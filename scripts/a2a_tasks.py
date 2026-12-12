@@ -21,7 +21,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Iterable, NamedTuple, Optional
 
 # A client request and the server's inbound line of the same message: identical text, the server's
 # line written at most this many seconds after the client's (same host, same clock).
@@ -235,7 +235,8 @@ class Data:
     def __init__(self) -> None:
         self.served: list[Served] = []
         self.requests: list[Request] = []
-        self.refused: list[tuple[str, str, float, str]] = []  # home, peer, ts, text
+        # home, peer, ts, text and the line's position among the refused lines of its home (1, 2...)
+        self.refused: list[tuple[str, str, float, str, int]] = []
         self.records: list[Record] = []
         # The peer's task id -> (ts, state, summary) of its resume lines and of its chain lines.
         self.resumes: dict[str, list[tuple[float, str, str]]] = defaultdict(list)
@@ -271,78 +272,128 @@ def _str(rec: dict, key: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+class Line(NamedTuple):
+    """One usable audit line, as ``parse_lines`` placed it. ``kind``: request, outcome (the caller's),
+    inbound (the peer's request or refusal), reply, refused (a refused file), resume, chain, or outbound
+    (a line of an older version without event: a request or a reply). ``n``: the position of a refused
+    line among the refused lines of its file (1, 2...); it keys that line's row."""
+    kind: str
+    ts: float
+    peer: str = ""
+    tid: str = ""
+    summary: str = ""
+    new: bool = False
+    rpc_id: str = ""
+    state: str = ""
+    message_id: str = ""
+    mode: str = ""
+    context_id: str = ""
+    agent: str = ""
+    rejected: bool = False
+    n: int = 0
+
+
+def parse_lines(lines: Iterable[str], skipped: Counter, out: list, refused: int = 0) -> int:
+    """Parse audit lines into ``Line`` records appended to ``out``; unusable lines are counted in
+    ``skipped``. ``refused``: the refused lines already met in this file. Returns the new count."""
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            skipped["malformed line"] += 1
+            continue
+        ts = _number(rec.get("ts")) if isinstance(rec, dict) else None
+        if ts is None or not all(isinstance(rec.get(k), str) for k in ("direction", "peer", "task_id")) \
+                or not isinstance(rec.get("summary", ""), str):
+            skipped["malformed line"] += 1
+            continue
+        direction, peer, tid, summary = rec["direction"], rec["peer"], rec["task_id"], rec.get("summary", "")
+        event = _str(rec, "event")
+        if event and direction in ("inbound", "outbound"):
+            key = (event, direction)
+            if key == ("request", "outbound") and tid:
+                out.append(Line("request", ts, peer, tid, summary, True, message_id=_str(rec, "message_id"),
+                                mode=_str(rec, "mode"), context_id=_str(rec, "context_id")))
+            elif key == ("outcome", "outbound") and _str(rec, "rpc_id"):
+                out.append(Line("outcome", ts, peer, tid, summary, True, rpc_id=_str(rec, "rpc_id"),
+                                state=_str(rec, "state"), mode=_str(rec, "mode"), context_id=_str(rec, "context_id")))
+            elif key in (("request", "inbound"), ("refused", "inbound")) and tid:
+                out.append(Line("inbound", ts, peer, tid, summary, True, message_id=_str(rec, "message_id"),
+                                mode=_str(rec, "mode"), context_id=_str(rec, "context_id"), agent=_str(rec, "agent"),
+                                rejected=event == "refused"))
+            elif key == ("reply", "outbound") and tid:
+                out.append(Line("reply", ts, peer, tid, summary, True, state=_str(rec, "state"),
+                                context_id=_str(rec, "context_id")))
+            elif key == ("refused", "outbound"):
+                refused += 1
+                out.append(Line("refused", ts, peer, tid, summary, True, n=refused))
+            elif event in ("resume", "chain") and tid:
+                out.append(Line(event, ts, peer, tid, summary, True, state=_str(rec, "state"),
+                                context_id=_str(rec, "context_id")))
+            else:
+                skipped["malformed line" if event in KNOWN_EVENTS else "unknown event"] += 1
+        elif direction == "inbound" and tid:
+            out.append(Line("inbound", ts, peer, tid, summary))
+        elif direction == "outbound" and tid:
+            out.append(Line("outbound", ts, peer, tid, summary))
+        elif direction == "outbound" and summary.startswith(REFUSED_PREFIX):
+            refused += 1
+            out.append(Line("refused", ts, peer, tid, summary, n=refused))
+        elif direction in ("inbound", "outbound"):
+            skipped["malformed line"] += 1
+        # other directions ("ask": a side question about a running task) are not tasks
+    return refused
+
+
 def read_audit(home: str, path: Path, data: Data) -> None:
-    """One pass over a home's audit log. A line naming its ``event`` is placed by it. For a line
-    without one (older versions): an outbound line whose task id an inbound line of the same home
-    carries is that task's reply; any other outbound line with a task id is a request."""
+    """One pass over a home's audit log (``parse_lines``, then ``add_lines``)."""
+    lines: list[Line] = []
+    try:
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            parse_lines(fh, data.skipped, lines)
+    except FileNotFoundError:
+        return
+    except OSError:
+        data.skipped["unreadable file"] += 1
+    add_lines(home, lines, data)
+
+
+def add_lines(home: str, lines: Iterable[Line], data: Data) -> None:
+    """Add the parsed lines of one home's audit log, in file order, to ``data``. A line naming its
+    ``event`` is placed by it. For a line without one (older versions): an outbound line whose task id
+    an inbound line of the same home carries is that task's reply; any other outbound line with a task
+    id is a request."""
     inbound: dict[str, Served] = {}
     outbound: list[tuple[float, str, str, str]] = []
     replies: list[tuple[float, str, str, str]] = []
     requests: list[Request] = []
     outcomes: dict[str, Outcome] = {}
-    try:
-        with path.open(encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    data.skipped["malformed line"] += 1
-                    continue
-                ts = _number(rec.get("ts")) if isinstance(rec, dict) else None
-                if ts is None or not all(isinstance(rec.get(k), str) for k in ("direction", "peer", "task_id")) \
-                        or not isinstance(rec.get("summary", ""), str):
-                    data.skipped["malformed line"] += 1
-                    continue
-                direction, peer, tid, summary = rec["direction"], rec["peer"], rec["task_id"], rec.get("summary", "")
-                event = _str(rec, "event")
-                if event and direction in ("inbound", "outbound"):
-                    key = (event, direction)
-                    if key == ("request", "outbound") and tid:
-                        requests.append(Request(home, peer, tid, ts, summary, new=True,
-                                                message_id=_str(rec, "message_id"), mode=_str(rec, "mode"),
-                                                context_id=_str(rec, "context_id")))
-                    elif key == ("outcome", "outbound") and _str(rec, "rpc_id"):
-                        rpc_id = _str(rec, "rpc_id")
-                        if rpc_id in outcomes:
-                            data.skipped["duplicate line"] += 1
-                            continue
-                        outcomes[rpc_id] = Outcome(home, rpc_id, tid, ts, _str(rec, "state"), summary,
-                                                   _str(rec, "mode"), _str(rec, "context_id"))
-                    elif key in (("request", "inbound"), ("refused", "inbound")) and tid:
-                        if tid in inbound:
-                            data.skipped["duplicate line"] += 1
-                            continue
-                        inbound[tid] = Served(home, peer, tid, ts, summary, new=True,
-                                              message_id=_str(rec, "message_id"), mode=_str(rec, "mode"),
-                                              context_id=_str(rec, "context_id"), agent=_str(rec, "agent"),
-                                              rejected=event == "refused")
-                    elif key == ("reply", "outbound") and tid:
-                        replies.append((ts, tid, summary, _str(rec, "state")))
-                    elif key == ("refused", "outbound"):
-                        data.refused.append((home, peer, ts, summary))
-                    elif event in ("resume", "chain") and tid:
-                        (data.resumes if event == "resume" else data.chains)[tid].append(
-                            (ts, _str(rec, "state"), summary))
-                    else:
-                        data.skipped["malformed line" if event in KNOWN_EVENTS else "unknown event"] += 1
-                elif direction == "inbound" and tid:
-                    if tid in inbound:
-                        data.skipped["duplicate line"] += 1
-                        continue
-                    inbound[tid] = Served(home, peer, tid, ts, summary)
-                elif direction == "outbound" and tid:
-                    outbound.append((ts, peer, tid, summary))
-                elif direction == "outbound" and summary.startswith(REFUSED_PREFIX):
-                    data.refused.append((home, peer, ts, summary))
-                elif direction in ("inbound", "outbound"):
-                    data.skipped["malformed line"] += 1
-                # other directions ("ask": a side question about a running task) are not tasks
-    except FileNotFoundError:
-        return
-    except OSError:
-        data.skipped["unreadable file"] += 1
+    for ln in lines:
+        kind, tid = ln.kind, ln.tid
+        if kind == "request":
+            requests.append(Request(home, ln.peer, tid, ln.ts, ln.summary, new=True, message_id=ln.message_id,
+                                    mode=ln.mode, context_id=ln.context_id))
+        elif kind == "outcome":
+            if ln.rpc_id in outcomes:
+                data.skipped["duplicate line"] += 1
+                continue
+            outcomes[ln.rpc_id] = Outcome(home, ln.rpc_id, tid, ln.ts, ln.state, ln.summary, ln.mode, ln.context_id)
+        elif kind == "inbound":
+            if tid in inbound:
+                data.skipped["duplicate line"] += 1
+                continue
+            inbound[tid] = Served(home, ln.peer, tid, ln.ts, ln.summary, new=ln.new, message_id=ln.message_id,
+                                  mode=ln.mode, context_id=ln.context_id, agent=ln.agent, rejected=ln.rejected)
+        elif kind == "reply":
+            replies.append((ln.ts, tid, ln.summary, ln.state))
+        elif kind == "refused":
+            data.refused.append((home, ln.peer, ln.ts, ln.summary, ln.n))
+        elif kind in ("resume", "chain"):
+            (data.resumes if kind == "resume" else data.chains)[tid].append((ln.ts, ln.state, ln.summary))
+        else:  # outbound
+            outbound.append((ln.ts, ln.peer, tid, ln.summary))
     for ts, tid, summary, state in replies:
         served = inbound.get(tid)
         if served is None:
@@ -405,12 +456,16 @@ def read_records(home: str, path: Path, data: Data) -> None:
                                    delivered_at=_number(rec.get("delivered_at"))))
 
 
-def load(root: Path) -> Data:
+def load(root: Path, audit: Optional[Callable[[str, Path, Data], None]] = None) -> Data:
+    """The records of every home, then their audit logs, read by ``audit`` (default ``read_audit``),
+    which sees the records already loaded."""
     data = Data()
-    for name, home in homes_of(root, data):
+    homes = homes_of(root, data)
+    for name, home in homes:
         data.homes += 1
-        read_audit(name, home / "a2a_audit.jsonl", data)
         read_records(name, home / PENDING_DIR, data)
+    for name, home in homes:
+        (audit or read_audit)(name, home / "a2a_audit.jsonl", data)
     return data
 
 
@@ -620,11 +675,8 @@ def parts(data: Data) -> list[tuple[str, Optional[Request], Optional[Served], Op
             found.append((f"served|{s.home}|{s.task_id}", None, s, s.record))
     found.extend((f"{rec.kind}|{rec.home}|{rec.task_id}", None, None, rec)
                  for rec in data.records if id(rec) not in used_records)
-    per_home: Counter = Counter()
-    for home, peer, ts, text in data.refused:
-        per_home[home] += 1
-        found.append((f"refused|{home}|{per_home[home]}", Request(home, peer, "", ts, text, file_refused=True),
-                      None, None))
+    for home, peer, ts, text, n in data.refused:
+        found.append((f"refused|{home}|{n}", Request(home, peer, "", ts, text, file_refused=True), None, None))
     out, seen = [], Counter()
     for key, req, s, rec in found:
         key = clean(key, 400)
