@@ -1,7 +1,7 @@
-From 4f50ae2ef100fbd68428131b04932507e9d25562 Mon Sep 17 00:00:00 2001
+From 49bf8a8e35e4a240baec74345c2ec3d7f1f32410 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:26:37 +0000
-Subject: [PATCH 55/69] fix(a2a): a result-file export that raises still ends
+Subject: [PATCH 55/71] fix(a2a): a result-file export that raises still ends
  the task
 
 The outcome claim is held while the files are exported, so no other

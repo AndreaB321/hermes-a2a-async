@@ -1,7 +1,7 @@
-From 1307aae9a51b3fa4d7086bb8d9081901a7bedb15 Mon Sep 17 00:00:00 2001
+From afb84676ec6c34de69f640b1c352437c9e340e59 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:46:49 +0000
-Subject: [PATCH 63/69] fix(a2a): a record whose peer left the config or moved
+Subject: [PATCH 63/71] fix(a2a): a record whose peer left the config or moved
  is lost on the next tick even while its stream is alive
 
 The tick skipped the GetTask of a record whose stream was alive, and with it the

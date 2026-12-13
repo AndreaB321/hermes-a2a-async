@@ -919,6 +919,7 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id: 
 
     try:
         for i in range(min(len(matches), _ORCHESTRATE_MAX_WORKERS)):  # daemon: never held up at exit
+            # health: allow HX012 -- each call runs in its own copy of the calling turn's context (``scope.run`` in work)
             threading.Thread(target=work, name=f"a2a-fanout-{i}", daemon=True).start()
         for _ in matches:
             results.append(done.get())

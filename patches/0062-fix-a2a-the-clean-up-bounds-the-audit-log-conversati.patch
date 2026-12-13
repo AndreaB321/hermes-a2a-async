@@ -1,7 +1,7 @@
-From 6f4b1637f1d2f33a4ed66fe10e1aaa14bf60df53 Mon Sep 17 00:00:00 2001
+From 671b0c33738344bcc9566a126df898b96344c38b Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:47:10 +0000
-Subject: [PATCH 62/69] fix(a2a): the clean-up bounds the audit log,
+Subject: [PATCH 62/71] fix(a2a): the clean-up bounds the audit log,
  conversation logs and set-aside files
 
 The periodic clean-up (adapter start and every 6 h) now also:

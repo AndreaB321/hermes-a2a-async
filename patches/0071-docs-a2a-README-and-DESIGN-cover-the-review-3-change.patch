@@ -1,0 +1,213 @@
+From 70a2a3e9485b5f5dd5969f8de768f21d19c83b8d Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 17:25:59 +0000
+Subject: [PATCH 71/71] docs(a2a): README and DESIGN cover the review-3 changes
+
+DESIGN: listen backlog, blocking fan-out (mode first, the gate, CancelTask off
+the tool's path), push sent off the reply's thread and kept across a resume,
+one terminal outcome, the read-only rate-limit bucket, registries that survive
+a plugin reload, what the follower's tick does now and the prompt retry of a
+held result, calls that cannot be followed, the outbound guard on returned
+files, shared locks for log readers, and chain.py and process_state.py in the
+file list. README: the same from the user's side.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md | 74 ++++++++++++++++++++++++++++-----
+ plugins/platforms/a2a/README.md | 18 ++++++--
+ 2 files changed, 79 insertions(+), 13 deletions(-)
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index 9f010e41ef..f119bfb463 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -58,7 +58,15 @@ must not touch core files.** A2A now lives entirely under
+   configured peer advertising a capability. Modes: `all` (every reply),
+   `first` (first success), `best` (longest successful reply — a deliberately
+   coarse heuristic; errors never win, and an all-error fan-out reports the
+-  failures instead of picking one).
++  failures instead of picking one). Blocking, at most 6 calls run at a time
++  on daemon threads, each in the calling turn's context and with the peer's
++  configured tenant. Modes `all` and `best` wait for every peer. Mode
++  `first` returns at the first success: the worker that records it closes
++  the fan-out gate under the gate's lock, so no queued call starts and no
++  later reply is recorded (only its audit lines stay), and a task a late
++  peer left open is sent `CancelTask`. `CancelTask` of fan-out members goes
++  out on one daemon thread per member, off the tool's and the follower's
++  path.
+ - `a2a_task_get(task_id, agent?)` / `a2a_task_cancel(task_id, agent?)` —
+   `GetTask` / `CancelTask` on the peer, never `SendMessage` (no anti-loop
+   turn, no outbound count). Peer, RPC URL, tenant and auth come from this
+@@ -81,7 +89,9 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
+   `register()` time — sidesteps the a2a_fleet "register outside a loop" bug
+   class that killed inbound serving in forks). The request handler is a
+   module-level class (`A2ARequestHandler`) reached through
+-  `server.adapter`, so RPC handlers are unit-testable without HTTP.
++  `server.adapter`, so RPC handlers are unit-testable without HTTP. The
++  socket listens with a backlog of 128 on IPv4 and IPv6 (the stdlib default
++  of 5 drops connections under a burst, and the client retries after 1 s).
+ - Agent Card at `GET /.well-known/agent-card.json` (canonical v1.0 path; legacy `agent.json` also answers) (v1.0: `supportedInterfaces[]`,
+   `provider`, `capabilities.extendedAgentCard`). **Dynamic**: skills are
+   built from the live tool registry at serve time
+@@ -227,7 +237,18 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
+   (returns `configId` + `createdAt`). On terminal transition the callback
+   receives a v1.0 `StreamResponse` (`statusUpdate`) payload, HMAC-SHA256
+   signed (`X-A2A-Signature`, secret `A2A_PUSH_SECRET` falling back to the
+-  bearer token), with SSRF-guarded callback URLs.
++  bearer token), with SSRF-guarded callback URLs. The POST runs on a daemon
++  thread in the adapter's profile scope, so a slow callback does not hold
++  the caller's reply or a stream's terminal events. The inbound record of
++  an async task keeps the callback URL and config id, so a task resumed
++  after a restart still pushes its outcome.
++- **One terminal outcome:** the task store gives the outcome to whichever
++  reaches it first. Recording a reply claims the task before its files are
++  exported; a `CancelTask` on a claimed task is refused as not cancelable,
++  and an outcome that finds the task already cancelled records the
++  cancellation, not its own reply. An input-required outcome is not
++  terminal and ends the claim. A file export that raises still ends the
++  task: the reply is recorded without the files, with a note.
+ 
+ ## v1.0 wire format notes
+ - Task states / roles are SCREAMING_SNAKE_CASE (TASK_STATE_*, ROLE_*).
+@@ -270,7 +291,9 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
+ - **Outbound redaction:** credential-shaped strings (`sk-…`, `ghp_…`, JWTs,
+   bearer tokens, emails) scrubbed before anything leaves.
+ - **Rate limiting:** sliding window per authenticated identity
+-  (`A2A_RATE_LIMIT`/min).
++  (`A2A_RATE_LIMIT`/min). Read-only task queries (`GetTask`, `ListTasks`,
++  `SubscribeToTask`, push-config get/list) count in a separate bucket with
++  10 times that limit, so a caller that polls does not use up its sends.
+ - **Anti-loop:** per-context turn cap (`A2A_MAX_PINGPONG_TURNS`, default 5,
+   hard max 20) rejects (v1.0 `TASK_STATE_REJECTED`) runaway agent↔agent
+   ping-pong; `tasks/cancel` resets the counter for the task's context.
+@@ -283,6 +306,17 @@ Task store, turn tracker, and rate limiter are **adapter-instance** objects
+ because it is intentionally shared between the inbound adapter and the
+ outbound client tools (`/metrics` and `a2a_list` report both directions).
+ 
++The gateway's plugin reload evicts the plugin's modules and executes them
++again, while the connected adapter and its follower (objects of the old
++modules) keep running. The registries both generations read (follower
++contexts and followers, live adapters, the resume sets, the metrics) are
++therefore created once per process through `process_state.survive_reload`,
++in a holder outside the module prefix the loader evicts, keyed by the
++package name so each profile's copy of the plugin keeps its own. After a
++reload `register()` hands the new `PluginContext` to the running follower
++and starts no second one. The code of the running follower and adapter is
++replaced only by a gateway restart.
++
+ ## Async results (`follower.py`)
+ `register(ctx)` stores each profile's `PluginContext` keyed by profile home
+ (`hermes_home_key`, read under the plugin manager's home scope); the adapter's
+@@ -292,8 +326,21 @@ per home, and injection authority comes from that manager's home, so a
+ result is always injected with the context of the profile whose pending
+ record it is — never the process's launch profile. The follower runs one
+ daemon thread per followed task (`SubscribeToTask`, resubscribe with backoff,
+-GetTask fallback) plus one tick thread (rescan the pending dir, GetTask every
+-pending task, retry refused injections). Records are keyed by peer, RPC URL and task id.
++GetTask fallback) plus one tick thread every 30 s: it rescans the pending
++dir, checks for every record that its peer is still configured at the same
++endpoint (a record whose peer left the config or moved is reported lost
++without a request, even while its stream is alive), sends GetTask only for
++records whose stream is down or silent for 60 s (up to 8 at a time, 10 s
++each) and retries refused injections. A result held back because the
++caller's turn still runs is retried on its own thread after 0.25 s,
++doubling, until the tick interval, where the tick takes it over; a chained
++call would otherwise wait for the next tick. A record past its peer's
++`async_max_age` is claimed as lost; a result claimed before its delivery
++is the one both logged and injected. Records are keyed by peer, RPC URL and
++task id. A `returnImmediately` reply this side cannot follow (a malformed
++status, or a pending record that cannot be written) is not left running:
++the task is sent `CancelTask` when its id is usable and the tool says no
++result will arrive.
+ Once per process run: `_deliver` checks and
+ updates an in-memory delivered set and deletes the record under one lock, and
+ stop takes the same lock, so stream + poll + reload cannot inject twice. A crash between an accepted
+@@ -349,9 +396,12 @@ Part `{url: file://..., filename, mediaType, metadata: {size, sha256}}`.
+   (`send_document` / `send_image_file` / `send_voice` / `send_video` collect paths for the running
+   task of the context). The base adapter sends a turn's attachments after its final text, so while
+   the turn runs `send()` holds the final reply until `on_processing_complete` (30 s backstop);
+-  outside a running turn it resolves at once as before. A result file is accepted only when its
+-  realpath lies inside the task's own context folder; it is copied into `<context>/out/` and
+-  returned as a `files` artifact. Bare paths in an A2A reply stay text (`extract_local_files` is
++  outside a running turn it resolves at once as before. A result file is accepted only when it
++  lies inside the task's own context folder and passes the outbound guard, both judged on the
++  opened file (its path read from the descriptor, as for `a2a_call(files=...)`): a hard-linked
++  credential file or a directory swapped for a symlink is refused with a note naming the guard's
++  category and audited, and the reply's other files are still exported. An accepted file is
++  copied into `<context>/out/` and returned as a `files` artifact. Bare paths in an A2A reply stay text (`extract_local_files` is
+   a no-op here).
+ - **Caller**: the blocking reply and the follower (poll, stream artifacts, final Task) verify the
+   file parts with the receiver's checks and copy them into `<profile home>/a2a_files/<context_id>/`.
+@@ -372,7 +422,9 @@ none: the owner line is what refuses another peer the context id (a gateway sess
+ serve it), so it stays; the messages, and with them the retry check `logged_input`, go. A context
+ with an undelivered async call, a recorded inbound task or a task still running on a live adapter
+ is skipped, and a log whose owner cannot be read is left as it is. Appends and the clean-up hold
+-the log's `flock` (POSIX), and a writer that waited on a log the clean-up removed opens the new one.
++the log's `flock` exclusively and readers hold it shared (POSIX; on Windows there is no lock), so
++a reader never sees a log half cut and takes its context for unowned. A writer that waited on a
++log the clean-up removed opens the new one, and one clean-up runs at a time per profile.
+ 
+ ## Requirements traced to the cluster
+ 
+@@ -428,6 +480,8 @@ plugins/platforms/a2a/
+ ├── adapter.py       # inbound A2A v1.0 server (stdlib http.server)
+ ├── tools.py         # outbound client tools
+ ├── follower.py      # follows async tasks, injects their results
++├── chain.py         # async calls made while serving an async task
++├── process_state.py # registries that survive a plugin reload
+ ├── exchange.py      # same-host file exchange
+ ├── ask.py           # side question on a running task (hermes/askTask)
+ ├── resume.py        # async tasks resumed after a gateway restart
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index db55479a37..fd4d351344 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -40,7 +40,9 @@ The agent gets nine tools:
+ - `a2a_list()` — configured peers, saved conversations, metrics.
+ - `a2a_history(context_id)` — recall a saved A2A conversation.
+ - `a2a_orchestrate(capability, message, mode?)` — fan-out a task to every
+-  peer advertising a capability (`all` / `first` / `best`).
++  peer advertising a capability (`all` / `first` / `best`). A blocking
++  fan-out in mode `first` returns at the first successful reply; later
++  replies are discarded and a task a late peer left open is cancelled.
+ - `a2a_task_get(task_id, agent?)` — state, latest progress and (once
+   finished) final text of a task on a peer.
+ - `a2a_task_cancel(task_id, agent?)` — cancel a task on a peer.
+@@ -57,6 +59,12 @@ the task id and context id at once. `wait: true` forces a blocking call on an
+ async peer; `wait` always wins over the peer's `async` setting (default
+ `false`).
+ 
++If the peer accepts an async call in a way this side cannot follow (a
++malformed reply, or the pending record cannot be written), the tool says so,
++no result will arrive, and the peer is asked to cancel the task. A reload of
++the plugins in a running gateway keeps async calls working; the new code of
++the follower and the adapter is used only after a gateway restart.
++
+ `a2a_orchestrate` takes the same `wait` argument. It runs async with
+ `wait: false`, or without `wait` when every matched peer has `async: true`,
+ under the same blocking fallbacks as `a2a_call` (the pending limit counts
+@@ -137,7 +145,9 @@ with a `SubscribeToTask` stream (resubscribing with backoff up to 30 s; after a
+ stream that stayed open 30 s the backoff starts again at 1 s) and a
+ `GetTask` every 30 s while that stream is down or has sent nothing (no event,
+ no keepalive) for 60 s; these polls run up to 8 at a time, each waiting at most
+-10 s. It picks up new records and delivers each result once.
++10 s. It picks up new records and delivers each result once. A result that
++arrives while the calling session still runs a turn is tried again after
++0.25 s, then at doubling intervals up to 30 s.
+ A record is deleted when the gateway accepts the injection; a refused one is
+ retried every 30 s and, after 20 refusals, kept as `<task id>.json.failed`.
+ 
+@@ -253,7 +263,9 @@ and push notification configs (inline or via
+ `tasks/pushNotificationConfig/create`). Incoming tasks are injected into your
+ **live** agent session — the same agent that's talking to you, with full
+ memory — and the reply is returned over A2A. Completed tasks stay queryable
+-via `tasks/get`.
++via `tasks/get`. A push notification is sent in the background, so a slow
++callback URL does not delay the reply, and an async task resumed after a
++gateway restart keeps its push config.
+ 
+ A caller that does not want to hold the request open sends
+ `SendMessage` with `configuration.returnImmediately: true` (the older
+-- 
+2.47.3
+

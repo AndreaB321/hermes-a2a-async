@@ -1,7 +1,7 @@
-From 8b51049cc0ee38d26c85f332aa2ea0d70048fa2c Mon Sep 17 00:00:00 2001
+From 9a39b9858586291f595e792ec7db92b51d1972d7 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:26:56 +0000
-Subject: [PATCH 57/69] fix(a2a): calls keep a peer's Agent Card instead of
+Subject: [PATCH 57/71] fix(a2a): calls keep a peer's Agent Card instead of
  fetching it before every send
 
 _peer_endpoint fetched the card (one or two GETs, up to 30 s) before every

@@ -1,7 +1,7 @@
-From 054d6e976455fdba83999511003d7b5f193a2bd2 Mon Sep 17 00:00:00 2001
+From fd997fcb1229b2a797d5d1a418f15caa9fa2f98e Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:15:11 +0000
-Subject: [PATCH 50/69] fix(a2a): the blocking-task cancel test waits for the
+Subject: [PATCH 50/71] fix(a2a): the blocking-task cancel test waits for the
  turn's session before reading it
 
 _wait_pending waits for _pending_order; _dispatch records the task's session a moment

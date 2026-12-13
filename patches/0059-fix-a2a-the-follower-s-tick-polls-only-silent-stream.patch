@@ -1,7 +1,7 @@
-From 4ff6f6de4a01ca338db52422be3a1be9b403cbbf Mon Sep 17 00:00:00 2001
+From f0ba45261a055c2dc58fa3f4bd1524cf57d318e3 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:28:26 +0000
-Subject: [PATCH 59/69] fix(a2a): the follower's tick polls only silent
+Subject: [PATCH 59/71] fix(a2a): the follower's tick polls only silent
  streams, concurrently, with a 10 s timeout
 
 The tick GetTask'd every pending record one after another with a 30 s HTTP

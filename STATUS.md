@@ -5,9 +5,12 @@ Built on hermes-agent `8a257b680e`. Installed as an override in every Hermes hom
 ## Unit tests
 
 `scripts/run_tests.sh tests/plugins/test_a2a_*.py` gives 40 files and 683 tests, all passing, on the base commit
-and on hermes-agent `9c2fd4d5c0` (2026-12-12). The series is 69 patches.
-`python scripts/check`, the lint that hermes-agent's CI runs, passes on the patch series (25 checks). Two advisory
-notes remain, on the two places that start a plain thread (`ask.py`, `follower.py`).
+and on hermes-agent `c69bcd99e2` (2026-12-13), where the series applies without conflicts. The series is 71
+patches.
+`python scripts/check`, the lint that hermes-agent's CI runs, passes on the patch series on both commits (25
+checks, no blocking finding and no advisory note). The three places that start a plain thread (`ask.py`,
+`follower.py`, the blocking fan-out in `tools.py`) run their target in a scope they were given, and each
+carries an allowance comment that says so.
 `bash scripts/test_a2a_override.sh` gives 98 checks, `python3 scripts/test_a2a_tasks.py` 33 tests and
 `python -m pytest monitor/tests` 20 tests, all passing. GitHub Actions runs these three suites on every pull
 request and every push to `main`, and a second job that checks `patches/` against `plugin/a2a` and `tests/`
@@ -181,8 +184,9 @@ fixed; the second passed with three low-severity items, two fixed and one listed
   `a2a_audit.jsonl.1`.
 - A CancelTask that arrives just after an input-required outcome was recorded succeeds, and the peer can still
   receive the input-required push afterwards.
-
 - Remote peers (another host): no file transfer, and calls default to blocking.
+- Run and tested on Linux only. On Windows the conversation logs are not locked (there is no `fcntl`). Outside
+  Linux the file guard takes the opened file's path from `realpath`, not from the descriptor.
 - The file guard stops direct sending. An agent that has the terminal tool can still copy a secret to an allowed
   place and send the copy; the content of a file is not scanned.
 - The file guard follows hermes-agent's own deny-lists, so every file under `~/.config` is refused, and a Hermes
@@ -203,4 +207,3 @@ fixed; the second passed with three low-severity items, two fixed and one listed
 - `a2a_ask` depends on two private gateway-runner methods; `tests/test_a2a_ask.py` fails loudly if core renames them.
 - Delimiter neutralisation does not cover look-alike letters from other alphabets.
 - The first install of the monitor needs a gateway restart: the data routes are mounted only at start.
-- Audit logs are never rotated.
