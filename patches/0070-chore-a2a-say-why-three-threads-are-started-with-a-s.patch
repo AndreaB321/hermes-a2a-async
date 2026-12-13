@@ -1,0 +1,59 @@
+From 463d6de30c9ab143560419141ed3809782c04bb0 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 17:25:58 +0000
+Subject: [PATCH 70/71] chore(a2a): say why three threads are started with a
+ stored scope (HX012)
+
+ask_session, ResultFollower._run_thread and the blocking fan-out start a plain
+thread on purpose: each runs its target inside a context it was given (the
+adapter's profile scope, the follower's stored scope, a copy of the calling
+turn's context per call), not the spawner's. spawn_context_thread would bind
+the spawner's context, which is the wrong one for the first two. The
+allowance comments say so where the code-health check reports the threads.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/ask.py      | 1 +
+ plugins/platforms/a2a/follower.py | 1 +
+ plugins/platforms/a2a/tools.py    | 1 +
+ 3 files changed, 3 insertions(+)
+
+diff --git a/plugins/platforms/a2a/ask.py b/plugins/platforms/a2a/ask.py
+index 4540319707..eb1fe73d69 100644
+--- a/plugins/platforms/a2a/ask.py
++++ b/plugins/platforms/a2a/ask.py
+@@ -100,6 +100,7 @@ def ask_session(runner: Any, source: Any, session_key: str, question: str,
+             logger.debug("A2A: side question thread failed", exc_info=True)
+             done.set_exception(e)
+ 
++    # health: allow HX012 -- the thread runs in ``scope``, the adapter's profile, not in the spawner's context
+     threading.Thread(target=lambda: scope.run(body), name="a2a-ask", daemon=True).start()
+     try:
+         return done.result(timeout=timeout)
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index ca0b19cd8b..bb1aec1946 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -466,6 +466,7 @@ class ResultFollower:
+     def _run_thread(self, target, name: str) -> threading.Thread:
+         """A daemon thread in this profile's scope (HTTP/daemon threads lose it otherwise)."""
+         scope = self._scope.copy()
++        # health: allow HX012 -- the thread runs in the follower's stored profile scope, not in the spawner's context
+         thread = threading.Thread(target=scope.run, args=(target,), name=name, daemon=True)
+         thread.start()
+         return thread
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 7212ed489b..a81cfa3f8a 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -919,6 +919,7 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
+ 
+     try:
+         for i in range(min(len(matches), _ORCHESTRATE_MAX_WORKERS)):  # daemon: never held up at exit
++            # health: allow HX012 -- each call runs in its own copy of the calling turn's context (``scope.run`` in work)
+             threading.Thread(target=work, name=f"a2a-fanout-{i}", daemon=True).start()
+         for _ in matches:
+             results.append(done.get())
+-- 
+2.47.3
+

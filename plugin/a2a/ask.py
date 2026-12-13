@@ -100,6 +100,7 @@ def ask_session(runner: Any, source: Any, session_key: str, question: str,
             logger.debug("A2A: side question thread failed", exc_info=True)
             done.set_exception(e)
 
+    # health: allow HX012 -- the thread runs in ``scope``, the adapter's profile, not in the spawner's context
     threading.Thread(target=lambda: scope.run(body), name="a2a-ask", daemon=True).start()
     try:
         return done.result(timeout=timeout)

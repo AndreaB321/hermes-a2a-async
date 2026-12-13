@@ -466,6 +466,7 @@ class ResultFollower:
     def _run_thread(self, target, name: str) -> threading.Thread:
         """A daemon thread in this profile's scope (HTTP/daemon threads lose it otherwise)."""
         scope = self._scope.copy()
+        # health: allow HX012 -- the thread runs in the follower's stored profile scope, not in the spawner's context
         thread = threading.Thread(target=scope.run, args=(target,), name=name, daemon=True)
         thread.start()
         return thread

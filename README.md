@@ -190,7 +190,7 @@ over A2A.
 
 ## Compatibility and plans
 
-- **Tested with** hermes-agent `8a257b680e` (the commit in `BASE_COMMIT`), `7e0c21cc20`, `19ff1bea80`, `28e99c8c`, `9c2fd4d5c0` and `1ff481fcaa` (tests only). Other
+- **Tested with** hermes-agent `8a257b680e` (the commit in `BASE_COMMIT`), `7e0c21cc20`, `19ff1bea80`, `28e99c8c`, `9c2fd4d5c0`, `1ff481fcaa` and `c69bcd99e2` (tests only). Other
   versions are not covered.
 - **It replaces the bundled plugin** in every profile where it is installed, and it calls two private functions
   of the Hermes gateway for the side question (`a2a_ask`). Hermes Agent changes quickly, so check after every

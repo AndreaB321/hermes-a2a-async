@@ -40,7 +40,9 @@ The agent gets nine tools:
 - `a2a_list()` — configured peers, saved conversations, metrics.
 - `a2a_history(context_id)` — recall a saved A2A conversation.
 - `a2a_orchestrate(capability, message, mode?)` — fan-out a task to every
-  peer advertising a capability (`all` / `first` / `best`).
+  peer advertising a capability (`all` / `first` / `best`). A blocking
+  fan-out in mode `first` returns at the first successful reply; later
+  replies are discarded and a task a late peer left open is cancelled.
 - `a2a_task_get(task_id, agent?)` — state, latest progress and (once
   finished) final text of a task on a peer.
 - `a2a_task_cancel(task_id, agent?)` — cancel a task on a peer.
@@ -56,6 +58,12 @@ sends `SendMessage` with `configuration.returnImmediately: true` and returns
 the task id and context id at once. `wait: true` forces a blocking call on an
 async peer; `wait` always wins over the peer's `async` setting (default
 `false`).
+
+If the peer accepts an async call in a way this side cannot follow (a
+malformed reply, or the pending record cannot be written), the tool says so,
+no result will arrive, and the peer is asked to cancel the task. A reload of
+the plugins in a running gateway keeps async calls working; the new code of
+the follower and the adapter is used only after a gateway restart.
 
 `a2a_orchestrate` takes the same `wait` argument. It runs async with
 `wait: false`, or without `wait` when every matched peer has `async: true`,
@@ -137,7 +145,9 @@ with a `SubscribeToTask` stream (resubscribing with backoff up to 30 s; after a
 stream that stayed open 30 s the backoff starts again at 1 s) and a
 `GetTask` every 30 s while that stream is down or has sent nothing (no event,
 no keepalive) for 60 s; these polls run up to 8 at a time, each waiting at most
-10 s. It picks up new records and delivers each result once.
+10 s. It picks up new records and delivers each result once. A result that
+arrives while the calling session still runs a turn is tried again after
+0.25 s, then at doubling intervals up to 30 s.
 A record is deleted when the gateway accepts the injection; a refused one is
 retried every 30 s and, after 20 refusals, kept as `<task id>.json.failed`.
 
@@ -253,7 +263,9 @@ and push notification configs (inline or via
 `tasks/pushNotificationConfig/create`). Incoming tasks are injected into your
 **live** agent session — the same agent that's talking to you, with full
 memory — and the reply is returned over A2A. Completed tasks stay queryable
-via `tasks/get`.
+via `tasks/get`. A push notification is sent in the background, so a slow
+callback URL does not delay the reply, and an async task resumed after a
+gateway restart keeps its push config.
 
 A caller that does not want to hold the request open sends
 `SendMessage` with `configuration.returnImmediately: true` (the older

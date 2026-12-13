@@ -1,8 +1,8 @@
-From 6222bc79d1ea808b0c75d658626e14290020e4e0 Mon Sep 17 00:00:00 2001
+From 6aef525bb2ef5c82680772dc56f942e50b5a5d43 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:16:39 +0000
-Subject: [PATCH 11/69] a2a: side question carries the task's own facts and the
- union of transcript and live messages
+Subject: [PATCH 11/71] fix(a2a): side question carries the task's own facts
+ and the union of transcript and live messages
 
 During a session's first turn neither the live agent nor the stored transcript holds the
 in-flight user message, so hermes/askTask answered 'no main request yet'. The adapter now puts
