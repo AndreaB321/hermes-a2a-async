@@ -238,10 +238,11 @@ When `install` or `remove` edits a `config.yaml`, it keeps the previous file as
 safely is left unchanged, with a warning. `bash scripts/test_a2a_override.sh` tests the script against
 temporary roots.
 
-`install` can also set up the [live view](#live-view), in the root home only:
+`install` can also set up the [live view](#live-view). Its files go in the root home only, and `a2a-monitor` is
+enabled in every home:
 
 ```bash
-scripts/a2a_override.sh install --monitor app    # data package in <root>/plugins/a2a-monitor (enabled in the root config) and the page in <root>/desktop-plugins/a2a-monitor
+scripts/a2a_override.sh install --monitor app    # data package in <root>/plugins/a2a-monitor (enabled in every home's config) and the page in <root>/desktop-plugins/a2a-monitor
 scripts/a2a_override.sh install --monitor page   # only the page, for a Desktop app on another computer
 scripts/a2a_override.sh install --monitor none   # no live view
 ```
@@ -315,7 +316,7 @@ scripts/a2a_override.sh remove && systemctl --user restart hermes-gateway.servic
 ```
 
 `remove` deletes the installed copy and also removes `platforms/a2a` from `plugins.enabled` in that home's `config.yaml` (the original is kept as `config.yaml.a2a-override.bak`).
-It also removes the monitor pieces it installed and `a2a-monitor` from the root `plugins.enabled`; a page folder
+It also removes the monitor pieces it installed and `a2a-monitor` from `plugins.enabled` in every home; a page folder
 that is not ours, including one managed by the Desktop app, is left alone.
 
 ## After every `hermes update`
@@ -426,7 +427,13 @@ reason the installed package has no `desktop/` folder, and a copy the app made f
 package is replaced by ours; a folder the app manages for any other package is left alone. The package still
 carries a tab for the deprecated `hermes dashboard`, which shows there without further steps.
 
-`status` prints `monitor data:` (path, revision, whether `a2a-monitor` is enabled) and `monitor page:` (ours with
+`a2a-monitor` is enabled in `plugins.enabled` of the root home and of every profile. The Desktop app asks for the
+data as the profile selected in it, and the gateway answers `404 {"detail":"Plugin not found"}` for a profile
+that has not enabled the plugin; the Webapp asks as the root profile. The data covers the whole host, so every
+profile shows the same view. A profile created later is enabled by the next `install`.
+
+`status` prints `monitor data:` (path, revision, and `enabled yes`, or the homes that do not
+enable `a2a-monitor`) and `monitor page:` (ours with
 revision, managed by the Desktop app, or absent); `remove` deletes what the installer placed. Tests:
 `~/.hermes/hermes-agent/venv/bin/python -m pytest monitor/tests -q -p no:cacheprovider`.
 

@@ -253,7 +253,20 @@ r="$(mkroot monall $'plugins:\n  enabled:\n    - foo\n')"
 mkdir -p "$r/profiles/p1"; printf 'plugins:\n  enabled:\n    - bar\n' > "$r/profiles/p1/config.yaml"
 run install --root "$r" --all --monitor app >/dev/null
 check "--monitor app --all: monitor installed, override too" bash -c "$(declare -f has_mon enabled_list); [[ -f '$r/plugins/a2a-monitor/$MM' && -f '$r/desktop-plugins/a2a-monitor/$MM' && -f '$r/profiles/p1/plugins/platforms/a2a/.a2a-override-source' ]] && has_mon '$r/config.yaml'"
-check "a profile home never receives the monitor" bash -c "$(declare -f has_mon enabled_list); [[ ! -e '$r/profiles/p1/plugins/a2a-monitor' && ! -e '$r/profiles/p1/desktop-plugins' ]] && ! has_mon '$r/profiles/p1/config.yaml'"
+check "a profile home never receives the monitor's files" bash -c "[[ ! -e '$r/profiles/p1/plugins/a2a-monitor' && ! -e '$r/profiles/p1/desktop-plugins' ]]"
+
+# The Desktop app asks for the data as its selected profile: every profile enables the monitor.
+r="$(mkroot monprof $'plugins:\n  enabled:\n    - foo\n')"
+mkdir -p "$r/profiles/p1"; printf 'plugins:\n  enabled:\n    - bar\n' > "$r/profiles/p1/config.yaml"
+run install --root "$r" --monitor app >/dev/null
+check "--monitor app: a2a-monitor enabled in every profile, bar kept, backup beside it" bash -c "$(declare -f has_mon enabled_list); has_mon '$r/profiles/p1/config.yaml' && enabled_list '$r/profiles/p1/config.yaml' | grep -qx bar && [[ -f '$r/profiles/p1/config.yaml.a2a-monitor.bak' ]]"
+check "status: enabled yes when every home enables it" grep -qE "^monitor data: .* enabled yes$" <<<"$(run status --root "$r")"
+mkdir -p "$r/profiles/p2"; printf 'plugins:\n  enabled:\n    - baz\n' > "$r/profiles/p2/config.yaml"
+check "status: names a profile created later that lacks it" grep -qE "^monitor data: .* enabled no in: p2 \(enable with: install --monitor app\)$" <<<"$(run status --root "$r")"
+run install --root "$r" >/dev/null
+check "plain install: enables the monitor in a profile created later" bash -c "$(declare -f has_mon enabled_list); has_mon '$r/profiles/p2/config.yaml'"
+run remove --root "$r" >/dev/null
+check "remove: a2a-monitor disabled in every profile, bar and baz kept" bash -c "$(declare -f has_mon enabled_list); ! has_mon '$r/profiles/p1/config.yaml' && ! has_mon '$r/profiles/p2/config.yaml' && enabled_list '$r/profiles/p1/config.yaml' | grep -qx bar && enabled_list '$r/profiles/p2/config.yaml' | grep -qx baz"
 
 r="$(mkroot monnone $'plugins:\n  enabled:\n    - foo\n')"
 out="$(run install --root "$r")"
