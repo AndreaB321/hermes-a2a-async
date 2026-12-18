@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Install, remove or inspect the async A2A plugin as a per-profile override of
 # Hermes' bundled plugin (<home>/plugins/platforms/a2a in every Hermes home).
-# It also installs the live view monitor/a2a-monitor, in the root home only.
+# It also installs the live view monitor/a2a-monitor in the root home, enabled in
+# every Hermes home.
 # Usage: a2a_override.sh install|remove|status [--root ~/.hermes] [--all] [--profile NAME]...
 #                                              [--monitor app|page|none]
 #
@@ -12,7 +13,13 @@
 #
 # --monitor: app installs the live view for the Webapp and the Desktop app on
 # this machine: the package (data routes) in <root>/plugins/a2a-monitor, added to
-# the root plugins.enabled, and the page in <root>/desktop-plugins/a2a-monitor.
+# plugins.enabled of the root home and of every profile, and the page in
+# <root>/desktop-plugins/a2a-monitor. Every profile, because the Desktop app asks
+# for the data as the profile selected in it, and the gateway refuses a plugin
+# that profile has not enabled (404 "Plugin not found"); the Webapp asks as the
+# root profile. The data is host-wide, so every profile shows the same view.
+# A profile created later is enabled by the next install (plain install updates
+# the monitor); status names the homes where it is missing.
 # page installs only the page, for a Desktop app on a computer other than the
 # Hermes host. The page is placed by this script, not left to the Desktop app:
 # a page the app copies out of a package starts switched off in every browser,
@@ -221,7 +228,15 @@ monitor_data() {
   rm -rf -- "$dst" && mv -- "$tmp" "$dst" || { echo "FAIL $dst: could not swap in the new copy" >&2; return 1; }
   echo "installed monitor $rev -> $dst"
   DATA_DONE=1
-  edit_enabled add "$ROOT" a2a-monitor a2a-monitor || return 1
+  monitor_enable add
+}
+
+# plugins.enabled entry of the monitor in every home (see the header: the
+# Desktop app asks as the selected profile).
+monitor_enable() {  # monitor_enable add|remove
+  local h r=0
+  while read -r h; do edit_enabled "$1" "$h" a2a-monitor a2a-monitor || r=1; done < <(homes)
+  return "$r"
 }
 
 # Page: a standalone copy of desktop/plugin.js, placed by hand (never with
@@ -364,7 +379,7 @@ case "$cmd" in
     if [[ -f "$DATA_DST/$MON_MARK" ]]; then
       rm -rf -- "$DATA_DST"
       echo "removed $DATA_DST"
-      edit_enabled remove "$ROOT" a2a-monitor a2a-monitor
+      monitor_enable remove
       echo "Restart the gateway to drop the monitor data routes."
     fi
     if [[ -f "$PAGE_DST/$MON_MARK" ]]; then
@@ -383,11 +398,19 @@ case "$cmd" in
       fi
     done < <(homes)
     if [[ -f "$DATA_DST/$MON_MARK" ]]; then
-      en="$(python3 -I -c 'import sys,yaml
+      # Homes whose config does not enable the monitor (or cannot be read): the
+      # Desktop app gets a 404 for any of them selected.
+      missing=()
+      while read -r h; do
+        python3 -I -c 'import sys,yaml
 c=yaml.safe_load(open(sys.argv[1])) or {}
 p=c.get("plugins") if isinstance(c,dict) else None
 e=p.get("enabled") if isinstance(p,dict) else None
-print("yes" if isinstance(e,list) and "a2a-monitor" in e else "no")' "$ROOT/config.yaml" 2>/dev/null || echo unknown)"
+sys.exit(0 if isinstance(e,list) and "a2a-monitor" in e else 1)' "$h/config.yaml" 2>/dev/null && continue
+        [[ "$h" == "$ROOT" ]] && missing+=(default) || missing+=("$(basename "$h")")
+      done < <(homes)
+      if [[ ${#missing[@]} -eq 0 ]]; then en=yes
+      else en="no in: ${missing[*]} (enable with: install --monitor app)"; fi
       echo "monitor data: $DATA_DST $(grep '^rev=' "$DATA_DST/$MON_MARK" | cut -d= -f2), enabled $en"
     elif [[ -e "$DATA_DST" || -L "$DATA_DST" ]]; then
       echo "monitor data: $DATA_DST not installed by this script"
