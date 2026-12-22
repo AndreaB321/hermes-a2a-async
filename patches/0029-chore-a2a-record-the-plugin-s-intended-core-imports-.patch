@@ -1,7 +1,7 @@
-From d7b7950adc07116f6303b033a64b9b670e030d7b Mon Sep 17 00:00:00 2001
+From ca138f470e05be2bbd68dd7c3baccf4fe7eb65d5 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 22:41:30 +0000
-Subject: [PATCH 29/71] chore(a2a): record the plugin's intended core imports
+Subject: [PATCH 29/75] chore(a2a): record the plugin's intended core imports
  in the boundary-lint baseline
 
 adapter.py and ask.py import six core names that the published plugin API does not offer
@@ -14,7 +14,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  1 file changed, 6 insertions(+)
 
 diff --git a/scripts/boundary_lint_baseline.json b/scripts/boundary_lint_baseline.json
-index e9ed1bfc58..ef13c10630 100644
+index 6ef0b6b74a..4d95908b4e 100644
 --- a/scripts/boundary_lint_baseline.json
 +++ b/scripts/boundary_lint_baseline.json
 @@ -238,9 +238,15 @@

@@ -1,7 +1,7 @@
-From c349f789f26952690115c13efdb1a58e44a8a569 Mon Sep 17 00:00:00 2001
+From ab4491f5707d90575f9f95e13e8081e5d769c4df Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:23:04 +0000
-Subject: [PATCH 17/71] fix(a2a): remove staged exchange files when a send is
+Subject: [PATCH 17/75] fix(a2a): remove staged exchange files when a send is
  refused; pin the file limits
 
 A send with files copies them into the exchange folder before the POST. When the
@@ -61,10 +61,10 @@ index 93da87b5bd..939df81f6d 100644
  
  def import_part(part: dict, context_id: str, dest_dir: Path, prefix: str = "") -> Path:
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index de05f0edd3..80e4b0fecb 100644
+index 68864faab9..4a96a7b0b6 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -115,8 +115,10 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+@@ -143,8 +143,10 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
      # v1.0: contextId lives inside the Message, not at the params top level.
      rpc_params: dict[str, Any] = {"message": protocol.text_message(protocol.ROLE_USER, safe_message, context_id=ctx)}
      rpc_body: dict[str, Any] = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "SendMessage", "params": rpc_params}
@@ -76,7 +76,7 @@ index de05f0edd3..80e4b0fecb 100644
          safe_message += "\n" + "\n".join(f"[file sent: {os.path.basename(f.path)}]" for f in files)
      if tenant:
          rpc_body["params"]["tenant"] = tenant
-@@ -125,10 +127,17 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+@@ -153,10 +155,17 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
      security.audit("outbound", agent_label, rpc_body["id"], safe_message)
      protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
      protocol.metrics.outbound_total += 1

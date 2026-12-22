@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the A2A override on Monday at 07:15
+
+[Timer]
+OnCalendar=Mon *-*-* 07:15:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

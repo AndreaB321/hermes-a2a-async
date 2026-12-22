@@ -1,7 +1,7 @@
-From 1ac3db360c26618ab50b14402196cb656e81c7b1 Mon Sep 17 00:00:00 2001
+From 10388a2c3aa1ca93054bf0a98336dfd33be2e141 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 22:49:13 +0000
-Subject: [PATCH 30/71] fix(a2a): file guard covers the account home, audits
+Subject: [PATCH 30/75] fix(a2a): file guard covers the account home, audits
  before list checks and pins its remaining rules
 
 - The home credential stores of the account's passwd home are refused also when $HOME points
@@ -115,10 +115,10 @@ index eb6c8f029c..801f1946ba 100644
          raise errors[0]
      return out
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 3bee2bd818..4a01594bae 100644
+index 262e27fee3..b1a24f1d5f 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -250,7 +250,7 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -277,7 +277,7 @@ def a2a_call(args: dict, **_: Any) -> str:
              files = exchange.check_outbound(args["files"])
          except exchange.ProtectedFile as e:
              for real, category in e.files:

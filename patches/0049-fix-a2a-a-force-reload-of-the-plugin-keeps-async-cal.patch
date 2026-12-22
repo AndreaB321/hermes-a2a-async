@@ -1,7 +1,7 @@
-From f4d20fe672b3368e511eedb39aa1b3d9794d1226 Mon Sep 17 00:00:00 2001
+From 2a51657bbb16e640e42ffd6cadc4d3440566231e Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:15:05 +0000
-Subject: [PATCH 49/71] fix(a2a): a force reload of the plugin keeps async
+Subject: [PATCH 49/75] fix(a2a): a force reload of the plugin keeps async
  calls on the running follower
 
 The gateway's reload-plugins evicts the plugin's modules and executes them again, so
@@ -29,7 +29,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 tests/plugins/test_a2a_plugin_reload.py
 
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 28d9e76761..dd047a28fa 100644
+index f7f5593e19..f99ceccc7f 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -33,6 +33,7 @@ from gateway.config import Platform

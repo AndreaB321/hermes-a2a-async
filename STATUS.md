@@ -1,20 +1,18 @@
 # Status
 
-Built on hermes-agent `8a257b680e`. Installed as an override in every Hermes home on the operator's host.
+Built on hermes-agent `722ffa4bc4` (2026-12-21). Installed as an override in every Hermes home on the operator's host.
 
 ## Unit tests
 
-`scripts/run_tests.sh tests/plugins/test_a2a_*.py` gives 40 files and 683 tests, all passing, on the base commit
-and on hermes-agent `c69bcd99e2` (2026-12-13), where the series applies without conflicts. The series is 71
-patches.
-`python scripts/check`, the lint that hermes-agent's CI runs, passes on the patch series on both commits (25
-checks, no blocking finding and no advisory note). The three places that start a plain thread (`ask.py`,
-`follower.py`, the blocking fan-out in `tools.py`) run their target in a scope they were given, and each
-carries an allowance comment that says so.
-`bash scripts/test_a2a_override.sh` gives 98 checks, `python3 scripts/test_a2a_tasks.py` 33 tests and
-`python -m pytest monitor/tests` 20 tests, all passing. GitHub Actions runs these three suites on every pull
-request and every push to `main`, and a second job that checks `patches/` against `plugin/a2a` and `tests/`
-(`scripts/check_patches_sync.sh`) and runs the plugin tests on `BASE_COMMIT` (`.github/workflows/tests.yml`).
+The plugin's tests, 46 files and 745 tests, all pass on the base commit (2026-12-22). The series is 75 patches.
+`python scripts/check`, the lint that hermes-agent's CI runs, passes on it (21 checks, no blocking finding).
+The three places that start a plain thread (`ask.py`, `follower.py`, the blocking fan-out in `tools.py`) run
+their target in a scope they were given, and each carries an allowance comment that says so.
+`bash scripts/test_a2a_override.sh` gives 103 checks, `python3 scripts/test_a2a_tasks.py` 34 tests,
+`bash scripts/test_a2a_weekly_check.sh` 8 and `python -m pytest monitor/tests` 20, all passing. GitHub Actions
+runs these four on every pull request and every push to `main`, and a second job that checks `patches/`
+against `plugin/a2a` and `tests/` (`scripts/check_patches_sync.sh`) and runs the plugin tests on `BASE_COMMIT`
+(`.github/workflows/tests.yml`).
 
 ## Live tests (2026-12-11, first version, before the review fixes below)
 
@@ -176,6 +174,22 @@ Measured before the changes: Agent Card, GetTask and ListTasks 0.2 to 0.3 ms; an
 
 Two independent reviews of the changes: the first found two regressions and two low-severity items, all
 fixed; the second passed with three low-severity items, two fixed and one listed below.
+
+## After the first weeks of use (2026-12-22)
+
+107 calls between 13 and 22 December. What they showed, and what changed:
+
+- **One result was lost.** The gateway had closed the caller's chat, and the follower gave up after 20 refusals
+  (10 minutes). A refused result is now held for up to 7 days and delivered when the chat is opened again.
+- **10 of 11 questions were overwritten.** The orphan sweep failed a task that was waiting for input and replaced
+  the peer's question. Such a task now keeps it. The task view shows a held result as `undelivered`.
+- **The override hid upstream fixes** made after its old base: inert `@file:` references in peer text, the origin
+  check of the card's RPC URL, a negative `Content-Length`, abandoned turns. The series is now on top of them,
+  and `scripts/a2a_weekly_check.sh` reports the next such change.
+- `@file:` references are now also inert in a peer's reply and in the ids a peer chooses.
+
+One independent review: one high and two medium findings, four low; all fixed. A fan-out member's text read
+with `a2a_task_get` still comes again in the group's combined message.
 
 ## Known limits
 

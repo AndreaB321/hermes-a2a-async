@@ -1,7 +1,7 @@
-From 44d96dd9fa648cd06df295a20260abb3c06bebaa Mon Sep 17 00:00:00 2001
+From 50c9b2ca22f746f1a94c5ff8af0d31893b615f5d Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:57:35 +0000
-Subject: [PATCH 13/71] fix(a2a): fail a task whose turn ends with no reply
+Subject: [PATCH 13/75] fix(a2a): fail a task whose turn ends with no reply
  instead of completing it empty
 
 A turn that ends with no text and no files now resolves FAILED: with an
@@ -15,7 +15,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 57 insertions(+), 1 deletion(-)
 
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index efeeb582ba..1431f38bc9 100644
+index 824436ae72..2842b3860d 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -100,6 +100,10 @@ _METHODS: dict[str, tuple[str, bool]] = {
@@ -29,9 +29,9 @@ index efeeb582ba..1431f38bc9 100644
  def _notifying_processes_running(session_key: str) -> bool:
      """Whether gateway session ``session_key`` owns a running background process that will notify the
      session when it exits (``notify_on_complete``; the process registry's per-session listing)."""
-@@ -1415,6 +1419,10 @@ class A2AAdapter(BasePlatformAdapter):
-     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
-         return {"name": f"a2a:{chat_id}", "type": "dm"}
+@@ -1445,6 +1449,10 @@ class A2AAdapter(BasePlatformAdapter):
+             with contextlib.suppress(RuntimeError):  # loop may close after the check
+                 loop.call_soon_threadsafe(self._drain_abandoned)
  
 +    def _gateway_draining(self) -> bool:
 +        """The gateway runner is stopping/restarting (same signal as gateway/wake.py ``_runner_draining``)."""
@@ -40,7 +40,7 @@ index efeeb582ba..1431f38bc9 100644
      async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
          """Resolve the task future when processing ends without a reply send (failures,
          cancellations, empty runs, or a reply the gateway already streamed to the user) so the
-@@ -1441,4 +1449,10 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1471,4 +1479,10 @@ class A2AAdapter(BasePlatformAdapter):
              # not resolve with "" — that strands every A2A streaming reply as an empty completed
              # task (#116944). _streamed_final_response is the same stash _final_text_for_post_turn_hooks
              # reads for /goal and /loop.
@@ -53,10 +53,10 @@ index efeeb582ba..1431f38bc9 100644
 +                self._resolve_task(task_id, protocol.STATE_FAILED,
 +                                   _INTERRUPTED_TEXT if self._gateway_draining() else _NO_REPLY_TEXT)
 diff --git a/tests/plugins/test_a2a_plugin.py b/tests/plugins/test_a2a_plugin.py
-index 81d326fa09..43444a7faf 100644
+index dd0bd6f2ca..4cf1034b3a 100644
 --- a/tests/plugins/test_a2a_plugin.py
 +++ b/tests/plugins/test_a2a_plugin.py
-@@ -1996,3 +1996,45 @@ def test_load_conversation_skips_non_dict_lines(monkeypatch, tmp_path):
+@@ -1989,3 +1989,45 @@ def test_load_conversation_skips_non_dict_lines(monkeypatch, tmp_path):
          f.write("42\n")
      convo = protocol.load_conversation("ctx-mixed")
      assert len(convo) == 1 and convo[0]["text"] == "hello"

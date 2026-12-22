@@ -1,7 +1,7 @@
-From 3fa797413d0276828f2992b8fe5255dc23f1ccdd Mon Sep 17 00:00:00 2001
+From df6a3ca92102c1625f40e0f2d241075730dd0be2 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:23:18 +0000
-Subject: [PATCH 53/71] fix(a2a): a resumed async task keeps its push config
+Subject: [PATCH 53/75] fix(a2a): a resumed async task keeps its push config
 
 The inbound record of an async task did not hold its push config, so a peer
 that relied on push alone never heard of the resumed task's outcome. The
@@ -18,10 +18,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  4 files changed, 137 insertions(+), 9 deletions(-)
 
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 9469919e63..717afa2dd7 100644
+index 76aa6f4884..a1531aa003 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -1506,6 +1506,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1525,6 +1525,8 @@ class A2AAdapter(BasePlatformAdapter):
          if not task_id or not url:
              return _err(req_id, protocol.ERR_INVALID_PARAMS, "taskId and pushNotificationConfig.url required")
          stored = self.tasks.set_push_config(task_id, url, *self._task_scope(agent, peer))
@@ -30,7 +30,7 @@ index 9469919e63..717afa2dd7 100644
          return _ok(req_id, stored) if stored is not None else _err(req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}")
  
      def _push_config_op(self, req_id: Any, params: dict, agent: Optional[dict], peer: str, op, render) -> dict:
-@@ -1525,7 +1527,11 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1544,7 +1546,11 @@ class A2AAdapter(BasePlatformAdapter):
                                      lambda found: {"configs": [c for c in found if c], "nextPageToken": ""})
  
      def _rpc_push_config_delete(self, req_id: Any, params: dict, agent: Optional[dict] = None, peer: str = "") -> dict:

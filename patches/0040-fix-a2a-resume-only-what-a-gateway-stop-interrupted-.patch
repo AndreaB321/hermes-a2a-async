@@ -1,7 +1,7 @@
-From 8d4310ccfc06d89cf3acb40fa2e8d2b5a85b1462 Mon Sep 17 00:00:00 2001
+From a8723f0eed0285460c69aa19eaa408fc0f38d54f Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 01:11:22 +0000
-Subject: [PATCH 40/71] fix(a2a): resume only what a gateway stop interrupted;
+Subject: [PATCH 40/75] fix(a2a): resume only what a gateway stop interrupted;
  a cancelled or still-running task is never run again
 
 - Every terminal transition of a task removes its resume record
@@ -73,7 +73,7 @@ index bbca31c82d..8c9b568adc 100644
    than 7 days go with the periodic file clean-up. Blocking tasks are never
    recorded and still fail at a restart.
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 1a7e435f3d..57ef4895f7 100644
+index 3902b1f712..36cf116f0e 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -251,7 +251,8 @@ context or wait for the task.
@@ -87,10 +87,10 @@ index 1a7e435f3d..57ef4895f7 100644
  the gateway restarted (it is told to check what it already did before
  repeating any action) followed by the original request. That turn's reply
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index b576af1c07..62b4f12018 100644
+index b139a2899a..4c69889504 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -416,6 +416,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -418,6 +418,7 @@ class A2AAdapter(BasePlatformAdapter):
          self._follower: Optional[follower.ResultFollower] = None  # async a2a_call results of this profile
          # Per-adapter protocol state (not module-global).
          self.tasks, self._turns, self._rate_limiter = protocol.TaskStore(), protocol.TurnTracker(), protocol.RateLimiter()
@@ -98,7 +98,7 @@ index b576af1c07..62b4f12018 100644
          # Pending reply futures: task_id -> (context_id, Future). _pending_order keeps per-context
          # FIFO so adapter.send() — which only knows the context — resolves the oldest task.
          self._pending: dict[str, tuple[str, Future]] = {}
-@@ -433,6 +434,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -438,6 +439,8 @@ class A2AAdapter(BasePlatformAdapter):
          # context_id -> task_id (one live async task per context; a new message there is refused).
          self._async_tasks: dict[str, tuple[str, str, float]] = {}
          self._async_contexts: dict[str, str] = {}
@@ -107,7 +107,7 @@ index b576af1c07..62b4f12018 100644
          # context_id -> blocking tasks past the busy check and not yet pending (``_context_busy``).
          self._admitting: dict[str, set[str]] = {}
          # task_id -> background processes its session already ran when it was dispatched (an earlier
-@@ -490,6 +493,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -495,6 +498,7 @@ class A2AAdapter(BasePlatformAdapter):
              logger.error("A2A: exposed on non-loopback bind %s with no A2A_TRUSTED_PEERS; every dispatch will be refused (403). "
                           "Set A2A_TRUSTED_PEERS, or A2A_ALLOW_ALL_USERS=true for a trusted network.", self.host)
          self._wire_plugin_handlers(None)  # plugin-registered native handlers
@@ -115,7 +115,7 @@ index b576af1c07..62b4f12018 100644
          resume.restore(self)  # async tasks a restart interrupted come back first (resume.py) ...
          chain.retire_orphaned_outbound(self)  # ... so this keeps their calls; before the follower delivers any
          self._follower = follower.start_follower(self._scope_ctx)
-@@ -509,12 +513,16 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -514,12 +518,16 @@ class A2AAdapter(BasePlatformAdapter):
                  self._httpd.shutdown()
                  self._httpd.server_close()
              self._httpd = None
@@ -135,7 +135,7 @@ index b576af1c07..62b4f12018 100644
              self._pending_order.clear()
              self._active_tasks.clear()
              self._async_tasks.clear()
-@@ -893,7 +901,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -912,7 +920,8 @@ class A2AAdapter(BasePlatformAdapter):
          try:
              state, reply = self._await_future(pending["future"], float("inf"), lambda: None,
                                                (protocol.STATE_FAILED, "[agent did not reply in time]"))
@@ -145,7 +145,7 @@ index b576af1c07..62b4f12018 100644
                  self.tasks.release(task_id, (resume.SUSPENDED, ""))  # its streams end, it stays WORKING
                  self._pop_pending(task_id)
              else:
-@@ -902,7 +911,15 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -921,7 +930,15 @@ class A2AAdapter(BasePlatformAdapter):
              self._release_async(task_id)
              if state != resume.SUSPENDED:
                  chain.task_ended(self, task_id)  # its calls still outstanding are cancelled
@@ -162,7 +162,7 @@ index b576af1c07..62b4f12018 100644
  
      def _scope_for_agent(self, agent: Optional[dict]) -> tuple[str, str]:
          row = agent or self._agents[""]
-@@ -1014,11 +1031,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1033,11 +1050,7 @@ class A2AAdapter(BasePlatformAdapter):
          if self._loop is None or self._message_handler is None:
              return self._end_task(rec, protocol.STATE_FAILED, "Agent gateway not ready to accept A2A tasks.")
          fut = self._add_pending(task_id, context_id)
@@ -175,7 +175,7 @@ index b576af1c07..62b4f12018 100644
          baseline = _session_processes(session_key)
          with self._pending_lock:
              self._task_sessions[task_id] = session_key
-@@ -1045,7 +1058,6 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1064,7 +1077,6 @@ class A2AAdapter(BasePlatformAdapter):
              finally:
                  self._pop_pending(task_id)
                  self._release_async(task_id)
@@ -183,7 +183,7 @@ index b576af1c07..62b4f12018 100644
          self.tasks.set_state(task_id, protocol.STATE_WORKING)
          pending = {"task_id": task_id, "context_id": context_id, "peer": peer, "future": fut, "created_iso": rec["created_iso"], "started": time.time()}
          if async_mode:
-@@ -1053,6 +1065,16 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1072,6 +1084,16 @@ class A2AAdapter(BasePlatformAdapter):
              _daemon_thread(lambda: scope.run(self._finish_async, pending), f"a2a-async-{task_id[:8]}")
          return None, pending
  
@@ -200,7 +200,7 @@ index b576af1c07..62b4f12018 100644
      def _receive_files(self, params: dict, context_id: str, task_id: str, agent: dict, *, remote: bool = False) -> str:
          """Verify the message's file Parts (D9) and link them into the receiving profile's document
          cache -> the note lines that tell the agent where each file is (or why it was refused)."""
-@@ -1631,9 +1653,11 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1661,9 +1683,11 @@ class A2AAdapter(BasePlatformAdapter):
                  chain.fail_unanswered(self, awaiting)
          elif task_id and (held := self._take_deferred(task_id)) is not None:
              self._complete_reply(task_id, held)  # final text + attachments are in

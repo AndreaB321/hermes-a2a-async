@@ -1,7 +1,7 @@
-From af7aa5fbf47d7366cbc49d2927fb14d90ea07ca0 Mon Sep 17 00:00:00 2001
+From 1b5bb5925260e77021f3b1f6363a0ce9242464df Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 21:53:25 +0000
-Subject: [PATCH 23/71] fix(a2a): satisfy the code-health, type and
+Subject: [PATCH 23/75] fix(a2a): satisfy the code-health, type and
  Windows-read checks in the plugin
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
@@ -15,10 +15,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  6 files changed, 52 insertions(+), 23 deletions(-)
 
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 8196011391..1a35161880 100644
+index a5d7de77fe..44d7d8bd17 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -981,7 +981,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1000,7 +1000,8 @@ class A2AAdapter(BasePlatformAdapter):
                  self._async_contexts[context_id] = task_id
          try:
              asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
@@ -28,7 +28,7 @@ index 8196011391..1a35161880 100644
              msg = security.redact_outbound(f"Dispatch failed: {e}")
              try:
                  return self._end_task(rec, protocol.STATE_FAILED, msg, stored_reply=msg)
-@@ -1095,10 +1096,10 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1114,10 +1115,10 @@ class A2AAdapter(BasePlatformAdapter):
                          text = updates.get(timeout=_SSE_KEEPALIVE if keepalive else max(0.0, deadline - time.time()))
                      except queue.Empty:
                          raise FuturesTimeout from None
@@ -172,7 +172,7 @@ index 4155bbf27e..ae7eba44e9 100644
          with self._lock:
              rec = self._tasks.get(task_id)
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 46950ac9fc..4dc40499a8 100644
+index ddca5ee2ee..6253078ba1 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
 @@ -5,6 +5,7 @@ capabilities}}``. Stdlib urllib; wire format is A2A v1.0 ``SendMessage`` (v0.3 r
@@ -183,7 +183,7 @@ index 46950ac9fc..4dc40499a8 100644
  import json
  import os
  import logging
-@@ -147,7 +148,7 @@ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
+@@ -175,7 +176,7 @@ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
      try:
          card = _fetch_card(base_url, _auth_header(peer.get("auth", {}) or {}),
                             min(int(peer.get("timeout", _DEFAULT_TIMEOUT)), 30))
@@ -192,7 +192,7 @@ index 46950ac9fc..4dc40499a8 100644
          card = None
      # A required signature must also block calls when fetching the Agent Card fails:
      # the configured base URL is not an authenticated fallback.
-@@ -272,7 +273,8 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -299,7 +300,8 @@ def a2a_call(args: dict, **_: Any) -> str:
      try:
          payload, ctx, rpc_url, rpc_id, tenant = _post_send_message(
              agent, peer, message, context_id, configuration={"returnImmediately": True}, files=files)
@@ -202,7 +202,7 @@ index 46950ac9fc..4dc40499a8 100644
          return _call_error(agent, e)
      task_id = str(payload.get("id") or "") if isinstance(payload, dict) else ""
      state = _follower._norm_state(((payload.get("status") or {}) if isinstance(payload, dict) else {}).get("state"))
-@@ -321,7 +323,8 @@ def _call_blocking(agent: str, peer: dict, message: str, context_id: str, note:
+@@ -348,7 +350,8 @@ def _call_blocking(agent: str, peer: dict, message: str, context_id: str, note:
                     files: Optional[list[exchange.Outbound]] = None) -> str:
      try:
          reply, reply_ctx, state = _send_task(agent, peer, message, context_id, files=files)
@@ -212,7 +212,7 @@ index 46950ac9fc..4dc40499a8 100644
          return _call_error(agent, e)
      return _format_reply(agent, reply, reply_ctx, state, note=note)
  
-@@ -475,11 +478,14 @@ def a2a_task_get(args: dict, **_: Any) -> str:
+@@ -502,11 +505,14 @@ def a2a_task_get(args: dict, **_: Any) -> str:
          return error
      try:
          resp = _task_rpc("GetTask", target)
@@ -229,7 +229,7 @@ index 46950ac9fc..4dc40499a8 100644
      state = _follower._norm_state((task.get("status") or {}).get("state"))
      if target["pending"]:
          _follower.update_record(target, state=state)
-@@ -498,7 +504,9 @@ def a2a_task_get(args: dict, **_: Any) -> str:
+@@ -525,7 +531,9 @@ def a2a_task_get(args: dict, **_: Any) -> str:
  def _delivered_result(rec: dict) -> str:
      """a2a_task_get of a task whose '[A2A result]' was already handed to the session: the kept text."""
      import time as _time
@@ -240,7 +240,7 @@ index 46950ac9fc..4dc40499a8 100644
      state, text = str(result.get("state") or ""), str(result.get("text") or "")
      when = _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(float(rec.get("delivered_at") or 0)))
      body = (security.frame_peer_reply(rec.get("peer", "?"), rec["task_id"], text) if text and state != "lost"
-@@ -517,11 +525,15 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
+@@ -544,11 +552,15 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
      # Marked before the request, so the follower cannot inject the CANCELED result in between.
      if target["pending"]:
          _follower.update_record(target, caller_cancelled=True)
@@ -258,7 +258,7 @@ index 46950ac9fc..4dc40499a8 100644
      state = _follower._norm_state((task.get("status") or {}).get("state"))
      if state != protocol.STATE_CANCELED:
          if target["pending"]:
-@@ -549,7 +561,8 @@ def a2a_ask(args: dict, **_: Any) -> str:
+@@ -576,7 +588,8 @@ def a2a_ask(args: dict, **_: Any) -> str:
          return error
      try:
          resp = _task_rpc(_ASK_METHOD, target, {"question": question}, max_timeout=_ASK_WAIT)

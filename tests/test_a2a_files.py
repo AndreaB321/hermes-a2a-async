@@ -244,3 +244,9 @@ def test_cleanup_removes_only_entries_older_than_7_days():
     assert contextvars.copy_context().run(exchange.cleanup, None, exchange.MAX_AGE_SECONDS, later) == 2
     assert young_ex.exists() and young_in.exists()
     assert not old_ex.exists() and not old_in.exists() and not old_ex.parent.exists()
+
+
+def test_a_file_path_the_sandbox_does_not_mount_is_named_by_its_host_path(monkeypatch):
+    from plugins.platforms.a2a.adapter import _agent_path
+    monkeypatch.setattr("terminal_backends.credential_files.to_agent_visible_cache_path", lambda _path: None)
+    assert _agent_path(Path("/srv/cache/report.txt")) == "/srv/cache/report.txt"

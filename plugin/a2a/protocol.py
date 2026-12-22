@@ -41,6 +41,7 @@ STATE_SUBMITTED, STATE_WORKING, STATE_INPUT_REQUIRED = "TASK_STATE_SUBMITTED", "
 STATE_COMPLETED, STATE_FAILED = "TASK_STATE_COMPLETED", "TASK_STATE_FAILED"
 STATE_CANCELED, STATE_REJECTED = "TASK_STATE_CANCELED", "TASK_STATE_REJECTED"
 TERMINAL_STATES = frozenset({STATE_COMPLETED, STATE_FAILED, STATE_CANCELED, STATE_REJECTED})
+_SETTLED_STATES = TERMINAL_STATES | {STATE_INPUT_REQUIRED}  # the agent has replied: nothing more is on its way
 ROLE_USER, ROLE_AGENT = "ROLE_USER", "ROLE_AGENT"
 
 # A reply starting with this marker is a clarification request -> TASK_STATE_INPUT_REQUIRED (marker stripped).
@@ -526,7 +527,7 @@ class TaskStore:
             if not (rec := self._scoped(task_id, agent_slug, tenant, owner)):
                 return None
             fut: Future = Future()
-            if rec["state"] in TERMINAL_STATES:
+            if rec["state"] in _SETTLED_STATES:  # a stream opened after the question was asked gets it at once
                 fut.set_result((rec["state"], rec.get("reply", "")))
             else:
                 self._watchers.setdefault(task_id, []).append(fut)
@@ -547,15 +548,17 @@ class TaskStore:
         return (page, next_offset, total) if with_total else (page, next_offset)
 
     def fail_orphans(self, timeout_seconds: float = 300, *, exclude: set[str] | None = None) -> list[str]:  # ty: ignore[invalid-type-form]
+        """Fail the tasks no reply came for. One waiting for input has its reply, the question: it stays as
+        it is, however long the peer takes to answer it (``_trim_locked`` bounds how many are kept)."""
         excluded = exclude or set()
         with self._lock:
             stale = [tid for tid, rec in self._tasks.items()
-                     if tid not in excluded and rec["state"] not in TERMINAL_STATES
+                     if tid not in excluded and rec["state"] not in _SETTLED_STATES
                      and time.time() - rec["created_at"] > timeout_seconds]
         return [tid for tid in stale if self.complete(tid, STATE_FAILED, "[task orphaned — no reply produced]")]
 
     def _trim_locked(self) -> None:
-        terminal = [tid for tid, rec in self._tasks.items() if rec["state"] in TERMINAL_STATES]
+        terminal = [tid for tid, rec in self._tasks.items() if rec["state"] in _SETTLED_STATES]
         for tid in terminal[:max(0, len(terminal) - self._MAX_TERMINAL)]:
             self._tasks.pop(tid, None)
 

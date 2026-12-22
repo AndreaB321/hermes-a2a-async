@@ -1,7 +1,7 @@
-From ee0f8e4095d7eb6b6d77253d79586975b9062e6a Mon Sep 17 00:00:00 2001
+From 15781c670e4223f98f989ffa4a0920005e463c78 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 21:16:03 +0000
-Subject: [PATCH 69/71] fix(a2a): retry a chained result held back by a running
+Subject: [PATCH 69/75] fix(a2a): retry a chained result held back by a running
  turn at once, not at the next tick
 
 A result that arrives while the inbound session still runs its turn was kept

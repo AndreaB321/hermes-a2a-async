@@ -1,7 +1,7 @@
-From c4032a888f901470c673a4c153b6a0271514141b Mon Sep 17 00:00:00 2001
+From 7f1b35775397ab061fe512323b08a2584ea5d257 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:25:21 +0000
-Subject: [PATCH 05/71] feat(a2a): a2a_task_get, a2a_task_cancel and
+Subject: [PATCH 05/75] feat(a2a): a2a_task_get, a2a_task_cancel and
  a2a_task_list client tools (async stage 2, D6)
 
 a2a_task_get asks the peer (GetTask) for state, latest progress and final
@@ -17,11 +17,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  plugins/platforms/a2a/DESIGN.md      |  38 ++++++-
  plugins/platforms/a2a/README.md      |  39 ++++++-
- plugins/platforms/a2a/follower.py    |  94 ++++++++++++---
+ plugins/platforms/a2a/follower.py    |  94 +++++++++++++---
  plugins/platforms/a2a/plugin.yaml    |   3 +
- plugins/platforms/a2a/tools.py       | 164 ++++++++++++++++++++++++---
+ plugins/platforms/a2a/tools.py       | 162 ++++++++++++++++++++++++---
  tests/plugins/test_a2a_task_tools.py | 103 +++++++++++++++++
- 6 files changed, 407 insertions(+), 34 deletions(-)
+ 6 files changed, 406 insertions(+), 33 deletions(-)
  create mode 100644 tests/plugins/test_a2a_task_tools.py
 
 diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
@@ -88,7 +88,7 @@ index 20ed92fb70..df897d1804 100644
  ## Persistence (survives compaction)
  A2A conversations are written to `~/.hermes/a2a_conversations/<context>.jsonl`,
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 3dbcc6debe..87157a75a7 100644
+index db80e6eb19..fbb6ebae19 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -32,7 +32,7 @@ a2a_agents:
@@ -312,10 +312,10 @@ index a45b004272..f52258b7bd 100644
  # platform-plugin env var injector in hermes_cli/config.py.
  requires_env: []
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 9a84350f1d..f3c0857b92 100644
+index 7735efb3d6..c5dbc38568 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -98,25 +98,14 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+@@ -126,25 +126,14 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
                         configuration: Optional[dict] = None) -> tuple[Any, str, str, str, str]:
      """POST one SendMessage -> (payload, context_id, rpc_url, rpc_id, tenant). Raises urllib errors /
      ValueError for the caller to format; handles redaction, audit, outbound persistence, metrics."""
@@ -337,19 +337,12 @@ index 9a84350f1d..f3c0857b92 100644
      # v1.0: contextId lives inside the Message, not at the params top level.
      rpc_params: dict[str, Any] = {"message": protocol.text_message(protocol.ROLE_USER, safe_message, context_id=ctx)}
      rpc_body: dict[str, Any] = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "SendMessage", "params": rpc_params}
--    iface = _select_jsonrpc_interface(card)
--    tenant = str(iface["tenant"]) if iface and iface.get("tenant") else str(peer.get("tenant") or "")
+-    rpc_url, card_tenant = _rpc_endpoint(base_url, card)
+-    tenant = card_tenant or str(peer.get("tenant") or "")
      if tenant:
          rpc_body["params"]["tenant"] = tenant
      if configuration:
-@@ -124,13 +113,31 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
-     security.audit("outbound", agent_label, rpc_body["id"], safe_message)
-     protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
-     protocol.metrics.outbound_total += 1
--    rpc_url = _rpc_url(base_url, card)
-     resp = _http_post_json(rpc_url, rpc_body, headers, timeout)
-     if "error" in resp:
-         raise ValueError(f"Peer '{agent_label}' returned an error: {resp['error'].get('message', resp['error'])}")
+@@ -158,6 +147,24 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
      return protocol.unwrap_send_message_response(resp.get("result", {})), ctx, rpc_url, rpc_body["id"], tenant
  
  
@@ -367,15 +360,14 @@ index 9a84350f1d..f3c0857b92 100644
 +    trusted, reason = security.verify_peer_card(card)
 +    if not trusted:
 +        raise ValueError(f"Peer '{agent_label}' Agent Card rejected: {reason}")
-+    iface = _select_jsonrpc_interface(card)
-+    tenant = str(iface["tenant"]) if iface and iface.get("tenant") else str(peer.get("tenant") or "")
-+    return _rpc_url(base_url, card), tenant
++    rpc_url, card_tenant = _rpc_endpoint(base_url, card)
++    return rpc_url, card_tenant or str(peer.get("tenant") or "")
 +
 +
  def _send_task(agent_label: str, peer: dict, message: str, context_id: str) -> tuple[str, str, str]:
      """One blocking SendMessage to a peer -> (reply_text, context_id, state)."""
      payload, ctx, _rpc, rpc_id, _tenant = _post_send_message(agent_label, peer, message, context_id)
-@@ -226,7 +233,7 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -253,7 +260,7 @@ def a2a_call(args: dict, **_: Any) -> str:
          return _format_reply(agent, *_record_reply(payload, ctx, rpc_id), note=_BLOCKING_TERMINAL if task_id else "")
      reply_ctx = str(payload.get("contextId") or ctx)
      fol.add(_follower.new_record(peer=agent, rpc_url=rpc_url, task_id=task_id, context_id=reply_ctx,
@@ -384,7 +376,7 @@ index 9a84350f1d..f3c0857b92 100644
      return (f"[{agent} · context {reply_ctx} · {_follower.short_state(state)}]\n"
              f"Task {task_id} accepted; the peer is working on it asynchronously. Its result will arrive later "
              f"as a new message starting with '[A2A result] peer={agent} task={task_id}'. Do not poll or call "
-@@ -314,6 +321,117 @@ def a2a_history(args: dict, **_: Any) -> str:
+@@ -341,6 +348,117 @@ def a2a_history(args: dict, **_: Any) -> str:
      return "\n".join(lines)
  
  
@@ -502,7 +494,7 @@ index 9a84350f1d..f3c0857b92 100644
  def _match_peers_by_capability(capability: str) -> list[tuple[str, dict]]:
      """Configured peers that advertise the capability ('*' matches all)."""
      return [(name, entry) for name, entry in _configured_peers().items()
-@@ -397,6 +515,24 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
+@@ -424,6 +542,24 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
                      {"context_id": _str("Context id of the conversation to recall."),
                       "limit": {"type": "integer", "description": "Max messages to return (default 50, max 200)."}},
                      ["context_id"]),

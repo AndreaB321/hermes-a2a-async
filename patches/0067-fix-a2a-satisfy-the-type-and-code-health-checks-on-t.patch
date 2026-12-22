@@ -1,7 +1,7 @@
-From ed6f6274b45417fe0de1df7e8fa5a1b3e2682451 Mon Sep 17 00:00:00 2001
+From b4fd246d4060b1031f2765ff1697e900ada3fd13 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:56:55 +0000
-Subject: [PATCH 67/71] fix(a2a): satisfy the type and code-health checks on
+Subject: [PATCH 67/75] fix(a2a): satisfy the type and code-health checks on
  the review-3 fixes
 
 The read bucket is passed as explicit arguments, the limiter's deque no
@@ -18,10 +18,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  4 files changed, 23 insertions(+), 20 deletions(-)
 
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 5e689be6cc..ca68eeade8 100644
+index 3b0bfd0f1f..1b48feb948 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -369,14 +369,15 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
+@@ -371,14 +371,15 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
          version = (self.headers.get("A2A-Version") or "").strip()
          route = adapter._route_for_request(self.path, params) if isinstance(params, dict) else {}
          handler_name, is_v1 = _METHODS.get(method, ("", False))
@@ -39,7 +39,7 @@ index 5e689be6cc..ca68eeade8 100644
              (lambda: not adapter._security_context.is_trusted_peer(identity), 403, protocol.ERR_UNTRUSTED_PEER, f"peer '{identity}' not trusted"),
              (lambda: not handler_name, 200, protocol.ERR_METHOD_NOT_FOUND, f"method not found: {method}"),
          )
-@@ -1571,7 +1572,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1590,7 +1591,8 @@ class A2AAdapter(BasePlatformAdapter):
          try:
              status = scope.run(security.post_callback, callback_url, json.dumps(payload).encode("utf-8"), headers,
                                 localhost_mode=localhost_mode)

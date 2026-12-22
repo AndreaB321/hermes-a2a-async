@@ -23,6 +23,8 @@ jobs:
         run: python3 scripts/test_a2a_tasks.py
       - name: Installer
         run: bash scripts/test_a2a_override.sh
+      - name: Weekly check
+        run: bash scripts/test_a2a_weekly_check.sh
       - name: Monitor API
         run: python -m pytest -q monitor/tests
 

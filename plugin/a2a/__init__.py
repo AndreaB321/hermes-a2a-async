@@ -102,8 +102,10 @@ def register(ctx) -> None:
     """Plugin entry point. Client tools register even when the inbound platform is disabled
     so the agent can call peers without exposing itself."""
     try:  # this profile's context injects its async a2a_call results (follower.py)
-        from .follower import register_context
+        from .follower import on_session_open, register_context
         register_context(ctx)
+        # A result refused while its chat was closed is delivered when the chat is opened again.
+        ctx.register_hook("on_session_open", on_session_open)
     except Exception:
         logger.warning("A2A: failed to register the async result context", exc_info=True)
     try:

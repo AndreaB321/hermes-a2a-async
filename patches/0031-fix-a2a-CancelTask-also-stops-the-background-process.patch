@@ -1,7 +1,7 @@
-From 642b8da2ca6e223629a7301f9da1d8948004c42e Mon Sep 17 00:00:00 2001
+From 7a04c9418150c0bca385a0c11488c41bfa9dbf9c Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 23:26:41 +0000
-Subject: [PATCH 31/71] fix(a2a): CancelTask also stops the background
+Subject: [PATCH 31/75] fix(a2a): CancelTask also stops the background
  processes the task started
 
 A successful cancel of a running task (async, or the running blocking task
@@ -41,7 +41,7 @@ index e3325dafc3..f5bcd5d5ee 100644
    bindu) — heavy, niche; revisit if there's real demand.
  
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 5effa54be5..1ee3a06399 100644
+index 8f1cf3d60d..42acdc701c 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -82,7 +82,10 @@ the agent's turn as `/stop` does: the gateway runner's interrupt first (the
@@ -57,7 +57,7 @@ index 5effa54be5..1ee3a06399 100644
  Delivery injects the message into the caller's session, which the plugin may
  do only with this grant in the calling profile's `config.yaml` (the gateway
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 1a35161880..ded31ecc2d 100644
+index 44d7d8bd17..986213a9ba 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -106,15 +106,16 @@ _QUEUED_BEHIND_CANCELLED_TEXT = ("[not run: this message was queued behind the t
@@ -81,7 +81,7 @@ index 1a35161880..ded31ecc2d 100644
      except Exception:
          logger.debug("A2A: process registry unavailable", exc_info=True)
          return frozenset()
-@@ -434,8 +435,9 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -439,8 +440,9 @@ class A2AAdapter(BasePlatformAdapter):
          self._async_contexts: dict[str, str] = {}
          # context_id -> blocking tasks past the busy check and not yet pending (``_context_busy``).
          self._admitting: dict[str, set[str]] = {}
@@ -93,7 +93,7 @@ index 1a35161880..ded31ecc2d 100644
          self._bg_baseline: dict[str, frozenset[str]] = {}
          # D9 result files. task_id -> session key of its turn; final reply text held until the
          # turn's attachments are in; attachment paths sent during the turn.
-@@ -564,7 +566,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -569,7 +571,7 @@ class A2AAdapter(BasePlatformAdapter):
                         for tid in self._awaiting_bg]
          settled = []
          for tid, session_key, baseline in waiting:
@@ -102,7 +102,7 @@ index 1a35161880..ded31ecc2d 100644
              with self._pending_lock:
                  state = self._awaiting_bg.get(tid)
                  if state is None or busy or state["idle_since"] is None:
-@@ -755,6 +757,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -760,6 +762,7 @@ class A2AAdapter(BasePlatformAdapter):
              self._deferred_timers.pop(task_id, None)  # if still armed, it finds nothing to release
              self._task_files.pop(task_id, None)
              self._awaiting_bg.pop(task_id, None)
@@ -110,7 +110,7 @@ index 1a35161880..ded31ecc2d 100644
              entry = self._pending.pop(task_id, None)
              order = self._pending_order.get(entry[0]) if entry else None
              if order and task_id in order:
-@@ -794,7 +797,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -813,7 +816,7 @@ class A2AAdapter(BasePlatformAdapter):
          with self._pending_lock:
              session_key = self._async_tasks.get(task_id, ("", "", 0.0))[1]
              baseline = self._bg_baseline.get(task_id, frozenset())
@@ -119,7 +119,7 @@ index 1a35161880..ded31ecc2d 100644
              with self._pending_lock:
                  entry = self._pending.get(task_id)
                  waits = entry is not None and not entry[1].done()
-@@ -970,14 +973,18 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -989,14 +992,18 @@ class A2AAdapter(BasePlatformAdapter):
          session_key = ""  # unknown => the orphan sweep never fails the task
          with contextlib.suppress(Exception):  # before dispatch: handle_message canonicalizes the same event
              session_key = self._event_session_key(event)
@@ -140,7 +140,7 @@ index 1a35161880..ded31ecc2d 100644
                  self._async_contexts[context_id] = task_id
          try:
              asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
-@@ -1251,6 +1258,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1270,6 +1277,8 @@ class A2AAdapter(BasePlatformAdapter):
          with self._pending_lock:  # read first: once the Future resolves, the waiter thread releases it
              session_key = self._task_sessions.get(task_id, "")
              queued_behind = self._turn_tasks_locked(rec["context_id"], task_id)
@@ -149,7 +149,7 @@ index 1a35161880..ded31ecc2d 100644
          self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
          self._turns.reset(rec["context_id"])
          self._resolve_task(task_id, protocol.STATE_CANCELED, "")
-@@ -1260,6 +1269,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1279,6 +1288,8 @@ class A2AAdapter(BasePlatformAdapter):
              for other in queued_behind:
                  self._resolve_task(other, protocol.STATE_FAILED, _QUEUED_BEHIND_CANCELLED_TEXT.format(task_id))
              self._stop_turn(task_id, rec["context_id"], session_key, peer)
@@ -158,7 +158,7 @@ index 1a35161880..ded31ecc2d 100644
          rec = self.tasks.get(task_id, *self._task_scope(agent, peer)) or rec
          return _ok(req_id, protocol.TaskStore.to_task(rec))
  
-@@ -1332,6 +1343,30 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1351,6 +1362,30 @@ class A2AAdapter(BasePlatformAdapter):
          logger.info("A2A: task %s cancelled; stopping the turn of session %s", task_id, session_key)
          return True
  
@@ -190,7 +190,7 @@ index 1a35161880..ded31ecc2d 100644
          """``cancel_session_processing`` alone cancels only the asyncio handler; the agent runs in an
          executor thread, so its tool loop would go on. ``/stop`` (gateway/slash_commands.py) first
 diff --git a/scripts/boundary_lint_baseline.json b/scripts/boundary_lint_baseline.json
-index ef13c10630..737e78c2db 100644
+index 4d95908b4e..15c530aa06 100644
 --- a/scripts/boundary_lint_baseline.json
 +++ b/scripts/boundary_lint_baseline.json
 @@ -244,7 +244,7 @@

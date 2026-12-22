@@ -206,6 +206,20 @@ class A2aTasksTest(unittest.TestCase):
         self.assertAlmostEqual(rows["t5"]["duration_s"], 10, delta=0.01)
         self.assertEqual(rows["t6"]["state"], "undelivered")
 
+    def test_a_reply_the_caller_never_got_is_undelivered_not_the_state_of_the_reply(self):
+        t = self.now - 100
+        self.root.audit("beta", *(line for tid in ("t7", "t8", "t9") for line in (
+            ev(t, "inbound", "alpha", tid, "which site?", "request", message_id=f"m-{tid}", mode="async"),
+            ev(t + 5, "outbound", "alpha", tid, "the kitchen", "reply", state="TASK_STATE_COMPLETED"))))
+        result = {"state": "TASK_STATE_COMPLETED", "text": "the kitchen"}
+        base = {"peer": "beta", "created_at": t, "result": result}
+        self.root.record("alpha", "k7.json", {**base, "task_id": "t7", "attempts": 20, "refused_since": t + 5})
+        self.root.record("alpha", "k8.json.failed", {**base, "task_id": "t8", "attempts": 20})
+        self.root.record("alpha", "k9.json", {**base, "task_id": "t9"})  # not refused: on its way
+        rows = {r["task_id"]: r for r in self.root.json()["rows"]}
+        self.assertEqual([rows[k]["state"] for k in ("t7", "t8", "t9")], ["undelivered", "undelivered", "completed"])
+        self.assertAlmostEqual(rows["t7"]["duration_s"], 5, delta=0.01)
+
     # ── audit lines with event and join fields ───────────────────────────
     def test_identical_requests_join_exactly_by_message_id(self):
         t = self.now - 100

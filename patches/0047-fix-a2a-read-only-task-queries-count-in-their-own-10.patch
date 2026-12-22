@@ -1,7 +1,7 @@
-From 6f8d686bfded6b2404eaa8203421fb1043314901 Mon Sep 17 00:00:00 2001
+From d2d3ae6f1b6c0db678eec9b9552e8ac77572bc92 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:08:53 +0000
-Subject: [PATCH 47/71] fix(a2a): read-only task queries count in their own,
+Subject: [PATCH 47/75] fix(a2a): read-only task queries count in their own,
  10x larger rate-limit bucket
 
 A caller's GetTask polls and SubscribeToTask reconnects no longer use up the
@@ -17,10 +17,10 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  create mode 100644 tests/plugins/test_a2a_rate_limit_read_bucket.py
 
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 57ef4895f7..1cedcd964b 100644
+index 36cf116f0e..bf48657a8d 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
-@@ -324,7 +324,7 @@ tool-progress lines and plugin or system messages never become progress.
+@@ -325,7 +325,7 @@ tool-progress lines and plugin or system messages never become progress.
  | `A2A_PUBLIC_URL` | _(unset)_ | Routable URL advertised on the card (reverse proxies). |
  | `A2A_TRUSTED_PEERS` | _(unset)_ | Allow-list of authenticated identities. Required for a non-loopback bind (with a token set) unless `A2A_ALLOW_ALL_USERS=true`; otherwise dispatch is refused. |
  | `A2A_ALLOW_ALL_USERS` | `false` | Allow any authed peer (dev only). |
@@ -30,7 +30,7 @@ index 57ef4895f7..1cedcd964b 100644
  | `A2A_REPLY_TIMEOUT` | `300` | Seconds to wait for the agent's reply; the orphan sweep never fails a task before this window (floor 300s) or while a request still waits on it. |
  | `A2A_TRUSTED_SIGNERS` | _(unset)_ | JWKS (inline JSON or a path) of public keys that may sign a peer's Agent Card. When set, a card whose signature does not verify against one of these keys is refused. |
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 65d92ae47c..29599690b6 100644
+index ae1e427913..12730c59dd 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -94,6 +94,11 @@ _METHOD_TABLE = (
@@ -45,7 +45,7 @@ index 65d92ae47c..29599690b6 100644
  # JSON-RPC method -> (adapter handler name, is_v1)
  _METHODS: dict[str, tuple[str, bool]] = {
      m: (handler, i == 0) for handler, *methods in _METHOD_TABLE for i, m in enumerate(methods)
-@@ -360,13 +365,14 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
+@@ -362,13 +367,14 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
          version = (self.headers.get("A2A-Version") or "").strip()
          route = adapter._route_for_request(self.path, params) if isinstance(params, dict) else {}
          handler_name, is_v1 = _METHODS.get(method, ("", False))

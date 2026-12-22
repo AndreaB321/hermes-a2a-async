@@ -1,7 +1,7 @@
-From 315016ec78ef5e3a521feb062293df9acbaff93c Mon Sep 17 00:00:00 2001
+From 61a45b6836351c1f8a1f13946393ddc89be6bd26 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 23:35:04 +0000
-Subject: [PATCH 32/71] feat(a2a): a2a_orchestrate can run async and delivers
+Subject: [PATCH 32/75] feat(a2a): a2a_orchestrate can run async and delivers
  one combined result
 
 a2a_orchestrate takes the same `wait` argument as a2a_call and runs async
@@ -49,7 +49,7 @@ index f5bcd5d5ee..6e2e1fb757 100644
  target); the `SessionSource`-shaped origin is used only when no key was
  captured. The injected text ends with a note that it is a remote agent's
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 1ee3a06399..6012c7b637 100644
+index 42acdc701c..168d912152 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -54,7 +54,18 @@ A peer with `async: true` under `a2a_agents.<peer>`, or a call with
@@ -421,7 +421,7 @@ index 18a260d18a..8130ce9068 100644
 +           "format_result", "group_outcome",
             "list_delivered", "list_records", "new_record", "register_context", "start_follower", "stop_follower", "task_request", "update_record"]
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 4a01594bae..afacd83952 100644
+index b1a24f1d5f..6ad188e3fc 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
 @@ -5,12 +5,14 @@ capabilities}}``. Stdlib urllib; wire format is A2A v1.0 ``SendMessage`` (v0.3 r
@@ -438,8 +438,8 @@ index 4a01594bae..afacd83952 100644
 +import uuid
  from concurrent.futures import ThreadPoolExecutor, as_completed
  from typing import Any, Optional
- 
-@@ -258,22 +260,9 @@ def a2a_call(args: dict, **_: Any) -> str:
+ from urllib.parse import urlsplit
+@@ -285,22 +287,9 @@ def a2a_call(args: dict, **_: Any) -> str:
      if not (peer.get("async") if wait is None else not wait):
          return _call_blocking(agent, peer, message, context_id, files=files)
      from . import follower as _follower
@@ -465,7 +465,7 @@ index 4a01594bae..afacd83952 100644
      try:
          payload, ctx, rpc_url, rpc_id, tenant = _post_send_message(
              agent, peer, message, context_id, configuration={"returnImmediately": True}, files=files)
-@@ -295,6 +284,26 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -322,6 +311,26 @@ def a2a_call(args: dict, **_: Any) -> str:
              f"again for it; carry on with other work.")
  
  
@@ -492,7 +492,7 @@ index 4a01594bae..afacd83952 100644
  _BLOCKING_NO_FOLLOWER = ("ran blocking: no A2A result follower runs for this profile in this process "
                           "(the A2A platform must be connected in this gateway)")
  _BLOCKING_NO_INJECTION = ("ran blocking: async results need plugins.entries.{plugin_id}.allow_gateway_injection: "
-@@ -494,7 +503,8 @@ def a2a_task_get(args: dict, **_: Any) -> str:
+@@ -521,7 +530,8 @@ def a2a_task_get(args: dict, **_: Any) -> str:
      if target["pending"]:
          _follower.update_record(target, state=state)
      if _follower.is_client_terminal(state):
@@ -502,7 +502,7 @@ index 4a01594bae..afacd83952 100644
                  if target["pending"] else "")
          text = _reply_text_from_result(task)
          body = security.frame_peer_reply(target["peer"], target["task_id"], text) if text else "(no text)"
-@@ -547,8 +557,16 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
+@@ -574,8 +584,16 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
          return f"{head}\n{_peer_error(target, reason)}" if reason else f"{head} peer answered state {_short_state(state)}."
      if target["pending"]:
          _follower.update_record(target, state=state)
@@ -521,7 +521,7 @@ index 4a01594bae..afacd83952 100644
  
  
  _ASK_METHOD = "hermes/askTask"  # Hermes extension; a non-Hermes peer answers "method not found"
-@@ -590,15 +608,17 @@ def a2a_task_list(args: dict | None = None, **_: Any) -> str:
+@@ -617,15 +635,17 @@ def a2a_task_list(args: dict | None = None, **_: Any) -> str:
      for rec in recs:
          state = ((rec.get("result") or {}).get("state") if isinstance(rec.get("result"), dict) else "") or rec.get("state") or ""
          note = " (cancelled by you)" if rec.get("caller_cancelled") else ""
@@ -541,7 +541,7 @@ index 4a01594bae..afacd83952 100644
      return "\n".join(lines)
  
  
-@@ -619,7 +639,9 @@ def _call_peer_sync(agent_name: str, peer_entry: dict, message: str, context_id:
+@@ -646,7 +666,9 @@ def _call_peer_sync(agent_name: str, peer_entry: dict, message: str, context_id:
  
  def a2a_orchestrate(args: dict, **_: Any) -> str:
      """Fan-out a task to peers matching a capability. Modes: ``all``, ``first`` (first successful),
@@ -552,7 +552,7 @@ index 4a01594bae..afacd83952 100644
      capability = str(args.get("capability") or "").strip()
      message = str(args.get("message") or args.get("task") or "").strip()
      mode = str(args.get("mode") or "all").strip().lower()
-@@ -631,6 +653,18 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
+@@ -658,6 +680,18 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
          return "Error: 'capability' is required (or use '*' for all peers)."
      if not (matches := _match_peers_by_capability(capability)):
          return f"Error: no configured peers advertise capability '{capability}'."
@@ -571,7 +571,7 @@ index 4a01594bae..afacd83952 100644
      results: list[tuple[str, str]] = []
      with ThreadPoolExecutor(max_workers=min(len(matches), _ORCHESTRATE_MAX_WORKERS)) as pool:
          futures = {pool.submit(_call_peer_sync, name, entry, message, context_id): name for name, entry in matches}
-@@ -642,7 +676,8 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
+@@ -669,7 +703,8 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
                      for f in futures:  # good reply; cancel peers that haven't started
                          f.cancel()
                      break
@@ -581,7 +581,7 @@ index 4a01594bae..afacd83952 100644
                  results.append((name, f"Error: {e}"))
      results.sort(key=lambda r: r[0])  # deterministic output
      successes = [(name, reply) for name, reply in results if not reply.startswith("Error:")]
-@@ -655,6 +690,65 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
+@@ -682,6 +717,65 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
                       + [line for name, reply in results for line in (f"\n--- {name} ---", reply)])
  
  
@@ -647,7 +647,7 @@ index 4a01594bae..afacd83952 100644
  def _str(description: str) -> dict:
      return {"type": "string", "description": description}
  
-@@ -720,11 +814,16 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
+@@ -747,11 +841,16 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
      "a2a_orchestrate": (a2a_orchestrate,
                          "Fan-out a task to multiple peer agents by capability. Peers are matched from config.yaml "
                          "a2a_agents.*.capabilities. Modes: 'all' (return all replies), 'first' (first successful), "

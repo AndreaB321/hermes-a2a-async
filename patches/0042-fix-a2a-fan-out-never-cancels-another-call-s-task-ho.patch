@@ -1,7 +1,7 @@
-From fb7febefddab218866ad22a5a39e1f6560d1cfeb Mon Sep 17 00:00:00 2001
+From 315fa15d139958b81b2005dee92d5446a0bd242e Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 01:49:40 +0000
-Subject: [PATCH 42/71] fix(a2a): fan-out never cancels another call's task;
+Subject: [PATCH 42/75] fix(a2a): fan-out never cancels another call's task;
  hostile task ids cannot break record writes
 
 - mode first answered at once: a member whose task id is still pending for an
@@ -217,10 +217,10 @@ index 199c75e513..76403e3a05 100644
  
  
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index b6386ed436..68f799d4d5 100644
+index 0f8f48ea34..a1f77521ee 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -100,11 +100,13 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
+@@ -128,11 +128,13 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
  
  def _post_send_message(agent_label: str, peer: dict, message: str, context_id: str,
                         configuration: Optional[dict] = None, files: Optional[list[exchange.Outbound]] = None,
@@ -236,7 +236,7 @@ index b6386ed436..68f799d4d5 100644
      ctx = context_id or protocol.new_context_id()
      if files and not protocol.is_file_safe_context_id(ctx):  # often copied from a peer's reply
          raise ValueError(f"Error: unsafe context id for file transfer: {ctx!r} (only ASCII letters, digits, "
-@@ -143,23 +145,43 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+@@ -171,23 +173,43 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
          _audit_outcome(agent_label, rpc_body["id"], mode, ctx, error=str(e))
          exchange.remove_staged(staged, ctx)
          raise
@@ -286,7 +286,7 @@ index b6386ed436..68f799d4d5 100644
  
  
  def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
-@@ -279,35 +301,49 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -306,35 +328,49 @@ def a2a_call(args: dict, **_: Any) -> str:
      wait = _as_bool(args.get("wait"))
      if not (peer.get("async") if wait is None else not wait):
          return _call_blocking(agent, peer, message, context_id, files=files)
@@ -348,7 +348,7 @@ index b6386ed436..68f799d4d5 100644
  
  
  def _async_route(adding: int, chained: bool = False) -> tuple[Any, dict, str]:
-@@ -729,7 +765,8 @@ def _send_async(name: str, entry: dict, message: str, context_id: str) -> tuple[
+@@ -756,7 +792,8 @@ def _send_async(name: str, entry: dict, message: str, context_id: str) -> tuple[
      error text)."""
      try:
          peer = _peer_from_entry(entry, tenant=str(entry.get("tenant") or ""))
@@ -358,7 +358,7 @@ index b6386ed436..68f799d4d5 100644
      except Exception as e:  # one refusing peer must not abort the others
          logger.debug("A2A: fan-out send to %s failed", name, exc_info=True)
          return name, _call_error(name, e)
-@@ -740,20 +777,36 @@ def _orchestrate_async(fol: Any, caller: dict, group: dict, message: str, contex
+@@ -767,20 +804,36 @@ def _orchestrate_async(fol: Any, caller: dict, group: dict, message: str, contex
      """Send to every matched peer at once; the pending members go to the follower as one group whose
      combined result is injected later. A peer that errs or answers at once is an inline member. When
      the inline members already complete the group (mode first: one answered successfully), the
@@ -399,7 +399,7 @@ index b6386ed436..68f799d4d5 100644
          logger.warning("A2A: could not write the pending records of fan-out group %s", group["id"], exc_info=True)
          kept = {m["peer"] for m in group["members"] if m.get("task_id")}
          for rec in records:
-@@ -794,6 +847,11 @@ def _fanout_members(sent: list[tuple[str, Any]], matches: list[tuple[str, dict]]
+@@ -821,6 +874,11 @@ def _fanout_members(sent: list[tuple[str, Any]], matches: list[tuple[str, dict]]
                              "result": {"state": state, "text": reply, "at": 0}})
              lines[name] = f"  - {name}: answered at once ({_follower.short_state(state)})"
              continue
@@ -411,7 +411,7 @@ index b6386ed436..68f799d4d5 100644
          reply_ctx = str(payload.get("contextId") or ctx)
          records.append(_follower.new_record(peer=name, rpc_url=rpc_url, task_id=task_id, context_id=reply_ctx,
                                              tenant=tenant, caller=caller, state=state, peer_url=urls[name]))
-@@ -824,6 +882,10 @@ def _fanout_inline(fol: Any, group: dict, cancel: list[dict]) -> str:
+@@ -851,6 +909,10 @@ def _fanout_inline(fol: Any, group: dict, cancel: list[dict]) -> str:
      tail = ("(A peer answered at once in mode first; the peers still working on it were sent CancelTask, so no "
              "async result will follow.)" if cancel else "(No peer is still working on it, so no async result "
                                                            "will follow.)")

@@ -162,3 +162,22 @@ def test_a_million_brackets_are_framed_in_linear_time(opener):
     started = time.monotonic()
     security.frame_peer_reply("peer", "t1", opener * 1_000_000)
     assert time.monotonic() - started < 2.0
+
+
+def test_references_in_a_peer_reply_stay_literal():
+    """An injected result is the text of a turn, where the gateway would attach the file named."""
+    from agent.context_references import parse_context_references
+    framed = security.frame_peer_reply("peer", "task-1", "see @file:notes.txt and @folder:.")
+    assert "notes.txt" in framed and not parse_context_references(framed)
+
+
+@pytest.mark.parametrize("ref", ["@file:notes.txt", "@folder:.", "@diff", "@url:http://192.0.2.1/x"])
+def test_references_in_a_peer_chosen_id_never_reach_a_turn(ref):
+    from agent.context_references import parse_context_references
+    rec = {"peer": "p", "rpc_url": "http://p/", "task_id": ref, "context_id": ref,
+           "result": {"state": protocol.STATE_INPUT_REQUIRED, "text": "which one?"}}
+    done = {**rec, "result": {"state": protocol.STATE_COMPLETED, "text": "done"}}
+    waiting = {k: v for k, v in rec.items() if k != "result"}
+    group = {"id": "g1", "mode": "first", "capability": "x"}
+    for text in (follower.format_result(rec), follower.format_group(group, [done, waiting])):
+        assert not parse_context_references(text)

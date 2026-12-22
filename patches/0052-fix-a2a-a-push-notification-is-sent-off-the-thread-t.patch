@@ -1,7 +1,7 @@
-From af1a131d89c186a916117bd2147638d3e2caba2a Mon Sep 17 00:00:00 2001
+From c05c3c88ae9ff9a1c5f3b52a8c93fe35de365f68 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:21:51 +0000
-Subject: [PATCH 52/71] fix(a2a): a push notification is sent off the thread
+Subject: [PATCH 52/75] fix(a2a): a push notification is sent off the thread
  that writes the caller's reply
 
 A slow or unreachable callback URL held a blocking SendMessage's reply, or a
@@ -17,10 +17,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 tests/plugins/test_a2a_push_outcome.py
 
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index dd047a28fa..9469919e63 100644
+index f99ceccc7f..76aa6f4884 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -1167,7 +1167,16 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1186,7 +1186,16 @@ class A2AAdapter(BasePlatformAdapter):
          else:
              m.tasks_failed += 1
          self.tasks.complete(task_id, state, reply, files=files)
@@ -38,7 +38,7 @@ index dd047a28fa..9469919e63 100644
          return reply, files
  
      def _finalize_task(self, pending: dict, state: str, reply: str) -> tuple[str, str]:
-@@ -1520,13 +1529,15 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1539,13 +1548,15 @@ class A2AAdapter(BasePlatformAdapter):
  
      def _send_push_notification(self, task_id: str, context_id: str, reply: str, state: str) -> None:
          """POST a v1.0 StreamResponse payload to the task's registered callback (SSRF-checked URL)."""

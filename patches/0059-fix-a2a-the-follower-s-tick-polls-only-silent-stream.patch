@@ -1,7 +1,7 @@
-From f0ba45261a055c2dc58fa3f4bd1524cf57d318e3 Mon Sep 17 00:00:00 2001
+From f0f26a677db3c63ac9c695d4cd1fbbecff21c008 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:28:26 +0000
-Subject: [PATCH 59/71] fix(a2a): the follower's tick polls only silent
+Subject: [PATCH 59/75] fix(a2a): the follower's tick polls only silent
  streams, concurrently, with a 10 s timeout
 
 The tick GetTask'd every pending record one after another with a 30 s HTTP
@@ -36,7 +36,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 tests/plugins/test_a2a_follower_upkeep.py
 
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 5c2c502c95..8ecd99964c 100644
+index 95c5c861fb..589b306e1b 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -131,7 +131,9 @@ name, rpc URL, task and context ids, the caller's session key and origin;

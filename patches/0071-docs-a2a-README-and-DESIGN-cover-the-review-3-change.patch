@@ -1,7 +1,7 @@
-From 70a2a3e9485b5f5dd5969f8de768f21d19c83b8d Mon Sep 17 00:00:00 2001
+From 5b26f152045f91799982576cf89fe955ecd80f3d Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 17:25:59 +0000
-Subject: [PATCH 71/71] docs(a2a): README and DESIGN cover the review-3 changes
+Subject: [PATCH 71/75] docs(a2a): README and DESIGN cover the review-3 changes
 
 DESIGN: listen backlog, blocking fan-out (mode first, the gate, CancelTask off
 the tool's path), push sent off the reply's thread and kept across a resume,
@@ -159,7 +159,7 @@ index 9f010e41ef..f119bfb463 100644
  ├── ask.py           # side question on a running task (hermes/askTask)
  ├── resume.py        # async tasks resumed after a gateway restart
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index db55479a37..fd4d351344 100644
+index 01963a6de3..4ca7f77275 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -40,7 +40,9 @@ The agent gets nine tools:

@@ -148,8 +148,15 @@ no keepalive) for 60 s; these polls run up to 8 at a time, each waiting at most
 10 s. It picks up new records and delivers each result once. A result that
 arrives while the calling session still runs a turn is tried again after
 0.25 s, then at doubling intervals up to 30 s.
-A record is deleted when the gateway accepts the injection; a refused one is
-retried every 30 s and, after 20 refusals, kept as `<task id>.json.failed`.
+A record is deleted when the gateway accepts the injection. The gateway
+refuses a chat it has closed, which it does some minutes after the last client
+left it (`sessions.orphan_end_grace_s`, 300 s by default). A refused result is
+retried every 30 s; after 20 refusals it is held: tried at growing intervals
+(up to 10 minutes) and at once when its chat is opened again. In that chat
+`a2a_task_get` returns it too, and then no message follows (except for a
+fan-out member: the group's combined message still comes). A result refused
+for 7 days is kept as `<task id>.json.failed`, and so is, after 20 refusals,
+the result of a chained call (no person opens that session).
 
 A call still without a result `async_max_age` seconds after it was made
 (`a2a_agents.<peer>.async_max_age`; 86400, i.e. 24 hours, when unset or for a
@@ -324,7 +331,8 @@ tool-progress lines and plugin or system messages never become progress.
   the first caller to send to one claims it, a shared-token caller included.
 - Inbound text — including `/`-prefixed text — is run through
   prompt-injection filters and framed as untrusted peer input; remote peers
-  cannot invoke operator slash commands.
+  cannot invoke operator slash commands, and `@` context references in their
+  text stay literal (nothing from this host is attached for them).
 - Outbound text is scrubbed of credential-shaped strings.
 - **Peer Agent Card signatures** (A2A v1.0 §8.4). A peer's card — its endpoints
   and skills — is attacker-controlled until its signature is checked against a

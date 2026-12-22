@@ -1,7 +1,7 @@
-From 2c4617af729367b8a793f493e7686c8ae608146b Mon Sep 17 00:00:00 2001
+From 0013a34ac9576e427bce4671abdea25a9db8e85b Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:35:37 +0000
-Subject: [PATCH 12/71] fix(a2a): async task waits for the agent's background
+Subject: [PATCH 12/75] fix(a2a): async task waits for the agent's background
  process instead of ending on its interim reply
 
 The terminal tool caps foreground commands, so an agent may move a long command to a background
@@ -54,7 +54,7 @@ index dcc95ac583..64e0c1db14 100644
    `on_interim_message` hook, which fires only for the agent's own mid-turn
    assistant text (`agent/stream_delivery.py::_emit_interim_assistant_message`).
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index de10dcd5c5..26f7f67ae6 100644
+index 321b563333..2236453711 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -70,6 +70,13 @@ longer knows the task, e.g. after a restart). A `canceled` result with no
@@ -87,7 +87,7 @@ index 2e6a44a21a..6351459c4d 100644
  
  
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 33d348ffbe..efeeb582ba 100644
+index 120e99944c..824436ae72 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -53,6 +53,11 @@ _MAX_PROGRESS = 2000  # chars of one progress message (D5)
@@ -123,7 +123,7 @@ index 33d348ffbe..efeeb582ba 100644
  def _reply_timeout() -> float:
      """Seconds to wait for the agent to answer an inbound task."""
      try:
-@@ -412,6 +431,9 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -417,6 +436,9 @@ class A2AAdapter(BasePlatformAdapter):
          self._task_sessions: dict[str, str] = {}
          self._deferred: dict[str, str] = {}
          self._task_files: dict[str, list[str]] = {}
@@ -133,7 +133,7 @@ index 33d348ffbe..efeeb582ba 100644
  
      @property
      def name(self) -> str:
-@@ -480,12 +502,14 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -485,12 +507,14 @@ class A2AAdapter(BasePlatformAdapter):
              self._async_tasks.clear()
              self._async_contexts.clear()
              self._deferred.clear()
@@ -148,7 +148,7 @@ index 33d348ffbe..efeeb582ba 100644
              except Exception:
                  logger.debug("A2A: watchdog error", exc_info=True)
  
-@@ -500,8 +524,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -505,8 +529,8 @@ class A2AAdapter(BasePlatformAdapter):
              protocol.metrics.tasks_failed += 1
          # An async task has no reply window: it is orphaned only once no turn runs for its session
          # (an unknown session key counts as running). Its waiter thread records the failure.
@@ -159,7 +159,7 @@ index 33d348ffbe..efeeb582ba 100644
          for tid, (_ctx, session_key, started) in async_tasks:
              if (time.time() - started > timeout and session_key and not self._session_running(session_key)
                      and self._resolve_task(tid, protocol.STATE_FAILED, "[task orphaned — no turn running for its context]")):
-@@ -515,6 +539,31 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -520,6 +544,31 @@ class A2AAdapter(BasePlatformAdapter):
          """Read-only view of the base adapter's per-session guards: a turn runs or one is queued."""
          return session_key in self._active_sessions or session_key in self._pending_messages
  
@@ -191,7 +191,7 @@ index 33d348ffbe..efeeb582ba 100644
      def _load_served_agents(self, extra: dict) -> dict[str, dict]:
          """Served-agent routing from ``platforms.a2a.extra.agents`` (top-level ``a2a_served_agents``
          fallback for scripts/tests). Root/default always maps to the live gateway session."""
-@@ -684,6 +733,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -689,6 +738,7 @@ class A2AAdapter(BasePlatformAdapter):
              self._task_sessions.pop(task_id, None)
              self._deferred.pop(task_id, None)
              self._task_files.pop(task_id, None)
@@ -199,7 +199,7 @@ index 33d348ffbe..efeeb582ba 100644
              entry = self._pending.pop(task_id, None)
              order = self._pending_order.get(entry[0]) if entry else None
              if order and task_id in order:
-@@ -714,6 +764,33 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -733,6 +783,33 @@ class A2AAdapter(BasePlatformAdapter):
          text = security.redact_outbound(text.strip())[:_MAX_PROGRESS] if task_id else ""
          return bool(text) and self.tasks.set_progress(task_id, text)
  
@@ -233,7 +233,7 @@ index 33d348ffbe..efeeb582ba 100644
      def _progress_emitter(self, handler, task_id: str, context_id: str, req_id: Any):
          return lambda text: self._sse_write(handler, protocol.sse_data(
              protocol.status_update(task_id, context_id, protocol.STATE_WORKING, text), req_id))
-@@ -1256,20 +1333,24 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1275,20 +1352,24 @@ class A2AAdapter(BasePlatformAdapter):
          task named by ``reply_to``: the base adapter anchors a turn's final reply to its event's
          ``message_id`` (the task id), and an inline command reply (``/stop`` acknowledgement, any
          slash-command answer) to the command's own event, so that reply completes no task. A
@@ -263,7 +263,7 @@ index 33d348ffbe..efeeb582ba 100644
              logger.debug("A2A: send() for context %s had no pending waiter", chat_id)
          return SendResult(success=True, message_id=str(int(time.time() * 1000)))
  
-@@ -1285,7 +1366,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1304,7 +1385,7 @@ class A2AAdapter(BasePlatformAdapter):
  
      def _release_deferred(self, task_id: str) -> None:
          if (text := self._deferred.pop(task_id, None)) is not None:
@@ -272,7 +272,7 @@ index 33d348ffbe..efeeb582ba 100644
  
      def _collect_attachment(self, chat_id: str, path: str, reply_to: Optional[str]) -> SendResult:
          """An attachment of the running turn (sent with or after its final text) is a result file
-@@ -1339,17 +1420,25 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1369,17 +1450,25 @@ class A2AAdapter(BasePlatformAdapter):
          cancellations, empty runs, or a reply the gateway already streamed to the user) so the
          HTTP thread returns promptly."""
          task_id = str(getattr(event, "message_id", "") or "")

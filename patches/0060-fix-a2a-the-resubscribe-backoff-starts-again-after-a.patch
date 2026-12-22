@@ -1,7 +1,7 @@
-From 3a94186138653da81cf5e43a005d5c43c48e56fe Mon Sep 17 00:00:00 2001
+From d38b1b39af260c5305493ddd3416164ad3f7de78 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:29:39 +0000
-Subject: [PATCH 60/71] fix(a2a): the resubscribe backoff starts again after a
+Subject: [PATCH 60/75] fix(a2a): the resubscribe backoff starts again after a
  stream that stayed open
 
 The follow thread doubled its backoff after every stream that ended without
@@ -21,7 +21,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 68 insertions(+), 5 deletions(-)
 
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 8ecd99964c..95ca7c855c 100644
+index 589b306e1b..9a59dac037 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -130,7 +130,8 @@ Each async call leaves `<profile home>/a2a_pending/<task id>.json` (peer

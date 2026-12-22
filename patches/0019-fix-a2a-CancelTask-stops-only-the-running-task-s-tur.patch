@@ -1,7 +1,7 @@
-From abadd33c5fd5578e03337e552d93e591f3eee336 Mon Sep 17 00:00:00 2001
+From 50ab6347ade5c050b92998ee3b90e0d2184ba1f2 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:35:27 +0000
-Subject: [PATCH 19/71] fix(a2a): CancelTask stops only the running task's
+Subject: [PATCH 19/75] fix(a2a): CancelTask stops only the running task's
  turn; atomic one-async-task-per-context claim
 
 Every task of a context shares its gateway session, so CancelTask of a blocking task queued behind
@@ -50,7 +50,7 @@ index 64e0c1db14..6c5553ecb7 100644
  - **DID / Ed25519 identity, OAuth2 scopes, x402 micropayments** (#14559
    bindu) — heavy, niche; revisit if there's real demand.
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 292e4d4ebd..342ea8a008 100644
+index 4a33bee19c..6ac0528580 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -102,6 +102,8 @@ _METHODS: dict[str, tuple[str, bool]] = {
@@ -62,7 +62,7 @@ index 292e4d4ebd..342ea8a008 100644
  
  
  def _notifying_processes(session_key: str) -> frozenset[str]:
-@@ -430,6 +432,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -435,6 +437,8 @@ class A2AAdapter(BasePlatformAdapter):
          # context_id -> task_id (one live async task per context; a new message there is refused).
          self._async_tasks: dict[str, tuple[str, str, float]] = {}
          self._async_contexts: dict[str, str] = {}
@@ -71,7 +71,7 @@ index 292e4d4ebd..342ea8a008 100644
          # task_id -> notifying processes its session already ran when it was dispatched (an earlier
          # task's): the task never waits for them.
          self._bg_baseline: dict[str, frozenset[str]] = {}
-@@ -509,6 +513,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -514,6 +518,7 @@ class A2AAdapter(BasePlatformAdapter):
              self._active_tasks.clear()
              self._async_tasks.clear()
              self._async_contexts.clear()
@@ -79,7 +79,7 @@ index 292e4d4ebd..342ea8a008 100644
              self._bg_baseline.clear()
              self._deferred.clear()
              self._deferred_timers.clear()
-@@ -689,6 +694,10 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -694,6 +699,10 @@ class A2AAdapter(BasePlatformAdapter):
              self._active_tasks.add(task_id)
              self._pending[task_id] = (context_id, fut)
              self._pending_order.setdefault(context_id, deque()).append(task_id)
@@ -90,7 +90,7 @@ index 292e4d4ebd..342ea8a008 100644
          return fut
  
      def _activate_task(self, task_id: str) -> None:
-@@ -809,13 +818,35 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -828,13 +837,35 @@ class A2AAdapter(BasePlatformAdapter):
          return lambda text: self._sse_write(handler, protocol.sse_data(
              protocol.status_update(task_id, context_id, protocol.STATE_WORKING, text), req_id))
  
@@ -129,7 +129,7 @@ index 292e4d4ebd..342ea8a008 100644
      def _release_async(self, task_id: str) -> None:
          with self._pending_lock:
              entry = self._async_tasks.pop(task_id, None)
-@@ -874,13 +905,28 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -893,13 +924,28 @@ class A2AAdapter(BasePlatformAdapter):
          # dispatched into the same gateway session and read its history. Without named peers every
          # caller is one owner: nothing new is claimed, but a context a named peer already owns
          # (recorded while peer tokens were configured) stays theirs.
@@ -159,7 +159,7 @@ index 292e4d4ebd..342ea8a008 100644
          # A retry after a timeout must find its accepted work, not queue a second turn.
          input_id = ("a2a-msg:" + hashlib.sha256(f"{context_id}\0{message_id}".encode()).hexdigest()
                      if message_id else None)
-@@ -888,7 +934,6 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -907,7 +953,6 @@ class A2AAdapter(BasePlatformAdapter):
          # one whose id the LRU evicted or a restart forgot.
          retry = input_id is not None and (self._note_forwarded_input(input_id)
                                            or protocol.logged_input(context_id, input_id))
@@ -167,7 +167,7 @@ index 292e4d4ebd..342ea8a008 100644
          # The owner answers a resend from the accepted admission; it is not another turn of the loop.
          turn = 0 if retry else self._turns.track(context_id)
          max_turns = protocol.max_pingpong_turns()
-@@ -1204,10 +1249,16 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1223,10 +1268,16 @@ class A2AAdapter(BasePlatformAdapter):
              return _err(req_id, protocol.ERR_TASK_NOT_CANCELABLE, f"task {task_id} already {rec['state']}")
          with self._pending_lock:  # read first: once the Future resolves, the waiter thread releases it
              session_key = self._task_sessions.get(task_id, "")
@@ -185,7 +185,7 @@ index 292e4d4ebd..342ea8a008 100644
          rec = self.tasks.get(task_id, *self._task_scope(agent, peer)) or rec
          return _ok(req_id, protocol.TaskStore.to_task(rec))
  
-@@ -1373,6 +1424,22 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1392,6 +1443,22 @@ class A2AAdapter(BasePlatformAdapter):
              logger.debug("A2A: send() for context %s had no pending waiter", chat_id)
          return SendResult(success=True, message_id=str(int(time.time() * 1000)))
  

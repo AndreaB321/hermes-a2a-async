@@ -85,6 +85,8 @@ Columns:
   chain line of the task that failed or canceled it.
 
 States (plugin names where a line or record gives them, derived otherwise), first match:
+  undelivered    the peer finished, but the gateway refused the result because the caller's chat
+                 was closed: held until that chat is opened again, or set aside (*.json.failed).
   completed, failed, canceled, rejected, input-required, ...
                  the final state on the peer's reply line.
   rejected       the peer refused the message before a task ran (its reason is the error).
@@ -92,7 +94,6 @@ States (plugin names where a line or record gives them, derived otherwise), firs
   open           the caller's a2a_pending/ record exists, the result is not delivered yet.
   completed, failed, canceled, rejected, input-required, lost, unknown, ...
                  the state stored in a delivered record (*.delivered.json).
-  undelivered    a record set aside after its result was refused for injection (*.json.failed).
   failed         the caller's outcome line is an error (the error text is shown).
   refused        the caller's outcome line refused the reply's task id (the reason is shown).
   working, completed, ...  the peer's state as the caller's outcome line returned it.
@@ -172,7 +173,7 @@ class Request:
 
 @dataclass(eq=False)
 class Record:
-    """A caller's async record: pending, delivered or set aside (undelivered)."""
+    """A caller's async record: pending, delivered, or undelivered (its result is held or set aside)."""
     home: str
     kind: str
     peer: str
@@ -449,6 +450,8 @@ def read_records(home: str, path: Path, data: Data) -> None:
             data.skipped["bad record"] += 1
             continue
         result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+        if kind == "pending" and result and rec.get("refused_since"):  # held until its chat is opened again
+            kind = "undelivered"
         text = result.get("text")
         data.records.append(Record(home, kind, rec.get("peer", ""), rec["task_id"], str(rec.get("context_id") or ""),
                                    created, result_state=result.get("state") or "",
@@ -566,6 +569,8 @@ def _state(req: Optional[Request], s: Optional[Served], rec: Optional[Record],
     """(state, the text shown as error when the state is not ok, the end time it gives or None)."""
     out = req.outcome if req else None
     replied = s is not None and s.reply_ts is not None
+    if rec is not None and rec.kind == "undelivered":  # whatever the peer's reply line says, the caller lacks it
+        return "undelivered", (s.reply if replied else "") or rec.result_text, s.reply_ts if replied else None
     if replied and s.reply_state:
         return short_state(s.reply_state), s.reply, s.reply_ts
     if s is not None and s.rejected:
@@ -576,8 +581,6 @@ def _state(req: Optional[Request], s: Optional[Served], rec: Optional[Record],
     if rec is not None:
         if rec.kind == "pending":
             return "open", old_error, None
-        if rec.kind == "undelivered":
-            return "undelivered", old_error, None
         return short_state(rec.result_state), old_error, None
     if out is not None and out.state:
         if out.state in ("error", "refused"):

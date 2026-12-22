@@ -1,7 +1,7 @@
-From bafc2a642051864ed90015be8c50b66496f9b719 Mon Sep 17 00:00:00 2001
+From c97b7a575461c2e80946310038625a6c85cb4ac4 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 00:47:44 +0000
-Subject: [PATCH 37/71] fix(a2a): cancel stops processes off the request thread
+Subject: [PATCH 37/75] fix(a2a): cancel stops processes off the request thread
  and covers queued tasks
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -12,7 +12,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 155 insertions(+), 13 deletions(-)
 
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 96e84e849c..d2cd06f38a 100644
+index 7e4428bee7..04e8b3c722 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -95,8 +95,10 @@ session slot freed), then the cancel of the session's handler task. Cancelling
@@ -29,10 +29,10 @@ index 96e84e849c..d2cd06f38a 100644
  Delivery injects the message into the caller's session, which the plugin may
  do only with this grant in the calling profile's `config.yaml` (the gateway
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index bdbf6909e7..966e25d861 100644
+index a3cbec563c..fa5d4d0fda 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -768,6 +768,9 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -773,6 +773,9 @@ class A2AAdapter(BasePlatformAdapter):
              order = self._pending_order.get(entry[0]) if entry else None
              if order and task_id in order:
                  order.remove(task_id)
@@ -42,7 +42,7 @@ index bdbf6909e7..966e25d861 100644
              if entry is not None and order is not None and not order:
                  self._pending_order.pop(entry[0], None)
  
-@@ -1305,7 +1308,10 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1324,7 +1327,10 @@ class A2AAdapter(BasePlatformAdapter):
              session_key = self._task_sessions.get(task_id, "")
              queued_behind = self._turn_tasks_locked(rec["context_id"], task_id)
              # Only the running task's processes are its own: a queued task's would be the running turn's.
@@ -53,7 +53,7 @@ index bdbf6909e7..966e25d861 100644
          self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
          self._turns.reset(rec["context_id"])
          self._resolve_task(task_id, protocol.STATE_CANCELED, "")
-@@ -1315,8 +1321,9 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1334,8 +1340,9 @@ class A2AAdapter(BasePlatformAdapter):
              for other in queued_behind:
                  self._resolve_task(other, protocol.STATE_FAILED, _QUEUED_BEHIND_CANCELLED_TEXT.format(task_id))
              self._stop_turn(task_id, rec["context_id"], session_key, peer)
@@ -65,7 +65,7 @@ index bdbf6909e7..966e25d861 100644
          rec = self.tasks.get(task_id, *self._task_scope(agent, peer)) or rec
          return _ok(req_id, protocol.TaskStore.to_task(rec))
  
-@@ -1390,14 +1397,11 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1409,14 +1416,11 @@ class A2AAdapter(BasePlatformAdapter):
          return True
  
      @staticmethod

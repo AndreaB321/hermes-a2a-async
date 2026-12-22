@@ -1,7 +1,7 @@
-From e4805c504a789c443bb2262fb99919a6a25054b6 Mon Sep 17 00:00:00 2001
+From 86a7b3483f6440fc43c04df76d0b9f25e3e44348 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 00:44:20 +0000
-Subject: [PATCH 36/71] fix(a2a): audit lines survive hostile values and are
+Subject: [PATCH 36/75] fix(a2a): audit lines survive hostile values and are
  written once per call on every path
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -12,10 +12,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 127 insertions(+), 15 deletions(-)
 
 diff --git a/plugins/platforms/a2a/security.py b/plugins/platforms/a2a/security.py
-index 6e880ba475..ea0c5f0ba3 100644
+index d7e11ebd42..255b5d0da8 100644
 --- a/plugins/platforms/a2a/security.py
 +++ b/plugins/platforms/a2a/security.py
-@@ -375,12 +375,15 @@ _AUDIT_EXTRA = ("message_id", "mode", "state", "context_id", "agent", "rpc_id",
+@@ -377,12 +377,15 @@ _AUDIT_EXTRA = ("message_id", "mode", "state", "context_id", "agent", "rpc_id",
  
  def audit(direction: str, peer: str, task_id: str, summary: str, **extra: Any) -> None:
      """Append an audit record (direction: inbound | outbound | push). Never raises.
@@ -35,10 +35,10 @@ index 6e880ba475..ea0c5f0ba3 100644
      except Exception:
          logger.debug("A2A: audit write failed", exc_info=True)
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index e5afa7380c..09a0060bc4 100644
+index 83ff29f631..5946d29909 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -132,17 +132,17 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+@@ -160,17 +160,17 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
      mode = "async" if (configuration or {}).get("returnImmediately") else "blocking"
      security.audit("outbound", agent_label, rpc_body["id"], safe_message, message_id=rpc_params["message"].get("messageId"),
                     mode=mode, context_id=ctx, event="request")
@@ -61,7 +61,7 @@ index e5afa7380c..09a0060bc4 100644
      _audit_outcome(agent_label, rpc_body["id"], mode, ctx, payload=payload)
      if staged and isinstance(payload, dict) and (payload.get("status") or {}).get("state") == protocol.STATE_REJECTED:
          exchange.remove_staged(staged, ctx)  # busy context, anti-loop...: the peer took no file
-@@ -150,11 +150,16 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+@@ -178,11 +178,16 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
  
  
  def _audit_outcome(agent_label: str, rpc_id: str, mode: str, ctx: str, payload: Any = None, error: str = "") -> None:
@@ -82,7 +82,7 @@ index e5afa7380c..09a0060bc4 100644
  
  
  def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
-@@ -690,7 +695,8 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
+@@ -717,7 +722,8 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
                            matches: list[tuple[str, dict]]) -> str:
      results: list[tuple[str, str]] = []
      with ThreadPoolExecutor(max_workers=min(len(matches), _ORCHESTRATE_MAX_WORKERS)) as pool:

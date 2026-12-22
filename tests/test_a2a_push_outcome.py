@@ -3,8 +3,8 @@ writes the caller's reply, so a slow callback never holds that reply; it is stil
 recorded async task keeps its push config across a gateway restart (inline, or created later), so
 its resumed turn's outcome is pushed. When CancelTask races the agent's final reply, whichever reaches
 the task store first is the outcome the caller, GetTask, the push and the audit line all report. A
-reply asking for input (input-required) does not end the task: CancelTask, the orphan sweep and a
-later outcome can still end it."""
+reply asking for input (input-required) does not end the task: CancelTask and a later outcome can
+still end it, and the orphan sweep leaves it alone."""
 
 from __future__ import annotations
 
@@ -312,7 +312,8 @@ def test_a_task_waiting_for_input_is_completed_by_a_later_outcome(monkeypatch):
     assert protocol.extract_text(got["artifacts"][0]) == "THE ANSWER"
 
 
-def test_a_task_waiting_for_input_is_failed_by_the_orphan_sweep(monkeypatch):
+def test_a_task_waiting_for_input_keeps_its_question_through_the_orphan_sweep(monkeypatch):
+    """The agent has replied (with a question): a caller that asks for the task later still reads it."""
     monkeypatch.setattr(adapter_mod, "_orphan_timeout", lambda: -1.0)  # every task no request owns is stale
     adapter, url, seen = _adapter(monkeypatch, reply=None)
 
@@ -321,4 +322,22 @@ def test_a_task_waiting_for_input_is_failed_by_the_orphan_sweep(monkeypatch):
         adapter._fail_orphans_once()  # the watchdog's own sweep may have run first: the state says
         return _rpc(url, "GetTask", {"id": asked["id"]})["result"]
 
-    assert _live(adapter, flow)["status"]["state"] == protocol.STATE_FAILED
+    got = _live(adapter, flow)
+    assert got["status"]["state"] == protocol.STATE_INPUT_REQUIRED
+    assert "[task orphaned" not in json.dumps(got) and "which one?" in json.dumps(got)
+
+
+def test_a_question_reaches_a_stream_opened_after_it_was_asked():
+    store = protocol.TaskStore()
+    store.create("t1", "c1", "p")
+    store.complete("t1", protocol.STATE_INPUT_REQUIRED, "which one?")
+    assert store.watch("t1").result(timeout=0) == (protocol.STATE_INPUT_REQUIRED, "which one?")
+
+
+def test_questions_are_trimmed_with_the_finished_tasks(monkeypatch):
+    monkeypatch.setattr(protocol.TaskStore, "_MAX_TERMINAL", 2)
+    store = protocol.TaskStore()
+    for i in range(4):
+        store.create(f"t{i}", "c", "p")
+        store.complete(f"t{i}", protocol.STATE_INPUT_REQUIRED, "which one?")
+    assert [tid for tid in ("t0", "t1", "t2", "t3") if store.get(tid)] == ["t2", "t3"]

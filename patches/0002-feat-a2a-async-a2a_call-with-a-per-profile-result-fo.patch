@@ -1,7 +1,7 @@
-From b54ded7627f503fd1c4d82cb1a86087cb8a12f51 Mon Sep 17 00:00:00 2001
+From 00ba01b447a2d2f9e9941f84574948b0d5f5ae41 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:08:40 +0000
-Subject: [PATCH 02/71] feat(a2a): async a2a_call with a per-profile result
+Subject: [PATCH 02/75] feat(a2a): async a2a_call with a per-profile result
  follower (async stage 2, client)
 
 a2a_call takes `wait` (bool) and peers take `a2a_agents.<peer>.async`
@@ -33,9 +33,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  plugins/platforms/a2a/__init__.py      |   5 +
  plugins/platforms/a2a/adapter.py       |   6 +-
  plugins/platforms/a2a/follower.py      | 436 +++++++++++++++++++++++++
- plugins/platforms/a2a/tools.py         | 102 +++++-
+ plugins/platforms/a2a/tools.py         |  99 +++++-
  tests/plugins/test_a2a_async_client.py | 362 ++++++++++++++++++++
- 7 files changed, 969 insertions(+), 17 deletions(-)
+ 7 files changed, 967 insertions(+), 16 deletions(-)
  create mode 100644 plugins/platforms/a2a/follower.py
  create mode 100644 tests/plugins/test_a2a_async_client.py
 
@@ -82,7 +82,7 @@ index 0f87a0d5b8..d32a8ec607 100644
  A2A conversations are written to `~/.hermes/a2a_conversations/<context>.jsonl`,
  outside the context-compaction pipeline — compaction and restarts can't lose
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 524dd6f963..0e36736649 100644
+index 8f340ddd02..2a4e11b106 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -27,6 +27,7 @@ a2a_agents:
@@ -172,7 +172,7 @@ index 35277babb5..2142d13c1b 100644
          from .tools import register_tools
          register_tools(ctx)
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 25ff9cb7dc..2f6d5d5ac8 100644
+index c6d8ec26e2..b882c83750 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -28,7 +28,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
@@ -184,7 +184,7 @@ index 25ff9cb7dc..2f6d5d5ac8 100644
  
  logger = logging.getLogger(__name__)
  
-@@ -321,6 +321,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -323,6 +323,7 @@ class A2AAdapter(BasePlatformAdapter):
          self._watchdog_thread: Optional[threading.Thread] = None
          self._loop: Optional[asyncio.AbstractEventLoop] = None
          self._watchdog_stop = threading.Event()
@@ -192,7 +192,7 @@ index 25ff9cb7dc..2f6d5d5ac8 100644
          # Per-adapter protocol state (not module-global).
          self.tasks, self._turns, self._rate_limiter = protocol.TaskStore(), protocol.TurnTracker(), protocol.RateLimiter()
          # Pending reply futures: task_id -> (context_id, Future). _pending_order keeps per-context
-@@ -381,11 +382,14 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -386,11 +387,14 @@ class A2AAdapter(BasePlatformAdapter):
              logger.error("A2A: exposed on non-loopback bind %s with no A2A_TRUSTED_PEERS; every dispatch will be refused (403). "
                           "Set A2A_TRUSTED_PEERS, or A2A_ALLOW_ALL_USERS=true for a trusted network.", self.host)
          self._wire_plugin_handlers(None)  # plugin-registered native handlers
@@ -650,21 +650,21 @@ index 0000000000..e36dcb58e9
 +__all__ = ["ResultFollower", "capture_caller", "current_follower", "format_result", "new_record",
 +           "register_context", "start_follower", "stop_follower"]
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index e4adb14e1f..9a84350f1d 100644
+index 8bb30fab2f..7735efb3d6 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -43,7 +43,8 @@ def _resolve_peer(agent: str) -> Optional[dict]:
+@@ -44,7 +44,8 @@ def _resolve_peer(agent: str) -> Optional[dict]:
      if agent.startswith(("http://", "https://")):
          return {"url": agent, "auth": {}, "timeout": _DEFAULT_TIMEOUT, "capabilities": []}
      entry = _configured_peers().get(agent)
--    return _peer_from_entry(entry, capabilities=entry.get("capabilities", []) or [], tenant=entry.get("tenant", "")) if entry else None
-+    return _peer_from_entry(entry, capabilities=entry.get("capabilities", []) or [], tenant=entry.get("tenant", ""),
+-    return _peer_from_entry(entry, capabilities=entry.get("capabilities", []) or []) if entry else None
++    return _peer_from_entry(entry, capabilities=entry.get("capabilities", []) or [],
 +                            **{"async": entry.get("async") is True}) if entry else None
  
  
  def _auth_header(auth: dict) -> dict:
-@@ -93,9 +94,10 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
-     return base_url.rstrip("/")
+@@ -121,9 +122,10 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
+     return _rpc_endpoint(base_url, card)[0]
  
  
 -def _send_task(agent_label: str, peer: dict, message: str, context_id: str) -> tuple[str, str, str]:
@@ -677,8 +677,8 @@ index e4adb14e1f..9a84350f1d 100644
      base_url = peer.get("url", "")
      headers = _auth_header(peer.get("auth", {}) or {})
      timeout = int(peer.get("timeout", _DEFAULT_TIMEOUT))
-@@ -117,19 +119,32 @@ def _send_task(agent_label: str, peer: dict, message: str, context_id: str) -> t
-     tenant = str(iface["tenant"]) if iface and iface.get("tenant") else str(peer.get("tenant") or "")
+@@ -145,19 +147,31 @@ def _send_task(agent_label: str, peer: dict, message: str, context_id: str) -> t
+     tenant = card_tenant or str(peer.get("tenant") or "")
      if tenant:
          rpc_body["params"]["tenant"] = tenant
 +    if configuration:
@@ -686,9 +686,7 @@ index e4adb14e1f..9a84350f1d 100644
      security.audit("outbound", agent_label, rpc_body["id"], safe_message)
      protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
      protocol.metrics.outbound_total += 1
--    resp = _http_post_json(_rpc_url(base_url, card), rpc_body, headers, timeout)
-+    rpc_url = _rpc_url(base_url, card)
-+    resp = _http_post_json(rpc_url, rpc_body, headers, timeout)
+     resp = _http_post_json(rpc_url, rpc_body, headers, timeout)
      if "error" in resp:
          raise ValueError(f"Peer '{agent_label}' returned an error: {resp['error'].get('message', resp['error'])}")
 -    payload = protocol.unwrap_send_message_response(resp.get("result", {}))
@@ -713,7 +711,7 @@ index e4adb14e1f..9a84350f1d 100644
      protocol.metrics.inbound_total += 1
      return reply, reply_ctx, state
  
-@@ -189,20 +204,74 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -217,20 +231,74 @@ def a2a_call(args: dict, **_: Any) -> str:
      peer = _resolve_peer(agent)
      if not peer or not peer.get("url"):
          return f"Error: unknown agent '{agent}'. Configure it under 'a2a_agents' in config.yaml or pass a full http(s):// URL."
@@ -793,7 +791,7 @@ index e4adb14e1f..9a84350f1d 100644
  
  
  def a2a_list(args: dict | None = None, **_: Any) -> str:
-@@ -311,10 +380,15 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
+@@ -339,10 +407,15 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
      "a2a_call": (a2a_call,
                   "Send a natural-language task to a remote A2A agent and return its reply. The agent is a peer "
                   "(any A2A-compliant framework), not a sub-agent you control. Pass 'context_id' from a previous "

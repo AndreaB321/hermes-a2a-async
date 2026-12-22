@@ -9,6 +9,7 @@ import contextvars
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -599,22 +600,28 @@ def test_member_whose_record_file_is_gone_counts_as_lost(monkeypatch, peers):
     assert "REPLY OF A" in text
 
 
-def test_group_refused_max_attempts_times_is_set_aside(monkeypatch, peers):
+def test_group_refused_max_attempts_times_is_held_then_set_aside(monkeypatch, peers):
     a, b = peers("a", "b")
     _config(monkeypatch, [a, b])
     ctx = FakeCtx(results=[False] * 5)
-    fol = _start(ctx, poll_interval=3600, max_attempts=2)
+    now = [time.time()]
+    fol = _start(ctx, poll_interval=3600, max_attempts=2, clock=lambda: now[0])
     _orch({})
     a.state = protocol.STATE_COMPLETED
     wait_until(lambda: _result_kept(a), what="member a's result kept in its record file")
     b.state = protocol.STATE_COMPLETED
     wait_until(lambda: ctx.calls, what="the first (refused) combined injection")
     fol.tick()
-    assert len(ctx.calls) == 2 and not _files()
-    failed = _files(".failed")
-    assert len(failed) == 2 and all(r["attempts"] == 2 for r in failed)
+    assert len(ctx.calls) == 2 and len(_files()) == 2
+    fol.tick()  # held: not tried again before its wait is over
+    assert len(ctx.calls) == 2 and not _files(".failed")
+    now[0] += follower.HELD_KEPT
     fol.tick()
-    assert len(ctx.calls) == 2
+    assert len(ctx.calls) == 3 and not _files()
+    failed = _files(".failed")
+    assert len(failed) == 2 and all(r["attempts"] == 3 for r in failed)
+    fol.tick()
+    assert len(ctx.calls) == 3
 
 
 def test_task_get_of_a_finished_member_names_its_group(monkeypatch, peers):

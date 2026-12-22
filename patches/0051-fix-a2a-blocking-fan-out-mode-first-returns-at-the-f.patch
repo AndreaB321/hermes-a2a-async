@@ -1,7 +1,7 @@
-From 9d4c3e7b0e523d0042eef28fb4d4e5bbd03f7d62 Mon Sep 17 00:00:00 2001
+From 53e12f9425e0072571399452221d30131f98316d Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:18:14 +0000
-Subject: [PATCH 51/71] fix(a2a): blocking fan-out mode first returns at the
+Subject: [PATCH 51/75] fix(a2a): blocking fan-out mode first returns at the
  first success; group CancelTasks go out at once; blocking fan-out sends the
  tenant
 
@@ -64,7 +64,7 @@ index d527d6be58..e2650cda21 100644
          """Best-effort CancelTask of a member no longer awaited."""
          from . import tools
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 68f799d4d5..8dbfdd86a7 100644
+index a1f77521ee..168edbb2fc 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
 @@ -10,6 +10,7 @@ import http.client
@@ -75,7 +75,7 @@ index 68f799d4d5..8dbfdd86a7 100644
  import urllib.error
  import urllib.request
  import uuid
-@@ -697,15 +698,59 @@ def _match_peers_by_capability(capability: str) -> list[tuple[str, dict]]:
+@@ -724,15 +725,59 @@ def _match_peers_by_capability(capability: str) -> list[tuple[str, dict]]:
              if capability in (entry.get("capabilities", []) or []) or capability == "*"]
  
  
@@ -138,7 +138,7 @@ index 68f799d4d5..8dbfdd86a7 100644
  def a2a_orchestrate(args: dict, **_: Any) -> str:
      """Fan-out a task to peers matching a capability. Modes: ``all``, ``first`` (first successful),
      ``best`` (longest successful — coarse; use ``all`` to judge yourself). Async (``wait`` false, or
-@@ -734,21 +779,27 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
+@@ -761,21 +806,27 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
  
  def _orchestrate_blocking(capability: str, message: str, mode: str, context_id: str,
                            matches: list[tuple[str, dict]]) -> str:
@@ -170,7 +170,7 @@ index 68f799d4d5..8dbfdd86a7 100644
      results.sort(key=lambda r: r[0])  # deterministic output
      successes = [(name, reply) for name, reply in results if not reply.startswith("Error:")]
      if mode in ("best", "first"):
-@@ -809,9 +860,7 @@ def _start_fanout(fol: Any, caller: dict, group: dict, matches: list[tuple[str,
+@@ -836,9 +887,7 @@ def _start_fanout(fol: Any, caller: dict, group: dict, matches: list[tuple[str,
      except (OSError, ValueError) as e:
          logger.warning("A2A: could not write the pending records of fan-out group %s", group["id"], exc_info=True)
          kept = {m["peer"] for m in group["members"] if m.get("task_id")}
@@ -181,7 +181,7 @@ index 68f799d4d5..8dbfdd86a7 100644
          return "\n".join([f"Error: fan-out '{group['capability']}' was not started: its pending records could not "
                            f"be written ({e}). Every peer that accepted the task was sent CancelTask; no result will "
                            f"arrive.", *_fanout_lines(group, lines)])
-@@ -877,8 +926,7 @@ def _fanout_inline(fol: Any, group: dict, cancel: list[dict]) -> str:
+@@ -904,8 +953,7 @@ def _fanout_inline(fol: Any, group: dict, cancel: list[dict]) -> str:
      """The combined result of a fan-out complete at send time; the members in ``cancel`` (still working
      in mode first) are sent CancelTask and no group is followed."""
      from . import follower as _follower

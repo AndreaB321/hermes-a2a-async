@@ -1,7 +1,7 @@
-From 0b0ca0499b3513ab4ee8c4afab6e6b2cbb72d934 Mon Sep 17 00:00:00 2001
+From a2a8a4d32d4fadf9ecff281a8405af367bd945ca Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 01:48:36 +0000
-Subject: [PATCH 41/71] fix(a2a): suspended tasks survive the orphan sweep; a
+Subject: [PATCH 41/75] fix(a2a): suspended tasks survive the orphan sweep; a
  record that cannot be removed is never resumed
 
 - The orphan sweep skips tasks the gateway stop suspended; a task still
@@ -75,10 +75,10 @@ index 8c9b568adc..474cf1ab4b 100644
    and records are opened with `O_NOFOLLOW`. A malformed record, unsafe ids or a context that
    already has a live task -> renamed `*.bad`. Records and `*.bad` files older
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 62b4f12018..95e93b434d 100644
+index 4c69889504..ea5d466d29 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -436,6 +436,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -441,6 +441,7 @@ class A2AAdapter(BasePlatformAdapter):
          self._async_contexts: dict[str, str] = {}
          # context_id -> async task the stop suspended (resume.py) until disconnect: its chained results wait.
          self._suspended: dict[str, str] = {}
@@ -86,7 +86,7 @@ index 62b4f12018..95e93b434d 100644
          # context_id -> blocking tasks past the busy check and not yet pending (``_context_busy``).
          self._admitting: dict[str, set[str]] = {}
          # task_id -> background processes its session already ran when it was dispatched (an earlier
-@@ -523,6 +524,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -528,6 +529,7 @@ class A2AAdapter(BasePlatformAdapter):
                                              else (protocol.STATE_FAILED, "[agent shutting down]")))
              self._pending.clear()
              self._suspended.clear()
@@ -94,7 +94,7 @@ index 62b4f12018..95e93b434d 100644
              self._pending_order.clear()
              self._active_tasks.clear()
              self._async_tasks.clear()
-@@ -544,9 +546,10 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -549,9 +551,10 @@ class A2AAdapter(BasePlatformAdapter):
                  logger.debug("A2A: watchdog error", exc_info=True)
  
      def _fail_orphans_once(self) -> list[str]:
@@ -107,7 +107,7 @@ index 62b4f12018..95e93b434d 100644
          timeout = _orphan_timeout()
          failed = self.tasks.fail_orphans(timeout, exclude=active_tasks)
          for tid in failed:
-@@ -902,8 +905,10 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -921,8 +924,10 @@ class A2AAdapter(BasePlatformAdapter):
              state, reply = self._await_future(pending["future"], float("inf"), lambda: None,
                                                (protocol.STATE_FAILED, "[agent did not reply in time]"))
              if state == resume.SUSPENDED:  # before the release: its chained results wait (chain.delivery_gate)
@@ -120,7 +120,7 @@ index 62b4f12018..95e93b434d 100644
                  self._pop_pending(task_id)
              else:
                  self._finalize_task(pending, state, reply)
-@@ -914,12 +919,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -933,12 +938,8 @@ class A2AAdapter(BasePlatformAdapter):
                  resume.discard(self, task_id)  # ended, even if recording it raised: nothing to resume
  
      def _task_terminal(self, task_id: str) -> None:
@@ -135,7 +135,7 @@ index 62b4f12018..95e93b434d 100644
  
      def _scope_for_agent(self, agent: Optional[dict]) -> tuple[str, str]:
          row = agent or self._agents[""]
-@@ -1348,7 +1349,10 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1367,7 +1368,10 @@ class A2AAdapter(BasePlatformAdapter):
              self._stop_turn(task_id, rec["context_id"], session_key, peer)
          if owned:  # off this request thread (a process ignoring SIGTERM takes seconds), in this profile's
              scope = self._scope_ctx.copy()  # scope: the registry checkpoints to the profile's home
@@ -147,7 +147,7 @@ index 62b4f12018..95e93b434d 100644
          rec = self.tasks.get(task_id, *self._task_scope(agent, peer)) or rec
          return _ok(req_id, protocol.TaskStore.to_task(rec))
  
-@@ -1427,10 +1431,10 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1446,10 +1450,10 @@ class A2AAdapter(BasePlatformAdapter):
          not running when its turn started, listed by the cancel). The registry's own kill, as ``/stop``
          reaches a chat's processes, with the output consumed so a stopped process's exit notice starts
          no turn. Best effort per process; how many stopped."""

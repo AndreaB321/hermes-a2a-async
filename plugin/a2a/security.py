@@ -18,6 +18,7 @@ import unicodedata
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Optional
+from agent.context_references import inert_references
 from agent.proxy_bypass import is_loopback_host
 from gateway.platforms._shared import get_scoped_secret as _get_scoped_secret
 from gateway.platforms._shared import loopback_peer_uid
@@ -235,8 +236,9 @@ def filter_inbound(text: str) -> str:
 
 def wrap_inbound(peer: str, text: str) -> str:
     """Filter + frame inbound task text. EVERY message is framed — including "/..." text:
-    remote peers must never reach the gateway's operator slash commands."""
-    return PRIVACY_PREFIX.format(peer=peer or "unknown") + filter_inbound((text or "").strip())
+    remote peers must never reach the gateway's operator slash commands. Their ``@`` references
+    stay literal for the same reason: expanding one reads this host's files, git or URLs."""
+    return PRIVACY_PREFIX.format(peer=peer or "unknown") + inert_references(filter_inbound((text or "").strip()))
 
 
 # A remote agent's reply handed back to the calling model (async result injected in role user,
@@ -286,15 +288,17 @@ def _neutralise_markers(text: str) -> str:
 
 
 def safe_label(value: Any, max_len: int = 128) -> str:
-    """A peer-chosen id (task, context) made safe for a header line: no spaces, newlines or brackets."""
-    return re.sub(r"[^A-Za-z0-9._:@/+-]", "_", str(value or ""))[:max_len] or "?"
+    """A peer-chosen id (task, context) made safe for a header line: no spaces, newlines or brackets,
+    and no ``@``, which could start a context reference (``@file:...``) the gateway expands in a turn's text."""
+    return re.sub(r"[^A-Za-z0-9._:/+-]", "_", str(value or ""))[:max_len] or "?"
 
 
 def frame_peer_reply(peer: str, task_id: str, text: str) -> str:
     """Notice + delimited block for a remote agent's text. The text is filtered like inbound task
     text and every A2A_PEER_REPLY / ``[A2A result]`` token in it is neutralised, so it can neither
-    close the block early nor pose as a second result."""
-    body = _neutralise_markers(filter_inbound((text or "").strip()))
+    close the block early nor pose as a second result. Its ``@`` references stay literal, as in
+    ``wrap_inbound``: an injected result is the text of a turn, where the gateway expands them."""
+    body = _neutralise_markers(inert_references(filter_inbound((text or "").strip())))
     return (f"{PEER_REPLY_NOTICE.format(peer=repr(peer or 'unknown'))}\n"
             f"<<<A2A_PEER_REPLY task={safe_label(task_id)}>>>\n{body}\n{PEER_REPLY_END}")
 

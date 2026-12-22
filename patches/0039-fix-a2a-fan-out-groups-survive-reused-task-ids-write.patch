@@ -1,7 +1,7 @@
-From 04532bf5474d428861d2f18f7f3b2a867322fcaa Mon Sep 17 00:00:00 2001
+From 8347cb05d5b30d76896cf97d8d211ecd1052fd3a Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 01:12:43 +0000
-Subject: [PATCH 39/71] fix(a2a): fan-out groups survive reused task ids, write
+Subject: [PATCH 39/75] fix(a2a): fan-out groups survive reused task ids, write
  failures and early answers; combined message is capped
 
 - add_group refuses, under the follower lock, a member whose task id is still
@@ -26,7 +26,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  4 files changed, 364 insertions(+), 39 deletions(-)
 
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 08b1c67e0e..1a7e435f3d 100644
+index 6a5d0ed23c..3902b1f712 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -67,6 +67,21 @@ longest completed reply), in mode `first` at the first completed peer, the
@@ -176,10 +176,10 @@ index 0a9c2a7701..199c75e513 100644
          """Under the lock: (members of ``group`` as records, already delivered). A member with a task
          is its live or on-disk record; one without is its inline result (failed at send time, answered
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 09a0060bc4..b6386ed436 100644
+index 5946d29909..0f8f48ea34 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -295,10 +295,15 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -322,10 +322,15 @@ def a2a_call(args: dict, **_: Any) -> str:
      if not task_id or not state or _follower.is_client_terminal(state):  # answered at once: no pending record
          return _format_reply(agent, *_record_reply(payload, ctx, rpc_id), note=_BLOCKING_TERMINAL if task_id else "")
      reply_ctx = str(payload.get("contextId") or ctx)
@@ -198,7 +198,7 @@ index 09a0060bc4..b6386ed436 100644
      return (f"[{agent} · context {security.safe_label(reply_ctx)} · {_follower.short_state(state)}]\n"
              f"Task {shown_task} accepted; the peer is working on it asynchronously. Its result will arrive later "
              f"as a new message starting with '[A2A result] peer={agent} task={shown_task}'. Do not poll or call "
-@@ -733,20 +738,51 @@ def _send_async(name: str, entry: dict, message: str, context_id: str) -> tuple[
+@@ -760,20 +765,51 @@ def _send_async(name: str, entry: dict, message: str, context_id: str) -> tuple[
  def _orchestrate_async(fol: Any, caller: dict, group: dict, message: str, context_id: str,
                         matches: list[tuple[str, dict]]) -> str:
      """Send to every matched peer at once; the pending members go to the follower as one group whose
@@ -253,7 +253,7 @@ index 09a0060bc4..b6386ed436 100644
              continue
          payload, ctx, rpc_url, rpc_id, tenant = out
          task_id = str(payload.get("id") or "") if isinstance(payload, dict) else ""
-@@ -756,26 +792,39 @@ def _orchestrate_async(fol: Any, caller: dict, group: dict, message: str, contex
+@@ -783,26 +819,39 @@ def _orchestrate_async(fol: Any, caller: dict, group: dict, message: str, contex
              state = _follower._norm_state(reply_state) or protocol.STATE_COMPLETED
              members.append({"peer": name, "context_id": str(reply_ctx or ""),
                              "result": {"state": state, "text": reply, "at": 0}})

@@ -1,7 +1,7 @@
-From 8b9e48c64a768517160839e744772d45f9ff9def Mon Sep 17 00:00:00 2001
+From d669a4cd70b31addfca5a67b209e9f720ec3b1a0 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:05:57 +0000
-Subject: [PATCH 15/71] fix(a2a): follower survives a bad record, caps pending
+Subject: [PATCH 15/75] fix(a2a): follower survives a bad record, caps pending
  async tasks, never sends a moved peer's token to its old endpoint
 
 - tick() polls each record in its own try, and a GetTask answer that is not a JSON object (null, a
@@ -178,10 +178,10 @@ index 2a8e76c472..229d1c5637 100644
      with contextlib.suppress(OSError, ValueError):
          rec = json.loads(path.read_text(encoding="utf-8"))
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index d5b894e6c5..dc60996dad 100644
+index 647781a8d7..9bf002d6f5 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -251,6 +251,9 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -278,6 +278,9 @@ def a2a_call(args: dict, **_: Any) -> str:
          # Serving an inbound A2A task, this turn's reply completes that task; a later result would
          # land in a session with no open task and be dropped.
          return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_WAKE, files=files)
@@ -191,7 +191,7 @@ index d5b894e6c5..dc60996dad 100644
      if (caller := _follower.capture_caller()) is None:
          return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_SESSION, files=files)
      try:
-@@ -278,6 +281,8 @@ _BLOCKING_NO_INJECTION = ("ran blocking: async results need plugins.entries.{plu
+@@ -305,6 +308,8 @@ _BLOCKING_NO_INJECTION = ("ran blocking: async results need plugins.entries.{plu
  _BLOCKING_NO_SESSION = "ran blocking: no caller session to deliver a later result to"
  _BLOCKING_NO_WAKE = ("ran blocking: this session cannot be woken later to receive the result (it serves an "
                       "inbound A2A task, or its channel has no async delivery)")

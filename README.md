@@ -33,6 +33,7 @@ same host.
 |---|---|
 | **Async calls**: the caller's turn ends at once and the result arrives later as a new message in the same chat, as with Kanban. | `a2a_call` with `wait=false`, or `async: true` on the peer in `a2a_agents`. The peer answers `SendMessage` with `returnImmediately` and the task id in `WORKING`. A per-profile follower keeps a `SubscribeToTask` stream open, polls `GetTask` every 30 s when the stream is silent or gone, and injects the result with `ctx.inject_message`. Pending tasks are saved in `<profile home>/a2a_pending/` and survive a gateway restart and a plugin reload. A task with no result after `async_max_age` (per peer in `a2a_agents`, default 24 hours) is delivered as lost and the peer is asked to cancel it. Delivered results are kept for 7 days as `*.delivered.json`. |
 | **Long tasks** | An async task has no reply window. If the agent moves a long command to a background process, the task stays open until the process-completion turn replies. A safety net closes it 10 minutes after the processes have ended. |
+| **Closed chats** | The gateway closes a chat 5 minutes after its last viewer left (`sessions.orphan_end_grace_s`) and then refuses the result. It is held for up to 7 days and delivered when the chat is opened again; `a2a_task_get` returns it too. |
 | **Status and progress** | `a2a_task_get`, `a2a_task_list`. The agent's interim text becomes the task's progress. |
 | **Cancel** | `a2a_task_cancel` stops the running turn the same way `/stop` does, and the background processes the task's turns started. Command replies no longer complete a task. |
 | **Chained calls** | An agent serving an async task may call another peer async (A calls B, B calls C). B's task stays open until C's result has reached B's session and B has answered. At most 3 hops; deeper calls run blocking. B's gateway must authorise the caller (`A2A_ALLOWED_USERS` or equivalent), otherwise the call runs blocking and says why. |
@@ -190,7 +191,7 @@ over A2A.
 
 ## Compatibility and plans
 
-- **Tested with** hermes-agent `8a257b680e` (the commit in `BASE_COMMIT`), `7e0c21cc20`, `19ff1bea80`, `28e99c8c`, `9c2fd4d5c0`, `1ff481fcaa` and `c69bcd99e2` (tests only). Other
+- **Tested with** hermes-agent `722ffa4bc4` (the commit in `BASE_COMMIT`, 2026-12-21). Earlier versions of the series were tested on `8a257b680e`, `7e0c21cc20`, `19ff1bea80`, `28e99c8c`, `9c2fd4d5c0`, `1ff481fcaa` and `c69bcd99e2` (tests only). Other
   versions are not covered.
 - **It replaces the bundled plugin** in every profile where it is installed, and it calls two private functions
   of the Hermes gateway for the side question (`a2a_ask`). Hermes Agent changes quickly, so check after every
@@ -211,6 +212,7 @@ over A2A.
 | `BASE_COMMIT` | The hermes-agent commit the plugin was built and tested on. |
 | `scripts/a2a_override.sh` | Installs, removes and reports on the override. |
 | `scripts/a2a_tasks.py` | The task view: one row per A2A task, read from the audit logs and records. |
+| `scripts/a2a_weekly_check.sh` | Checks the override against the installed Hermes and sends a message on a problem (with a systemd timer). |
 | `monitor/a2a-monitor/` | The live A2A view: the data package and the page for the Webapp and the Desktop app (plus a tab for the deprecated `hermes dashboard`). |
 | `docs/` | The chart and the screenshot used in this README. |
 
@@ -341,6 +343,11 @@ cp tests/*.py "$tmp/tests/plugins/"
     tests/plugins/test_a2a_*.py -q -p no:cacheprovider)
 rm -rf "$tmp"
 ```
+
+`scripts/a2a_weekly_check.sh` does both checks (about 40 seconds) and sends a Telegram message through
+`hermes send` only when something is wrong; `--print` shows the message instead. To run it every Monday, copy
+`scripts/a2a-weekly-check.service` and `.timer` to `~/.config/systemd/user` and run
+`systemctl --user daemon-reload && systemctl --user enable --now a2a-weekly-check.timer`.
 
 ## Seeing what the agents are doing
 
