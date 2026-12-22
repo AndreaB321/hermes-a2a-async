@@ -9,7 +9,7 @@ The plugin's tests, 46 files and 745 tests, all pass on the base commit (2026-12
 The three places that start a plain thread (`ask.py`, `follower.py`, the blocking fan-out in `tools.py`) run
 their target in a scope they were given, and each carries an allowance comment that says so.
 `bash scripts/test_a2a_override.sh` gives 103 checks, `python3 scripts/test_a2a_tasks.py` 34 tests,
-`bash scripts/test_a2a_weekly_check.sh` 8 and `python -m pytest monitor/tests` 20, all passing. GitHub Actions
+`bash scripts/test_a2a_weekly_check.sh` 9 and `python -m pytest monitor/tests` 20, all passing. GitHub Actions
 runs these four on every pull request and every push to `main`, and a second job that checks `patches/`
 against `plugin/a2a` and `tests/` (`scripts/check_patches_sync.sh`) and runs the plugin tests on `BASE_COMMIT`
 (`.github/workflows/tests.yml`).

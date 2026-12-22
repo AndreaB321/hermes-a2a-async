@@ -345,7 +345,8 @@ rm -rf "$tmp"
 ```
 
 `scripts/a2a_weekly_check.sh` does both checks (about 40 seconds) and sends a Telegram message through
-`hermes send` only when something is wrong; `--print` shows the message instead. To run it every Monday, copy
+`hermes send` only when something is wrong (a failing test is run a second time first); `--print` shows the
+message instead. To run it every Monday, copy
 `scripts/a2a-weekly-check.service` and `.timer` to `~/.config/systemd/user` and run
 `systemctl --user daemon-reload && systemctl --user enable --now a2a-weekly-check.timer`.
 

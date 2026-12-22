@@ -22,6 +22,7 @@ cat > "$AGENT/venv/bin/python" <<'PY'
 #!/bin/sh
 grep -q override plugins/platforms/a2a/adapter.py || { echo "ERROR no override"; exit 1; }
 grep -q none core.py && { echo "no tests ran"; exit 0; }
+grep -q flaky core.py && [ ! -e "../../flaked" ] && { : > ../../flaked; echo "FAILED tests/plugins/test_a2a_1.py::test_x - slow"; echo "1 failed, 2 passed"; exit 1; }
 grep -q broken core.py && { echo "FAILED tests/plugins/test_a2a_1.py::test_x - boom"; echo "1 failed, 2 passed"; exit 1; }
 echo "3 passed"
 PY
@@ -43,6 +44,9 @@ check "a change of the bundled plugin is reported" 1 "- plugins/platforms/a2a/ad
 g rev-parse --short=10 HEAD > "$REPO/BASE_COMMIT"
 echo broken > "$AGENT/core.py"; g commit -qam broken
 check "failing tests are reported by name" 1 "- test_a2a_1.py::test_x"
+echo flaky > "$AGENT/core.py"; g commit -qam flaky
+check "a test that passes when run again is no problem" 0 ""
+grep -q "unstable, passed when run again: test_a2a_1.py" "$T/out" || { failed=$((failed + 1)); echo "FAIL: the unstable test is not named"; }
 echo none > "$AGENT/core.py"; g commit -qam none
 check "a run without tests is a problem" 1 "tests fail on Hermes"
 rc=0

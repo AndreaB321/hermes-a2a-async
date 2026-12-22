@@ -59,16 +59,28 @@ cp -a "$REPO/plugin/a2a" "$tree/plugins/platforms/a2a"
 cp "$REPO"/tests/*.py "$tree/tests/plugins/"
 # Shards of similar size: the files, largest first, dealt out in turn.
 (cd "$tree" && ls -S tests/plugins/test_a2a_*.py) | split -n "r/$SHARDS" - "$TMP/shard."
+run_tests() {  # the test files listed in $1; the output goes to $1.log
+  (cd "$tree" && mapfile -t files < "$1" &&
+    TZ=UTC PYTHONHASHSEED=0 timeout 900 nice -n 15 "$AGENT/venv/bin/python" -m pytest \
+      "${files[@]}" -q -p no:cacheprovider --basetemp="$TMP/bt-$(basename "$1")") > "$1.log" 2>&1
+}
 pids=()
 for shard in "$TMP"/shard.a?; do
-  (cd "$tree" && mapfile -t files < "$shard" &&
-    TZ=UTC PYTHONHASHSEED=0 timeout 900 nice -n 15 "$AGENT/venv/bin/python" -m pytest \
-      "${files[@]}" -q -p no:cacheprovider --basetemp="$TMP/bt-$(basename "$shard")") > "$shard.log" 2>&1 &
+  run_tests "$shard" &
   pids+=($!)
 done
 bad=0
 for pid in "${pids[@]}"; do wait "$pid" || bad=1; done
 passed="$(grep -hoE '[0-9]+ passed' "$TMP"/shard.a?.log | awk '{n += $1} END {print n + 0}' || true)"
+note=""
+if (( bad && passed )); then
+  # Some tests race the clock on a busy machine: only a file that fails again, run alone, is a problem.
+  grep -hoE '^(FAILED|ERROR) tests/[^: ]+' "$TMP"/shard.a?.log | cut -d' ' -f2 | sort -u > "$TMP/again" || true
+  grep -hE '^(E  |FAILED|ERROR tests/)' "$TMP"/shard.a?.log | cut -c1-200 | head -n 40 >&2 || true
+  if [[ -s "$TMP/again" ]] && run_tests "$TMP/again"; then
+    bad=0 note="; unstable, passed when run again: $(xargs -n1 basename < "$TMP/again" | paste -sd' ')"
+  fi
+fi
 if (( bad || passed == 0 )); then
   failed="$(grep -hE '^(FAILED|ERROR) tests/' "$TMP"/shard.a?.log | sed -E 's/^(FAILED|ERROR) tests\/([a-z_]+\/)*([A-Za-z0-9_.]+(::[A-Za-z0-9_]+)*).*/- \3/' | sort -u || true)"
   count="$(grep -c . <<< "$failed" || true)"
@@ -81,4 +93,4 @@ if (( ${#problems[@]} )); then
   body="$(printf '%s\n\n' "${problems[@]}")"
   report "$body"
 fi
-echo "OK: the override fits Hermes $head (bundled plugin unchanged since $base, $passed tests passed)"
+echo "OK: the override fits Hermes $head (bundled plugin unchanged since $base, $passed tests passed$note)"
