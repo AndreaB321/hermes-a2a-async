@@ -11,9 +11,12 @@ joined, with those of the tasks still open."""
 from __future__ import annotations
 
 import bisect
+import hashlib
 import io
+import json
 import logging
 import os
+import statistics
 import sys
 import threading
 import time
@@ -255,17 +258,40 @@ def _iso(ts: float) -> str:
 
 def _edges(matching: list[dict], open_now: list[dict]) -> list[dict]:
     edges: dict = defaultdict(lambda: {"total": 0, "open": 0, "problems": 0, "unknown": 0, "last_state": None,
-                                       "last_start": None, "last_start_ts": None})
+                                       "last_problem": False, "last_start": None, "last_start_ts": None})
     for row in matching:  # newest first: the first row of a pair is its last task
         edge = edges[(row["caller"], row["peer"])]
         edge["total"] += 1
-        edge["problems"] += row["state"] not in tasks.OK_STATES
+        edge["problems"] += row["problem"]
         edge["unknown"] += row["state"] in tasks.UNKNOWN_STATES
         if edge["last_start_ts"] is None:
-            edge.update(last_state=row["state"], last_start=row["start"], last_start_ts=row["start_ts"])
+            edge.update(last_state=row["state"], last_problem=row["problem"], last_start=row["start"], last_start_ts=row["start_ts"])
     for item in open_now:
         edges[(item["caller"], item["peer"])]["open"] += 1
     return [dict(caller=c, peer=p, **v) for (c, p), v in sorted(edges.items())]
+
+
+def _agent_stats(names: list[str], matching: list[dict], open_now: list[dict]) -> list[dict]:
+    """Per agent: the calls it made and received, the problems and the usual duration of those received,
+    and the calls open at it now."""
+    out = []
+    for name in names:
+        received = [r for r in matching if r["peer"] == name]
+        durations = [r["duration_s"] for r in received if r["duration_s"] is not None]
+        out.append({"name": name, "made": sum(r["caller"] == name for r in matching), "received": len(received),
+                    "problems": sum(r["problem"] for r in received),
+                    "questions": sum(r["question"] == "open" for r in received),
+                    "open": sum(o["peer"] == name for o in open_now),
+                    "median_duration_s": round(statistics.median(durations), 3) if durations else None})
+    return out
+
+
+def _version(payload: dict) -> str:
+    """A hash of what the page shows: equal for two answers that differ only in when they were made."""
+    summary = payload["summary"]
+    doc = {**payload, "generated_at": None, "generated_ts": None,
+           "summary": {**summary, "open": [{**o, "age_s": None} for o in summary["open"]]}}
+    return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def tasks_payload(root: Path, since: str, limit: str, problems: str, now: float) -> dict:
@@ -279,7 +305,7 @@ def tasks_payload(root: Path, since: str, limit: str, problems: str, now: float)
         shown = shown + [r for r in snap.rows if r["state"] == "open" and r["key"] not in keys]
     agents = sorted({name for r in matching + shown for name in (r["caller"], r["peer"])}
                     | {name for o in summary["open"] for name in (o["caller"], o["peer"])})
-    return {
+    payload = {
         "ok": True,
         "generated_at": _iso(now),
         "generated_ts": round(now, 3),
@@ -287,9 +313,39 @@ def tasks_payload(root: Path, since: str, limit: str, problems: str, now: float)
         "rows": shown,
         "summary": summary,
         "agents": agents,
+        "agent_stats": _agent_stats(agents, matching, summary["open"]),
         "edges": _edges(matching, summary["open"]),
         "refused_files": sum(1 for r in matching if r["key"].startswith("refused|")),
     }
+    payload["version"] = _version(payload)
+    return payload
+
+
+# What needs a person: shown as a desktop notification, once per call.
+QUESTION_AFTER = 300.0  # seconds a question may wait: the calling agent answers most of them itself
+UNDELIVERED_AFTER = 120.0  # seconds a result may be refused: the next try often succeeds
+ATTENTION_SPAN = 86400.0  # nothing older is reported
+
+
+def attention_payload(root: Path, now: float) -> dict:
+    """The questions no call has answered and the results the gateway keeps refusing."""
+    snap = snapshot(root)
+    items = []
+    for row in snap.rows:
+        since = row["start_ts"] + (row["duration_s"] or 0)
+        rec = snap.by_key[row["key"]][2]
+        if row["question"] == "open":
+            kind, after = "question", QUESTION_AFTER
+        elif row["state"] == "undelivered":
+            kind, after = "undelivered", UNDELIVERED_AFTER
+            since = (rec.refused_since if rec else None) or since
+        else:
+            continue
+        if after <= now - since <= ATTENTION_SPAN:
+            items.append({"key": row["key"], "kind": kind, "caller": row["caller"], "peer": row["peer"],
+                          "text": tasks.clean(row["error"], 160), "session": row["session"],
+                          "session_profile": row["session_profile"]})
+    return {"ok": True, "items": items}
 
 
 def task_payload(root: Path, key: str) -> dict:
@@ -298,19 +354,37 @@ def task_payload(root: Path, key: str) -> dict:
     if found is None:
         return {"ok": False, "error": "NotFound"}
     req, s, rec = found
-    return {"ok": True, "row": tasks._row(key, req, s, rec, snap.data, full=True),
+    row = tasks._row(key, req, s, rec, snap.data, full=True)
+    row["question"] = next((r["question"] for r in snap.rows if r["key"] == key), row["question"])
+    return {"ok": True, "row": row,
             "events": tasks.task_events(req, s, rec, snap.data)}
 
 
 # ── routes (plain ``def``: FastAPI runs them in a worker thread, off the event loop) ──
 @router.get("/tasks")
-def get_tasks(since: str = DEFAULT_SINCE, limit: str = str(DEFAULT_LIMIT), problems: str = "0") -> dict:
-    """Rows, summary, agents and caller->peer edges of the tasks started in the window."""
+def get_tasks(since: str = DEFAULT_SINCE, limit: str = str(DEFAULT_LIMIT), problems: str = "0", known: str = "") -> dict:
+    """Rows, summary, agents and caller->peer edges of the tasks started in the window. ``known``: the
+    ``version`` the page already has; when nothing it shows has changed, the answer says only that."""
     try:
         _load_tasks_module()
-        return tasks_payload(hermes_root(), since, limit, problems, time.time())
+        payload = tasks_payload(hermes_root(), since, limit, problems, time.time())
+        if known and known == payload["version"]:
+            return {"ok": True, "unchanged": True,
+                    **{k: payload[k] for k in ("version", "generated_at", "generated_ts")}}
+        return payload
     except Exception as exc:  # the dashboard shows the error; a handler never raises to the client
         log.exception("a2a-monitor: GET /tasks failed")  # the traceback, never a request text
+        return {"ok": False, "error": type(exc).__name__}
+
+
+@router.get("/attention")
+def get_attention() -> dict:
+    """The calls that need a person (the page polls this while the app runs, also when it is not shown)."""
+    try:
+        _load_tasks_module()
+        return attention_payload(hermes_root(), time.time())
+    except Exception as exc:
+        log.exception("a2a-monitor: GET /attention failed")
         return {"ok": False, "error": type(exc).__name__}
 
 

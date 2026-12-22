@@ -15,8 +15,9 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "a2a_tasks.py"
 ROW_FIELDS = {"key", "start", "start_ts", "caller", "peer", "mode", "state", "duration_s", "request", "error",
-              "task_id", "rpc_id", "context_id", "message_id", "resumed", "notes", "link", "sources"}
-SUMMARY_FIELDS = {"shown", "matching", "states", "problems", "unknown", "median_duration_s", "max_duration_s", "pairs",
+              "task_id", "rpc_id", "context_id", "message_id", "resumed", "notes", "link", "sources", "problem", "question", "progress",
+              "session", "session_profile", "turn", "turn_limit"}
+SUMMARY_FIELDS = {"shown", "matching", "states", "problems", "questions", "unknown", "median_duration_s", "max_duration_s", "pairs",
                   "open", "homes_read", "skipped", "skipped_by_reason"}
 
 
@@ -160,7 +161,7 @@ class A2aTasksTest(unittest.TestCase):
         sent = self.root.json("--state", "sent")
         self.assertEqual(sorted(r["request"] for r in sent["rows"]), ["no peer line one", "no peer line two"])
         self.assertEqual((sent["summary"]["unknown"], sent["summary"]["problems"]), (2, 0))
-        self.assertIn("; problems 1; unknown outcome 2; ", self.root.run().stdout)
+        self.assertIn("; problems 1; open questions 0; unknown outcome 2; ", self.root.run().stdout)
 
     def test_failure_marker_reply_is_failed_with_error(self):
         t = self.now - 100
@@ -170,6 +171,69 @@ class A2aTasksTest(unittest.TestCase):
         self.assertEqual((row["caller"], row["peer"], row["state"]), ("alpha", "beta", "failed"))
         self.assertEqual(row["error"], "[agent did not reply in time]")
         self.assertIn("error: [agent did not reply in time]", self.root.run().stdout)
+
+    # ── questions, turns, chats, progress ────────────────────────────────
+    def ask(self, at, n, ctx, caller="alpha", peer="beta", state="TASK_STATE_INPUT_REQUIRED", text="Which disk?"):
+        """One call of ``caller`` in conversation ``ctx`` that ``peer`` ends in ``state``."""
+        self.root.audit(caller, ev(at, "outbound", peer, f"rpc-{n}", f"call {n}", "request", message_id=f"m-{n}",
+                                   context_id=ctx, mode="blocking", session=f"chat-{n}"))
+        self.root.audit(peer, ev(at + 0.1, "inbound", caller, f"task-{n}", f"call {n}", "request", message_id=f"m-{n}",
+                                 context_id=ctx, mode="blocking", turn=f"{n}/15"),
+                        ev(at + 4, "outbound", caller, f"task-{n}", text, "reply", context_id=ctx, state=state))
+
+    def test_a_question_is_no_problem_and_is_answered_by_the_next_call_of_its_conversation(self):
+        t = self.now - 1000
+        self.ask(t, 1, "ctx-a")
+        self.ask(t + 60, 2, "ctx-a", state="TASK_STATE_COMPLETED", text="sda, then")
+        self.ask(t + 100, 3, "ctx-b")
+        self.ask(t + 160, 4, "ctx-c", state="TASK_STATE_COMPLETED")  # another conversation answers nothing
+        self.ask(t + 200, 5, "ctx-b", caller="gamma", state="TASK_STATE_COMPLETED")  # nor another caller
+        doc = self.root.json()
+        rows = {r["request"]: r for r in doc["rows"]}
+        self.assertEqual({k: (r["state"], r["problem"], r["question"]) for k, r in rows.items()}, {
+            "call 1": ("input-required", False, "answered"), "call 2": ("completed", False, None),
+            "call 3": ("input-required", False, "open"), "call 4": ("completed", False, None),
+            "call 5": ("completed", False, None)})
+        self.assertEqual(rows["call 3"]["error"], "Which disk?")
+        self.assertEqual((doc["summary"]["problems"], doc["summary"]["questions"]), (0, 1))
+        self.assertEqual([r["request"] for r in self.root.json("--problems")["rows"]], ["call 3"])
+        out = self.root.run().stdout
+        self.assertIn("  question: Which disk?", out)
+        self.assertIn("; problems 0; open questions 1; ", out)
+
+    def test_turn_and_chat_of_a_call(self):
+        t = self.now - 500
+        self.ask(t, 6, "ctx-a", state="TASK_STATE_COMPLETED")
+        self.root.audit("beta", ev(t + 50, "inbound", "alpha", "task-x", "Anti-loop protection", "refused",
+                                   context_id="ctx-a", state="rejected", turn="16/15"),
+                        ev(t + 60, "inbound", "alpha", "task-y", "odd turn", "request", turn="six of 15"))
+        self.root.record("alpha", "k.json", {"peer": "far", "task_id": "t-far", "created_at": t + 70,
+                                             "origin": {"platform": "local", "chat_id": "chat-rec"},
+                                             "progress": "reading\nthe logs\x1b[2J", "progress_at": t + 80})
+        self.root.record("alpha", "k2.json", {"peer": "far", "task_id": "t-tg", "created_at": t + 75,
+                                              "origin": {"platform": "telegram", "chat_id": "4711"}})
+        rows = {r["task_id"]: r for r in self.root.json()["rows"]}
+        self.assertEqual({k: (r["turn"], r["turn_limit"], r["session"], r["session_profile"]) for k, r in rows.items()}, {
+            "task-6": (6, 15, "chat-6", "alpha"), "task-x": (16, 15, None, None), "task-y": (None, None, None, None),
+            "t-far": (None, None, "chat-rec", "alpha"), "t-tg": (None, None, None, "alpha")})
+        self.assertEqual({k: r["progress"] for k, r in rows.items() if r["progress"]}, {"t-far": "reading the logs"})
+
+    def test_the_progress_of_a_finished_call_is_not_shown(self):
+        self.root.record("alpha", "k.delivered.json", {
+            "peer": "far", "task_id": "t-1", "created_at": self.now - 60, "delivered_at": self.now - 5,
+            "progress": "reading the logs", "result": {"state": "TASK_STATE_COMPLETED", "text": "done"}})
+        self.assertIsNone(self.root.json()["rows"][0]["progress"])
+
+    def test_a_block_of_text_keeps_its_lines_and_loses_its_escapes(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        try:
+            import a2a_tasks
+        finally:
+            sys.path.remove(str(SCRIPT.parent))
+        text = "# Title\r\n\n\n\n- one\x1b[31m\n  - two\x07\n" + " " * 40 + "deep\u2028end\n"
+        self.assertEqual(a2a_tasks.clean_block(text), "# Title\n\n- one\n  - two\n" + " " * 12 + "deep\nend")
+        self.assertEqual(a2a_tasks.clean_block("a\n" * 50, 10), "a\na\na\na\na…")
+        self.assertEqual(a2a_tasks.clean_block(None), "")
 
     def test_refused_file(self):
         self.root.audit("alpha", line(self.now - 5, "outbound", "beta", "", "file refused (credentials): /x/.env"))

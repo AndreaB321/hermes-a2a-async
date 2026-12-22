@@ -1,7 +1,7 @@
 From 68c3b9303a6243b7fca4b3ce4278b967d4750a1e Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 07:38:01 +0000
-Subject: [PATCH 73/75] fix(a2a): @ references in a peer's reply, task id and
+Subject: [PATCH 73/77] fix(a2a): @ references in a peer's reply, task id and
  context id stay literal
 
 An injected result is the text of a turn, where the gateway expands @file: references: a peer could attach local files to the caller's session.

@@ -1,12 +1,13 @@
 """The async result follower's upkeep of long-running records: the tick GetTasks only records whose
 stream is silent or gone, concurrently and with a short timeout; a stream that stayed open resets the
 resubscribe backoff; a record older than its peer's ``async_max_age`` is delivered once as lost and
-its task is cancelled."""
+its task is cancelled; the peer's progress is kept in the record of a running task."""
 
 from __future__ import annotations
 
 import contextvars
 import json
+import queue
 import threading
 import time
 
@@ -120,6 +121,97 @@ def test_tick_polls_silent_records_concurrently_with_a_short_timeout(monkeypatch
     monkeypatch.setattr(tools, "_http_post_json", hanging)
     fol.tick()
     assert not together.broken and timeouts == [10] * n
+
+
+# ── progress in the record ──────────────────────────────────────────────────
+
+def _progressing(steps: queue.Queue[str], rec_id: str):
+    """A stream that writes each text of ``steps`` as a WORKING update ("" as a keepalive) until None."""
+    def stream(wfile):
+        while (text := steps.get(timeout=10)) is not None:
+            update = protocol.status_update(rec_id, "ctx-1", protocol.STATE_WORKING, text)
+            wfile.write(protocol.sse_data(update, "s").encode() if text else b": keepalive\n\n")
+            wfile.flush()
+    return stream
+
+
+def _kept(rec: dict) -> str:
+    return json.loads(_pending(rec).read_text(encoding="utf-8")).get("progress", "")
+
+
+def test_the_latest_progress_is_kept_in_the_record_at_most_every_two_seconds(monkeypatch, peer):
+    _config(monkeypatch, peer.url)
+    steps: queue.Queue = queue.Queue()
+    peer.on_stream = _progressing(steps, peer.task_id)
+    rec = _record(peer)
+    now = [rec["created_at"] + 10]
+    ctx = FakeCtx()
+    fol = _start(ctx, poll_interval=TICK, clock=lambda: now[0])
+    fol.add(rec)
+    steps.put("reading the logs " + "x" * 600)
+    wait_until(lambda: _kept(rec).startswith("reading the logs"), what="the first progress kept")
+    assert len(_kept(rec)) == 500
+    steps.put("checking the disks")
+    wait_until(lambda: fol._progress.get(follower._key(rec)) == "checking the disks", what="the second one read")
+    assert _kept(rec).startswith("reading the logs")  # too early for another write
+    now[0] += 2
+    steps.put("")
+    wait_until(lambda: _kept(rec) == "checking the disks", what="the second one written on a keepalive")
+    assert not ctx.calls
+    peer.state = protocol.STATE_COMPLETED
+    steps.put(None)
+    wait_until(lambda: ctx.calls, what="the result delivered")
+    assert "checking the disks" not in ctx.calls[0]["content"] and peer.reply in ctx.calls[0]["content"]
+    wait_until(lambda: not fol._followed, what="the follow thread ended")
+    assert fol._progress == {}
+
+
+def test_progress_that_cannot_be_written_does_not_end_the_stream(monkeypatch, peer):
+    _config(monkeypatch, peer.url)
+    steps: queue.Queue = queue.Queue()
+    peer.on_stream = _progressing(steps, peer.task_id)
+    rec = _record(peer)
+    ctx = FakeCtx()
+    fol = _start(ctx, poll_interval=TICK)
+    fol.add(rec)
+    real, refused = fol._write, []
+
+    def full(record):
+        if record.get("progress") and "result" not in record:
+            refused.append(record["progress"])
+            raise OSError(28, "No space left on device")
+        real(record)
+
+    monkeypatch.setattr(fol, "_write", full)
+    steps.put("reading the logs")
+    wait_until(lambda: refused, what="the write refused")
+    peer.state = protocol.STATE_COMPLETED
+    steps.put(None)
+    wait_until(lambda: ctx.calls, what="the result delivered")
+    assert peer.methods.count("SubscribeToTask") == 1 and "GetTask" not in peer.methods
+
+
+@pytest.mark.parametrize("gone", ["delivered", "replaced"])
+def test_late_progress_never_writes_a_record_that_is_no_longer_followed(monkeypatch, peer, gone):
+    _config(monkeypatch, peer.url)
+    fol = _start(FakeCtx(), poll_interval=TICK)
+    rec = _record(peer)
+    if gone == "delivered":
+        fol._delivered.add(follower._key(rec))
+    else:
+        fol._records[follower._key(rec)] = dict(rec)
+    fol._note_progress(rec, "late")
+    assert not _pending(rec).exists()
+
+
+@pytest.mark.parametrize("event", [
+    None, [], {}, {"jsonrpc": "2.0", "error": {"code": 1}}, {"statusUpdate": {"status": "working"}},
+    {"statusUpdate": {"status": {"state": "TASK_STATE_WORKING", "message": "text"}}},
+    {"jsonrpc": "2.0", "result": {"statusUpdate": {"status": {
+        "state": "TASK_STATE_COMPLETED", "message": {"parts": [{"text": "the answer"}]}}}}},
+], ids=str)
+def test_only_the_status_text_of_a_running_task_is_progress(event):
+    assert follower._progress_text(event) == ""
 
 
 # ── resubscribe backoff ─────────────────────────────────────────────────────

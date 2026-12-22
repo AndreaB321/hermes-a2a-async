@@ -229,7 +229,10 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
   repeated text is dropped, so several registrations of the hook (one per
   profile plugin manager) push it once. Tasks forwarded to another profile
   (`_forward_to_profile`) are not covered: they hold no pending entry here,
-  so `note_progress` finds no task for their context.
+  so `note_progress` finds no task for their context. The caller's follower
+  writes the latest WORKING text of an async task it is subscribed to into the
+  task's pending record (`progress`, cut at 500 chars, and `progress_at`), at
+  most every 2 s, for tools that show the calls; it is never injected.
 - **input-required:** the platform hint tells the agent to start a reply with
   `[INPUT_REQUIRED]` when it needs clarification; the adapter maps that to
   `TASK_STATE_INPUT_REQUIRED` with the question in `status.message`.

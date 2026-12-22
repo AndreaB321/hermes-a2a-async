@@ -124,7 +124,7 @@ class MonitorApiTest(unittest.TestCase):
         self.traffic()
         doc = self.get("/tasks")
         self.assertEqual(set(doc), {"ok", "generated_at", "generated_ts", "root", "rows", "summary", "agents",
-                                    "edges", "refused_files"})
+                                    "agent_stats", "edges", "refused_files", "version"})
         self.assertTrue(doc["ok"])
         self.assertEqual(doc["root"], str(self.root.path))
         self.assertEqual(doc["agents"], ["alpha", "beta", "gamma"])
@@ -238,19 +238,104 @@ class MonitorApiTest(unittest.TestCase):
         after = self.get("/tasks")["summary"]["open"]
         self.assertEqual(len(after), len(before) + 1)
 
-    def test_a_long_delivered_answer_is_cut_in_the_events(self):
+    def test_agent_stats(self):
+        self.traffic()
+        stats = {s.pop("name"): s for s in self.get("/tasks")["agent_stats"]}
+        self.assertEqual(set(stats), {"alpha", "beta", "gamma"})
+        self.assertEqual((stats["alpha"]["made"], stats["alpha"]["received"], stats["alpha"]["median_duration_s"]),
+                         (3, 0, None))
+        beta = stats["beta"]
+        self.assertAlmostEqual(beta.pop("median_duration_s"), 17.5, delta=0.2)  # of 5 s and 30 s
+        self.assertEqual(beta, {"made": 0, "received": 4, "problems": 2, "questions": 0, "open": 1})
+
+    def question(self, age: float, ctx: str = "ctx-q", n: str = "q") -> None:
+        """alpha asks beta in ``ctx``; beta answers with a question ``age`` seconds ago."""
+        t = self.now - age
+        self.root.audit("alpha", line(t - 4, "outbound", "beta", f"rpc-{n}", "clean up", "request", message_id=f"m-{n}",
+                                      context_id=ctx, mode="blocking", session=f"chat-{n}"))
+        self.root.audit("beta", line(t - 3.9, "inbound", "alpha", f"task-{n}", "clean up", "request",
+                                     message_id=f"m-{n}", context_id=ctx, mode="blocking"),
+                        line(t, "outbound", "alpha", f"task-{n}", "Which disk?", "reply", context_id=ctx,
+                             state="TASK_STATE_INPUT_REQUIRED"))
+
+    def test_a_question_counts_apart_from_the_problems(self):
+        self.question(600)
+        doc = self.get("/tasks")
+        self.assertEqual((doc["summary"]["problems"], doc["summary"]["questions"]), (0, 1))
+        self.assertEqual([(e["problems"], e["last_problem"]) for e in doc["edges"]], [(0, False)])
+        key = doc["rows"][0]["key"]
+        self.assertEqual(self.get("/task", key=key)["row"]["question"], "open")
+        self.question(60, n="q2")
+        self.assertEqual(self.get("/task", key=key)["row"]["question"], "answered")
+
+    def test_the_same_data_is_not_sent_twice(self):
+        self.traffic()
+        first = self.get("/tasks")
+        again = self.get("/tasks", known=first["version"])
+        self.assertEqual(set(again), {"ok", "unchanged", "version", "generated_at", "generated_ts"})
+        self.assertEqual((again["unchanged"], again["version"]), (True, first["version"]))
+        self.assertIn("rows", self.get("/tasks", known=first["version"], problems="1"))  # another question
+        self.assertIn("rows", self.get("/tasks", known="other"))
+        self.root.audit("gamma", line(self.now - 1, "outbound", "alpha", "rpc-new", "a new call", "request"))
+        changed = self.get("/tasks", known=first["version"])
+        self.assertEqual(changed["rows"][0]["request"], "a new call")
+        self.assertNotEqual(changed["version"], first["version"])
+
+    def test_new_progress_changes_the_answer(self):
+        self.traffic()
+        first = self.get("/tasks")
+        self.root.record("alpha", "k2.json", {"peer": "beta", "task_id": "task-2", "created_at": self.now - 499,
+                                              "state": "TASK_STATE_WORKING", "progress": "reading the logs"})
+        second = self.get("/tasks", known=first["version"])
+        self.assertEqual([r["progress"] for r in second["rows"] if r["state"] == "open"], ["reading the logs"])
+
+    # ── what needs a person ──────────────────────────────────────────────────
+    def test_attention_lists_questions_that_wait_and_results_refused(self):
+        self.question(600)
+        self.question(60, ctx="ctx-new", n="new")  # the calling agent may still answer it itself
+        self.question(2 * 86400, ctx="ctx-old", n="old")
+        rec = {"peer": "beta", "created_at": self.now - 4000, "state": "TASK_STATE_WORKING", "attempts": 20,
+               "origin": {"platform": "local", "chat_id": "chat-r"},
+               "result": {"state": "TASK_STATE_COMPLETED", "text": "disk is fine"}}
+        self.root.record("alpha", "held.json", {**rec, "task_id": "t-held", "refused_since": self.now - 300})
+        self.root.record("alpha", "fresh.json", {**rec, "task_id": "t-fresh", "refused_since": self.now - 10})
+        doc = self.get("/attention")
+        self.assertEqual((doc["ok"], set(doc)), (True, {"ok", "items"}))
+        items = {i["kind"]: i for i in doc["items"]}
+        self.assertEqual((len(doc["items"]), set(items)), (2, {"question", "undelivered"}))
+        self.assertEqual({k: items["question"][k] for k in ("caller", "peer", "text", "session", "session_profile")},
+                         {"caller": "alpha", "peer": "beta", "text": "Which disk?", "session": "chat-q",
+                          "session_profile": "alpha"})
+        self.assertEqual((items["undelivered"]["key"], items["undelivered"]["session"]),
+                         ("undelivered|alpha|t-held", "chat-r"))
+
+    def test_an_answered_question_needs_nobody(self):
+        self.question(900)
+        self.assertEqual(len(self.get("/attention")["items"]), 1)
+        self.question(30, n="q2")
+        self.assertEqual(self.get("/attention")["items"], [])
+
+    def test_a_delivered_answer_keeps_its_lines_in_the_events(self):
+        t = self.now - 300
+        self.root.record("alpha", "md.delivered.json", {
+            "peer": "beta", "task_id": "task-md", "created_at": t, "delivered_at": t + 61,
+            "result": {"state": "TASK_STATE_COMPLETED", "text": "# Disks\n\n- sda: ok\n- sdb: \x1b[31mfull"}})
+        events = self.get("/task", key="delivered|alpha|task-md")["events"]
+        self.assertEqual([e["text"] for e in events if e["event"] == "delivered"], ["# Disks\n\n- sda: ok\n- sdb: full"])
+
+    def test_a_very_long_delivered_answer_is_cut_in_the_events(self):
         t = self.now - 300
         self.root.audit("alpha", line(t, "outbound", "beta", "rpc-long", "long job"))
         self.root.record("alpha", "long.delivered.json", {
             "peer": "beta", "rpc_url": "http://127.0.0.1:1/", "task_id": "task-long", "context_id": "ctx-l",
             "created_at": t + 0.1, "state": "TASK_STATE_WORKING", "delivered_at": t + 61,
-            "result": {"state": "TASK_STATE_COMPLETED", "text": "x" * 20000}})
+            "result": {"state": "TASK_STATE_COMPLETED", "text": "x" * 90000}})
         rows = [r for r in self.get("/tasks")["rows"] if r["task_id"] == "task-long"]
         self.assertEqual(len(rows), 1)
         events = self.get("/task", key=rows[0]["key"])["events"]
         delivered = [e for e in events if e["event"] == "delivered"]
         self.assertEqual(len(delivered), 1)
-        self.assertLessEqual(len(delivered[0]["text"]), 520)
+        self.assertEqual(len(delivered[0]["text"]), 20000)
 
     def test_unchanged_files_are_not_parsed_again(self):
         self.traffic()

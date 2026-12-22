@@ -27,6 +27,12 @@ jobs:
         run: bash scripts/test_a2a_weekly_check.sh
       - name: Monitor API
         run: python -m pytest -q monitor/tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Monitor page
+        working-directory: monitor/tests/page
+        run: npm ci --ignore-scripts && npm test
 
   # The plugin's own tests run inside hermes-agent: check that patches/ reproduces plugin/a2a and tests/
   # on BASE_COMMIT, then run them there with the canonical runner. hermes-agent is checked out at the

@@ -1,7 +1,7 @@
 From df6a3ca92102c1625f40e0f2d241075730dd0be2 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:23:18 +0000
-Subject: [PATCH 53/75] fix(a2a): a resumed async task keeps its push config
+Subject: [PATCH 53/77] fix(a2a): a resumed async task keeps its push config
 
 The inbound record of an async task did not hold its push config, so a peer
 that relied on push alone never heard of the resumed task's outcome. The

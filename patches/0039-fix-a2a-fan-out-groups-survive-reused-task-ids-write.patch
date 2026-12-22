@@ -1,7 +1,7 @@
 From 8347cb05d5b30d76896cf97d8d211ecd1052fd3a Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 01:12:43 +0000
-Subject: [PATCH 39/75] fix(a2a): fan-out groups survive reused task ids, write
+Subject: [PATCH 39/77] fix(a2a): fan-out groups survive reused task ids, write
  failures and early answers; combined message is capped
 
 - add_group refuses, under the follower lock, a member whose task id is still

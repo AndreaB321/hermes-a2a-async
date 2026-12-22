@@ -1,7 +1,7 @@
 From 65d3939270fca3b2e9975a16a274e03ba003e19c Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 00:18:19 +0000
-Subject: [PATCH 35/75] feat(a2a): async tasks interrupted by a gateway restart
+Subject: [PATCH 35/77] feat(a2a): async tasks interrupted by a gateway restart
  are resumed once
 
 An admitted async (returnImmediately) inbound task is recorded in

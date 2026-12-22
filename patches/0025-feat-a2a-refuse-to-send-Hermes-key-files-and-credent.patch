@@ -1,7 +1,7 @@
 From 3abce02e288ffe1f992e742e0f40272abba1712e Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 21:58:12 +0000
-Subject: [PATCH 25/75] feat(a2a): refuse to send Hermes key files and
+Subject: [PATCH 25/77] feat(a2a): refuse to send Hermes key files and
  credential stores to a peer
 
 a2a_call(files=[...]) accepted any regular file, so an agent could send

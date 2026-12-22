@@ -310,6 +310,9 @@ latest status message, in state `TASK_STATE_WORKING`: `GetTask` returns it in
 stream stays open until the task is terminal. The text is redacted like any
 reply and capped at 2000 characters. Approval prompts, busy acknowledgements,
 tool-progress lines and plugin or system messages never become progress.
+The caller's pending record of an async call holds the latest one (`progress`,
+500 characters, renewed at most every 2 seconds), so a tool that shows the
+calls can show what the peer is doing.
 
 ## Security
 
@@ -349,7 +352,9 @@ tool-progress lines and plugin or system messages never become progress.
   `a2a_audit.jsonl.1`, replacing the previous one).
   Each line has `ts`, `direction`, `peer`, `task_id` and `summary`, plus, when known: `event`
   (`request`, `outcome`, `reply`, `refused`), `message_id`, `mode` (`blocking` or `async`), `state`,
-  `context_id`, `agent` (the addressed agent's slug) and `rpc_id`. The caller's `outcome` line carries
+  `context_id`, `agent` (the addressed agent's slug), `rpc_id`, `session` (on the caller's `request`
+  line: the id of the chat the call was made from) and `turn` (on the serving side: `<turn of the
+  context>/<limit>`). The caller's `outcome` line carries
   the request's JSON-RPC id (`rpc_id`, the `task_id` of its `request` line) and the peer's task id and state.
 - Conversations persist to `~/.hermes/a2a_conversations/` — they survive context
   compaction and restarts (`a2a_history` recalls them). A log idle for 30 days loses its messages;

@@ -1,0 +1,254 @@
+From 780bfca1865f8a809b8b413027e549fd2f1ba707 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:08:47 +0000
+Subject: [PATCH 77/77] feat(a2a): keep a running task's latest progress in its
+ pending record
+
+The follower already receives the peer's progress messages on the task's stream and ignored them. It now
+writes the latest one into the caller's record, at most every 2 s and never into a delivered or replaced
+record, so a tool that shows the calls can show what the peer is doing. Nothing is injected.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md           |  5 +-
+ plugins/platforms/a2a/README.md           |  3 +
+ plugins/platforms/a2a/follower.py         | 41 +++++++++-
+ tests/plugins/test_a2a_follower_upkeep.py | 94 ++++++++++++++++++++++-
+ 4 files changed, 140 insertions(+), 3 deletions(-)
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index 4e7bb52505..4ce073ca91 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -229,7 +229,10 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
+   repeated text is dropped, so several registrations of the hook (one per
+   profile plugin manager) push it once. Tasks forwarded to another profile
+   (`_forward_to_profile`) are not covered: they hold no pending entry here,
+-  so `note_progress` finds no task for their context.
++  so `note_progress` finds no task for their context. The caller's follower
++  writes the latest WORKING text of an async task it is subscribed to into the
++  task's pending record (`progress`, cut at 500 chars, and `progress_at`), at
++  most every 2 s, for tools that show the calls; it is never injected.
+ - **input-required:** the platform hint tells the agent to start a reply with
+   `[INPUT_REQUIRED]` when it needs clarification; the adapter maps that to
+   `TASK_STATE_INPUT_REQUIRED` with the question in `status.message`.
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 6ad52da16f..c4a9580152 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -310,6 +310,9 @@ latest status message, in state `TASK_STATE_WORKING`: `GetTask` returns it in
+ stream stays open until the task is terminal. The text is redacted like any
+ reply and capped at 2000 characters. Approval prompts, busy acknowledgements,
+ tool-progress lines and plugin or system messages never become progress.
++The caller's pending record of an async call holds the latest one (`progress`,
++500 characters, renewed at most every 2 seconds), so a tool that shows the
++calls can show what the peer is doing.
+ 
+ ## Security
+ 
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index f97695ec44..ca07cec895 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -60,6 +60,8 @@ MAX_ATTEMPTS = 20  # refused injections, one per tick, before a result is held (
+ HELD_RETRY_MAX = 600.0  # cap of the wait between two tries of a held result; opening its chat tries it at once
+ HELD_KEPT = 7 * 86400.0  # a result refused for this long is set aside as .failed
+ MAX_PENDING = 50  # undelivered records a follower tracks; a2a_call runs blocking beyond that
++_PROGRESS_EVERY = 2.0  # seconds between two writes of a task's progress to its record
++_PROGRESS_KEPT = 500  # chars of it
+ _STREAM_READ_TIMEOUT = 90.0  # a Hermes peer sends a keepalive every 5 s
+ _TICK_POLL_TIMEOUT = 10  # seconds of a tick's GetTask (the follow thread's own fallback poll allows 30)
+ _BUSY_RETRY = 0.25  # first prompt retry of a result held back by a running turn; doubles up to the tick interval
+@@ -443,6 +445,7 @@ class ResultFollower:
+         self._lapsed: set[str] = set()  # inbound task ids whose result turn's end was never seen (RESULT_TURN_TIMEOUT)
+         self._busy_retry: set[str] = set()  # keys with a live prompt-retry thread (``_retry_busy``)
+         self._busy_hit: set[str] = set()  # keys whose last delivery was held back by a running turn
++        self._progress: dict[str, str] = {}  # key -> the latest progress text its stream carried
+         self._retry_at: dict[str, float] = {}  # key of a held result -> when the tick tries it again (``clock``)
+         self._stop = threading.Event()
+         self.running = False
+@@ -721,13 +724,34 @@ class ResultFollower:
+                     self._activity[_key(rec)] = self.clock()
+                     line = raw.decode("utf-8", "replace").strip()
+                     if not line.startswith("data:"):
++                        self._note_progress(rec, "")  # a keepalive: write what the last write was too early for
+                         continue
+-                    if (outcome := self._stream_event(json.loads(line[5:].strip() or "{}"), artifacts)) is not None:
++                    event = json.loads(line[5:].strip() or "{}")
++                    self._note_progress(rec, _progress_text(event))
++                    if (outcome := self._stream_event(event, artifacts)) is not None:
+                         return self._with_files(rec, outcome, artifacts)
+         except Exception as e:  # a stream ends however it breaks; the poll takes over
+             logger.debug("A2A: SubscribeToTask %s at %s ended: %s", rec["task_id"], rec["rpc_url"], e, exc_info=True)
+         return None
+ 
++    def _note_progress(self, rec: dict, text: str) -> None:
++        """Keep the peer's latest progress ``text`` in the record of a running task, for the live view (it
++        reads the record files), at most one write every ``_PROGRESS_EVERY``. An empty ``text`` writes one
++        held back by that limit."""
++        with self._lock:
++            key, now = _key(rec), self.clock()
++            if text:
++                self._progress[key] = text[:_PROGRESS_KEPT]
++            latest = self._progress.get(key)
++            if not latest or latest == rec.get("progress") or now - float(rec.get("progress_at") or 0) < _PROGRESS_EVERY \
++                    or "result" in rec or self._stale(rec):
++                return
++            rec["progress"], rec["progress_at"] = latest, now
++            try:
++                self._write(rec)
++            except OSError as e:  # only the live view reads it: the stream goes on
++                logger.debug("A2A: writing the progress of task %s failed: %s", rec["task_id"], e)
++
+     def _with_files(self, rec: dict, outcome: tuple[str, str], artifacts: list) -> tuple[str, str]:
+         """A streamed outcome plus the result files its artifacts / final Task carried (D9)."""
+         found = [a for src in artifacts if isinstance(src, dict) for a in (src.get("artifacts") or [src])]
+@@ -794,6 +818,7 @@ class ResultFollower:
+             with self._lock:
+                 self._followed.discard(key)
+                 self._activity.pop(key, None)
++                self._progress.pop(key, None)
+ 
+     def _stayed_open(self, key: str, opened: float) -> bool:
+         """The stream opened at ``opened`` received bytes and lasted ``max_backoff``: a peer that answers
+@@ -1378,6 +1403,20 @@ def _read(path: Path) -> Optional[dict]:
+     return None
+ 
+ 
++def _progress_text(event: Any) -> str:
++    """The status text of one stream payload of a task still running, "" for any other payload."""
++    if isinstance(event, dict) and "jsonrpc" in event:
++        event = event.get("result")
++    if not isinstance(event, dict):
++        return ""
++    update = next((event[k] for k in ("statusUpdate", "task") if isinstance(event.get(k), dict)), event)
++    status = update.get("status")
++    if not isinstance(status, dict) or _norm_state(status.get("state")) != protocol.STATE_WORKING:
++        return ""
++    message = status.get("message")
++    return protocol.extract_text(message).strip() if isinstance(message, dict) else ""
++
++
+ def _local_chat(rec: dict) -> str:
+     """The gateway session id of ``rec``'s caller when that is a local chat (Desktop, web, phone, CLI), else ""."""
+     origin = rec.get("origin")
+diff --git a/tests/plugins/test_a2a_follower_upkeep.py b/tests/plugins/test_a2a_follower_upkeep.py
+index 7ae04bcf0c..436ca2e1f1 100644
+--- a/tests/plugins/test_a2a_follower_upkeep.py
++++ b/tests/plugins/test_a2a_follower_upkeep.py
+@@ -1,12 +1,13 @@
+ """The async result follower's upkeep of long-running records: the tick GetTasks only records whose
+ stream is silent or gone, concurrently and with a short timeout; a stream that stayed open resets the
+ resubscribe backoff; a record older than its peer's ``async_max_age`` is delivered once as lost and
+-its task is cancelled."""
++its task is cancelled; the peer's progress is kept in the record of a running task."""
+ 
+ from __future__ import annotations
+ 
+ import contextvars
+ import json
++import queue
+ import threading
+ import time
+ 
+@@ -122,6 +123,97 @@ def test_tick_polls_silent_records_concurrently_with_a_short_timeout(monkeypatch
+     assert not together.broken and timeouts == [10] * n
+ 
+ 
++# ── progress in the record ──────────────────────────────────────────────────
++
++def _progressing(steps: queue.Queue[str], rec_id: str):
++    """A stream that writes each text of ``steps`` as a WORKING update ("" as a keepalive) until None."""
++    def stream(wfile):
++        while (text := steps.get(timeout=10)) is not None:
++            update = protocol.status_update(rec_id, "ctx-1", protocol.STATE_WORKING, text)
++            wfile.write(protocol.sse_data(update, "s").encode() if text else b": keepalive\n\n")
++            wfile.flush()
++    return stream
++
++
++def _kept(rec: dict) -> str:
++    return json.loads(_pending(rec).read_text(encoding="utf-8")).get("progress", "")
++
++
++def test_the_latest_progress_is_kept_in_the_record_at_most_every_two_seconds(monkeypatch, peer):
++    _config(monkeypatch, peer.url)
++    steps: queue.Queue = queue.Queue()
++    peer.on_stream = _progressing(steps, peer.task_id)
++    rec = _record(peer)
++    now = [rec["created_at"] + 10]
++    ctx = FakeCtx()
++    fol = _start(ctx, poll_interval=TICK, clock=lambda: now[0])
++    fol.add(rec)
++    steps.put("reading the logs " + "x" * 600)
++    wait_until(lambda: _kept(rec).startswith("reading the logs"), what="the first progress kept")
++    assert len(_kept(rec)) == 500
++    steps.put("checking the disks")
++    wait_until(lambda: fol._progress.get(follower._key(rec)) == "checking the disks", what="the second one read")
++    assert _kept(rec).startswith("reading the logs")  # too early for another write
++    now[0] += 2
++    steps.put("")
++    wait_until(lambda: _kept(rec) == "checking the disks", what="the second one written on a keepalive")
++    assert not ctx.calls
++    peer.state = protocol.STATE_COMPLETED
++    steps.put(None)
++    wait_until(lambda: ctx.calls, what="the result delivered")
++    assert "checking the disks" not in ctx.calls[0]["content"] and peer.reply in ctx.calls[0]["content"]
++    wait_until(lambda: not fol._followed, what="the follow thread ended")
++    assert fol._progress == {}
++
++
++def test_progress_that_cannot_be_written_does_not_end_the_stream(monkeypatch, peer):
++    _config(monkeypatch, peer.url)
++    steps: queue.Queue = queue.Queue()
++    peer.on_stream = _progressing(steps, peer.task_id)
++    rec = _record(peer)
++    ctx = FakeCtx()
++    fol = _start(ctx, poll_interval=TICK)
++    fol.add(rec)
++    real, refused = fol._write, []
++
++    def full(record):
++        if record.get("progress") and "result" not in record:
++            refused.append(record["progress"])
++            raise OSError(28, "No space left on device")
++        real(record)
++
++    monkeypatch.setattr(fol, "_write", full)
++    steps.put("reading the logs")
++    wait_until(lambda: refused, what="the write refused")
++    peer.state = protocol.STATE_COMPLETED
++    steps.put(None)
++    wait_until(lambda: ctx.calls, what="the result delivered")
++    assert peer.methods.count("SubscribeToTask") == 1 and "GetTask" not in peer.methods
++
++
++@pytest.mark.parametrize("gone", ["delivered", "replaced"])
++def test_late_progress_never_writes_a_record_that_is_no_longer_followed(monkeypatch, peer, gone):
++    _config(monkeypatch, peer.url)
++    fol = _start(FakeCtx(), poll_interval=TICK)
++    rec = _record(peer)
++    if gone == "delivered":
++        fol._delivered.add(follower._key(rec))
++    else:
++        fol._records[follower._key(rec)] = dict(rec)
++    fol._note_progress(rec, "late")
++    assert not _pending(rec).exists()
++
++
++@pytest.mark.parametrize("event", [
++    None, [], {}, {"jsonrpc": "2.0", "error": {"code": 1}}, {"statusUpdate": {"status": "working"}},
++    {"statusUpdate": {"status": {"state": "TASK_STATE_WORKING", "message": "text"}}},
++    {"jsonrpc": "2.0", "result": {"statusUpdate": {"status": {
++        "state": "TASK_STATE_COMPLETED", "message": {"parts": [{"text": "the answer"}]}}}}},
++], ids=str)
++def test_only_the_status_text_of_a_running_task_is_progress(event):
++    assert follower._progress_text(event) == ""
++
++
+ # ── resubscribe backoff ─────────────────────────────────────────────────────
+ 
+ class _Waits(threading.Event):
+-- 
+2.47.3
+

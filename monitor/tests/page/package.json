@@ -1,0 +1,13 @@
+{
+  "name": "a2a-monitor-page-tests",
+  "private": true,
+  "type": "module",
+  "description": "Tests of desktop/plugin.js: node --test with a real React in jsdom. Nothing here is installed with the plugin.",
+  "scripts": { "test": "node --import ./load.mjs --test" },
+  "devDependencies": {
+    "@tanstack/react-query": "5.108.4",
+    "jsdom": "29.1.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

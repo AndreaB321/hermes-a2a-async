@@ -1,7 +1,7 @@
 From c05c3c88ae9ff9a1c5f3b52a8c93fe35de365f68 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:21:51 +0000
-Subject: [PATCH 52/75] fix(a2a): a push notification is sent off the thread
+Subject: [PATCH 52/77] fix(a2a): a push notification is sent off the thread
  that writes the caller's reply
 
 A slow or unreachable callback URL held a blocking SendMessage's reply, or a

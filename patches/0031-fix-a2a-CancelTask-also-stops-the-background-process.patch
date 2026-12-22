@@ -1,7 +1,7 @@
 From 7a04c9418150c0bca385a0c11488c41bfa9dbf9c Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 23:26:41 +0000
-Subject: [PATCH 31/75] fix(a2a): CancelTask also stops the background
+Subject: [PATCH 31/77] fix(a2a): CancelTask also stops the background
  processes the task started
 
 A successful cancel of a running task (async, or the running blocking task

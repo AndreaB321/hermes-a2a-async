@@ -1,7 +1,7 @@
 From 092f2ea2849baaec5e51870f363a78ad9cea6902 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:32:45 +0000
-Subject: [PATCH 61/75] fix(a2a): a pending async call older than its peer's
+Subject: [PATCH 61/77] fix(a2a): a pending async call older than its peer's
  async_max_age is delivered as lost and cancelled
 
 A task the peer kept reporting as working stayed pending forever: a follow

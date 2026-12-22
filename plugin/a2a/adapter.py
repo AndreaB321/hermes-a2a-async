@@ -1039,14 +1039,16 @@ class A2AAdapter(BasePlatformAdapter):
             logger.warning("A2A: anti-loop triggered for context %s (turn %d > %d)", context_id, turn, max_turns)
             refusal = (f"Anti-loop protection: context {context_id} exceeded "
                        f"{max_turns} turns. Start a new context or increase A2A_MAX_PINGPONG_TURNS.")
-            security.audit("inbound", peer, task_id, refusal, state="rejected", context_id=context_id, event="refused")
+            security.audit("inbound", peer, task_id, refusal, state="rejected", context_id=context_id, event="refused",
+                           turn=f"{turn}/{max_turns}")
             return self._end_task(rec, protocol.STATE_REJECTED, refusal)
         file_notes = self._scope_ctx.copy().run(self._receive_files, params, context_id, task_id, agent, remote=remote)
         text = "\n\n".join(filter(None, [text, file_notes]))
         framed = security.wrap_inbound(peer, text) + "\n\n" + self._scope_ctx.copy().run(_return_files_hint, context_id)
         security.audit("inbound", peer, task_id, text, message_id=message_id or protocol.extract_message_id(params),
                        mode="async" if async_mode else "blocking", context_id=context_id,
-                       agent=self._scope_for_agent(agent)[0], event="request")
+                       agent=self._scope_for_agent(agent)[0], event="request",
+                       turn=f"{turn}/{max_turns}" if turn else "")
         if not retry:
             protocol.persist_message(context_id, "user", text, task_id, input_id=input_id or "")
             protocol.metrics.inbound_total += 1

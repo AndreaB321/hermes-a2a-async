@@ -374,7 +374,8 @@ def post_callback(url: str, body: bytes, headers: dict, *, localhost_mode: bool,
         return response.status_code  # the peer's body is never read: only the status matters
 
 
-_AUDIT_EXTRA = ("message_id", "mode", "state", "context_id", "agent", "rpc_id", "event")
+# ``session``: the calling chat of a request; ``turn``: "<turn of the context>/<limit>" on the serving side.
+_AUDIT_EXTRA = ("message_id", "mode", "state", "context_id", "agent", "rpc_id", "event", "session", "turn")
 AUDIT_FILE = "a2a_audit.jsonl"  # in the profile home; the clean-up rotates it to ``<name>.1``
 
 

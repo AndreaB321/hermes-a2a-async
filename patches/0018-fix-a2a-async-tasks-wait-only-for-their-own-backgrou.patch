@@ -1,7 +1,7 @@
 From c0e4fef9de8d42ad63f46ca650d0914f8bec0804 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:29:04 +0000
-Subject: [PATCH 18/75] fix(a2a): async tasks wait only for their own
+Subject: [PATCH 18/77] fix(a2a): async tasks wait only for their own
  background processes; stale grace timers
 
 An async task's final reply left it WORKING while its session ran any notifying background

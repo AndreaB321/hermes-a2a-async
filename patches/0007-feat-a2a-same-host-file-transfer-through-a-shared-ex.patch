@@ -1,7 +1,7 @@
 From cf1fc743a5dcd3b4320a6ba4267d776565a1c6b7 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:44:23 +0000
-Subject: [PATCH 07/75] feat(a2a): same-host file transfer through a shared
+Subject: [PATCH 07/77] feat(a2a): same-host file transfer through a shared
  exchange folder (D9)
 
 a2a_call takes files: [paths] (max 10 x 100 MB). Each is hard-linked (copied

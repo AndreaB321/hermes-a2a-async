@@ -4,13 +4,13 @@ Built on hermes-agent `722ffa4bc4` (2026-12-21). Installed as an override in eve
 
 ## Unit tests
 
-The plugin's tests, 46 files and 745 tests, all pass on the base commit (2026-12-22). The series is 75 patches.
+The plugin's tests, 46 files and 760 tests, all pass on the base commit (2026-12-22). The series is 77 patches.
 `python scripts/check`, the lint that hermes-agent's CI runs, passes on it (21 checks, no blocking finding).
 The three places that start a plain thread (`ask.py`, `follower.py`, the blocking fan-out in `tools.py`) run
 their target in a scope they were given, and each carries an allowance comment that says so.
-`bash scripts/test_a2a_override.sh` gives 103 checks, `python3 scripts/test_a2a_tasks.py` 34 tests,
-`bash scripts/test_a2a_weekly_check.sh` 9 and `python -m pytest monitor/tests` 20, all passing. GitHub Actions
-runs these four on every pull request and every push to `main`, and a second job that checks `patches/`
+`bash scripts/test_a2a_override.sh` gives 104 checks, `python3 scripts/test_a2a_tasks.py` 38 tests,
+`bash scripts/test_a2a_weekly_check.sh` 9, `python -m pytest monitor/tests` 27 and `npm test` in
+`monitor/tests/page` 26, all passing. GitHub Actions runs these five on every pull request and every push to `main`, and a second job that checks `patches/`
 against `plugin/a2a` and `tests/` (`scripts/check_patches_sync.sh`) and runs the plugin tests on `BASE_COMMIT`
 (`.github/workflows/tests.yml`).
 
@@ -134,12 +134,24 @@ The `a2a-monitor` package (`monitor/a2a-monitor/`) shows the tasks of `scripts/a
   the audit logs and async records and keep the joined tasks until one of those files changes;
 - a page for the Webapp and the Desktop app (`desktop/plugin.js`), which polls the data routes every 2 seconds
   while it is on screen;
-- the older tab for `hermes dashboard` (`dashboard/dist/`);
 - the installer option `--monitor app|page|none`: `app` installs the data routes and the page on the Hermes
   host, `page` only the page (a Desktop app on another computer), `none` nothing.
 
 Measured on the operator's host: a full rebuild of 604 tasks from a 762 KB audit log takes 20 ms, a poll with
 no file changed 0.15 ms, and the payload for 24 hours is 13 KB. The data routes answer 401 without a login.
+
+## Live view, second version (2026-12-22)
+
+New: a map whose agents can be dragged, calls grouped by conversation with the turn reached, the detail beside
+or over the list instead of below it, cards on a phone, a search box, formatted answers, the progress of a
+running call, a button to the chat of a call, notifications, and questions counted apart from problems. The
+plugin writes two more audit fields (`session`, `turn`) and the latest progress of a running task into its
+pending record; calls made before that show none of the three. The tab for the deprecated `hermes dashboard` is
+gone.
+
+Checked in Chromium outside the app, with sample data and stand-ins for the app's controls: dragging with the
+mouse and with a finger, a swipe beside an agent still scrolls, a click filters, the arrow keys move, and the
+layouts at 390, 860 and 1400 px in light and dark.
 
 ## Review 3 (2026-12-12)
 

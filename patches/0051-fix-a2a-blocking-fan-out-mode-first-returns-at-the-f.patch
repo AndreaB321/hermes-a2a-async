@@ -1,7 +1,7 @@
 From 53e12f9425e0072571399452221d30131f98316d Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:18:14 +0000
-Subject: [PATCH 51/75] fix(a2a): blocking fan-out mode first returns at the
+Subject: [PATCH 51/77] fix(a2a): blocking fan-out mode first returns at the
  first success; group CancelTasks go out at once; blocking fan-out sends the
  tenant
 

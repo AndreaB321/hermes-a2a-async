@@ -1,7 +1,7 @@
 From 23ca31faf2f1360ee01d1afcd00619fb2ce4d125 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 17:25:58 +0000
-Subject: [PATCH 70/75] chore(a2a): say why three threads are started with a
+Subject: [PATCH 70/77] chore(a2a): say why three threads are started with a
  stored scope (HX012)
 
 ask_session, ResultFollower._run_thread and the blocking fan-out start a plain

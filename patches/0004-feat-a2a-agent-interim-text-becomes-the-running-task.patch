@@ -1,7 +1,7 @@
 From b1746d0234ecf5efc3d3c37bdff8290beb130404 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:25:08 +0000
-Subject: [PATCH 04/75] feat(a2a): agent interim text becomes the running
+Subject: [PATCH 04/77] feat(a2a): agent interim text becomes the running
  task's progress (async stage 2, D5)
 
 The plugin subscribes the core on_interim_message hook, which fires only for

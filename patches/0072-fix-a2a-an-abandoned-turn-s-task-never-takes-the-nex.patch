@@ -1,7 +1,7 @@
 From 087399ae2c10b36f6b0365a10f0c2be482282b32 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 07:37:43 +0000
-Subject: [PATCH 72/75] fix(a2a): an abandoned turn's task never takes the next
+Subject: [PATCH 72/77] fix(a2a): an abandoned turn's task never takes the next
  task's reply
 
 Drain the abandoned turns before picking the task a reply belongs to, and map a resumed turn's own message id to its task. A file the sandbox does not mount is named by its host path. test_a2a_rpc_url expects one card fetch: the card is cached. One resume test waits for the store instead of racing it.

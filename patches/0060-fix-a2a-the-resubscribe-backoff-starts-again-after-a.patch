@@ -1,7 +1,7 @@
 From d38b1b39af260c5305493ddd3416164ad3f7de78 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:29:39 +0000
-Subject: [PATCH 60/75] fix(a2a): the resubscribe backoff starts again after a
+Subject: [PATCH 60/77] fix(a2a): the resubscribe backoff starts again after a
  stream that stayed open
 
 The follow thread doubled its backoff after every stream that ended without

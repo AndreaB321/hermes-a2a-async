@@ -49,6 +49,13 @@ ALL_STATES = PLUGIN_STATES + DERIVED_STATES
 OK_STATES = frozenset({"completed", "working", "submitted", "open", "replied", "sent"})
 # Not a problem, yet not a success either: the outcome is not on record (a subset of OK_STATES).
 UNKNOWN_STATES = frozenset({"sent"})
+# The peer asked something instead of answering: no problem, and settled by the caller's next call in the
+# same conversation (``_mark_questions``).
+QUESTION_STATES = frozenset({"input-required"})
+
+
+def is_problem(state: str) -> bool:
+    return state not in OK_STATES and state not in QUESTION_STATES
 
 EPILOG = """\
 How the rows are built:
@@ -81,7 +88,8 @@ Columns:
   DURATION  request to the peer's reply line; for an async task seen only by its caller,
           to the delivery of its result; for a call whose end only the caller's outcome
           line records (a blocking call to a peer on another host, an error), to that line.
-  Under a row: "error:" the reply, error or reason of a state that is not ok; "note:" a
+  Under a row: "error:" the reply, error or reason of a state that is not ok; "question:" what the
+  peer asked instead of answering (input-required); "note:" a
   chain line of the task that failed or canceled it.
 
 States (plugin names where a line or record gives them, derived otherwise), first match:
@@ -106,7 +114,9 @@ States (plugin names where a line or record gives them, derived otherwise), firs
   sent           only the caller's request line exists, and no line of the peer on this
                  host matches it.
   refused        also: the caller's file guard refused a file; nothing was sent.
-  --problems selects every state except completed, working, submitted, open, replied, sent.
+  --problems selects every state except completed, working, submitted, open, replied, sent, and
+  of input-required only the questions the caller has not answered (no later call in the same
+  conversation). A question is not counted as a problem.
   sent is not a problem, but it is no success either: the footer counts it as "unknown outcome".
 
 The open list in the footer shows every a2a_pending/ record of the selected callers and
@@ -137,6 +147,7 @@ class Served:
     agent: str = ""
     reply_state: str = ""
     rejected: bool = False  # the message was refused before a task ran: ``text`` is the reason
+    turn: str = ""  # "<turn>/<limit>" of the conversation, as the peer counted it
 
 
 @dataclass(eq=False)
@@ -169,6 +180,7 @@ class Request:
     context_id: str = ""
     outcome: Optional[Outcome] = None
     file_refused: bool = False  # a refused-file line of the caller's file guard: nothing was sent
+    session: str = ""  # the chat the call was made from
 
 
 @dataclass(eq=False)
@@ -183,6 +195,9 @@ class Record:
     result_state: str = ""
     result_text: str = ""
     delivered_at: Optional[float] = None
+    session: str = ""  # the calling chat, when it is a local one
+    progress: str = ""  # the peer's latest status text while the task runs
+    refused_since: Optional[float] = None
     served: Optional[Served] = None
     request: Optional[Request] = None
     link: list = field(default_factory=list)
@@ -211,6 +226,18 @@ def clean(value: object, limit: int = 0) -> str:
     if limit and len(text) > limit:
         text = text[:limit - 1] + "…"
     return text
+
+
+def clean_block(value: object, limit: int = 0) -> str:
+    """``value`` cleaned line by line: as ``clean``, but its line breaks and indentation stay."""
+    text = value if isinstance(value, str) else ""
+    lines = []
+    for line in re.split(r"\r\n|[\n\r\x0b\x0c\x85\u2028\u2029]", text[:limit * 2] if limit else text):
+        body = clean(line)
+        indent = len(line) - len(line.lstrip(" \t"))
+        lines.append(" " * min(indent, 12) + body if body else "")
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip("\n")
+    return text[:limit - 1] + "…" if limit and len(text) > limit else text
 
 
 def short_state(state: object) -> str:
@@ -292,6 +319,8 @@ class Line(NamedTuple):
     agent: str = ""
     rejected: bool = False
     n: int = 0
+    session: str = ""
+    turn: str = ""
 
 
 def parse_lines(lines: Iterable[str], skipped: Counter, out: list, refused: int = 0) -> int:
@@ -316,14 +345,15 @@ def parse_lines(lines: Iterable[str], skipped: Counter, out: list, refused: int 
             key = (event, direction)
             if key == ("request", "outbound") and tid:
                 out.append(Line("request", ts, peer, tid, summary, True, message_id=_str(rec, "message_id"),
-                                mode=_str(rec, "mode"), context_id=_str(rec, "context_id")))
+                                mode=_str(rec, "mode"), context_id=_str(rec, "context_id"),
+                                session=_str(rec, "session")))
             elif key == ("outcome", "outbound") and _str(rec, "rpc_id"):
                 out.append(Line("outcome", ts, peer, tid, summary, True, rpc_id=_str(rec, "rpc_id"),
                                 state=_str(rec, "state"), mode=_str(rec, "mode"), context_id=_str(rec, "context_id")))
             elif key in (("request", "inbound"), ("refused", "inbound")) and tid:
                 out.append(Line("inbound", ts, peer, tid, summary, True, message_id=_str(rec, "message_id"),
                                 mode=_str(rec, "mode"), context_id=_str(rec, "context_id"), agent=_str(rec, "agent"),
-                                rejected=event == "refused"))
+                                rejected=event == "refused", turn=_str(rec, "turn")))
             elif key == ("reply", "outbound") and tid:
                 out.append(Line("reply", ts, peer, tid, summary, True, state=_str(rec, "state"),
                                 context_id=_str(rec, "context_id")))
@@ -375,7 +405,7 @@ def add_lines(home: str, lines: Iterable[Line], data: Data) -> None:
         kind, tid = ln.kind, ln.tid
         if kind == "request":
             requests.append(Request(home, ln.peer, tid, ln.ts, ln.summary, new=True, message_id=ln.message_id,
-                                    mode=ln.mode, context_id=ln.context_id))
+                                    mode=ln.mode, context_id=ln.context_id, session=ln.session))
         elif kind == "outcome":
             if ln.rpc_id in outcomes:
                 data.skipped["duplicate line"] += 1
@@ -386,7 +416,8 @@ def add_lines(home: str, lines: Iterable[Line], data: Data) -> None:
                 data.skipped["duplicate line"] += 1
                 continue
             inbound[tid] = Served(home, ln.peer, tid, ln.ts, ln.summary, new=ln.new, message_id=ln.message_id,
-                                  mode=ln.mode, context_id=ln.context_id, agent=ln.agent, rejected=ln.rejected)
+                                  mode=ln.mode, context_id=ln.context_id, agent=ln.agent, rejected=ln.rejected,
+                                  turn=ln.turn)
         elif kind == "reply":
             replies.append((ln.ts, tid, ln.summary, ln.state))
         elif kind == "refused":
@@ -453,10 +484,14 @@ def read_records(home: str, path: Path, data: Data) -> None:
         if kind == "pending" and result and rec.get("refused_since"):  # held until its chat is opened again
             kind = "undelivered"
         text = result.get("text")
+        origin = rec.get("origin") if isinstance(rec.get("origin"), dict) else {}
         data.records.append(Record(home, kind, rec.get("peer", ""), rec["task_id"], str(rec.get("context_id") or ""),
                                    created, result_state=result.get("state") or "",
                                    result_text=text if isinstance(text, str) else "",
-                                   delivered_at=_number(rec.get("delivered_at"))))
+                                   delivered_at=_number(rec.get("delivered_at")),
+                                   session=_str(origin, "chat_id") if origin.get("platform") == "local" else "",
+                                   progress=_str(rec, "progress") if kind == "pending" and not result else "",
+                                   refused_since=_number(rec.get("refused_since"))))
 
 
 def load(root: Path, audit: Optional[Callable[[str, Path, Data], None]] = None) -> Data:
@@ -638,6 +673,8 @@ def _row(key: str, req: Optional[Request], s: Optional[Served], rec: Optional[Re
     context_id = (rec.context_id if rec else "") or (req.context_id if req else "") or (s.context_id if s else "") \
         or (out.context_id if out else "")
     request = req.text if req else "" if s is None or s.rejected else s.text
+    counted = re.fullmatch(r"(\d{1,6})/(\d{1,6})", s.turn) if s else None
+    turn, turn_limit = (int(counted[1]), int(counted[2])) if counted else (None, None)
     return {
         "key": key,
         "start": datetime.fromtimestamp(start).astimezone().isoformat(timespec="seconds"),
@@ -647,7 +684,14 @@ def _row(key: str, req: Optional[Request], s: Optional[Served], rec: Optional[Re
         "state": state,
         "duration_s": round(end - start, 3) if end is not None and end >= start else None,
         "request": clean(request),
+        "problem": is_problem(state),
+        # Of a question, whether the caller has called again in the same conversation (``_mark_questions``).
+        "question": "open" if state in QUESTION_STATES else None,
         "error": (clean(error, 0 if full else 300) or None) if state not in OK_STATES else None,
+        "progress": clean(rec.progress, 300) or None if rec else None,
+        "session": clean((req.session if req else "") or (rec.session if rec else ""), 128) or None,
+        "session_profile": clean((req or rec).home, 64) if req or rec else None,
+        "turn": turn, "turn_limit": turn_limit,
         "task_id": clean(task_id, 128) or None,
         "rpc_id": (clean(req.rpc_id, 128) or None) if req else None,
         "context_id": clean(context_id, 128) or None,
@@ -692,10 +736,24 @@ def build_rows(data: Data, found: Optional[list] = None) -> list[dict]:
     """One row per task, newest first. ``found``: the result of ``parts(data)``, when already made."""
     rows = [_row(key, req, s, rec, data) for key, req, s, rec in (parts(data) if found is None else found)]
     rows.sort(key=lambda r: r["start_ts"], reverse=True)
+    _mark_questions(rows)
     return rows
 
 
-EVENT_TEXT_LIMIT = 500  # as the audit summaries: a delivered record holds the peer's whole answer
+def _mark_questions(rows: list[dict]) -> None:
+    """Set ``question`` to "answered" on a question after which the same caller called the same peer again
+    in the same conversation. ``rows``: every row, newest first."""
+    latest: dict = {}  # conversation -> the start of its newest call
+    for row in rows:
+        if row["context_id"]:
+            latest.setdefault((row["caller"], row["peer"], row["context_id"]), row["start_ts"])
+    for row in rows:
+        if row["question"] and latest.get((row["caller"], row["peer"], row["context_id"]), 0) > row["start_ts"]:
+            row["question"] = "answered"
+
+
+EVENT_TEXT_LIMIT = 500  # as the audit summaries
+DELIVERED_TEXT_LIMIT = 20000  # a delivered record holds the peer's whole answer
 
 
 def task_events(req: Optional[Request], s: Optional[Served], rec: Optional[Record], data: Data) -> list[dict]:
@@ -705,11 +763,12 @@ def task_events(req: Optional[Request], s: Optional[Served], rec: Optional[Recor
     audit line does not say whose log held it). Texts are cleaned, not shortened."""
     events = []
 
-    def add(ts: float, event: str, side: Optional[str], profile: Optional[str], state: str, text: str) -> None:
+    def add(ts: float, event: str, side: Optional[str], profile: Optional[str], state: str, text: str,
+            limit: int = EVENT_TEXT_LIMIT) -> None:
         events.append({"ts": round(ts, 3),
                        "time": datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds"),
                        "event": event, "side": side, "profile": clean(profile, 64) if profile is not None else None,
-                       "state": state or None, "text": clean(text, EVENT_TEXT_LIMIT)})
+                       "state": state or None, "text": clean_block(text, limit)})
 
     out = req.outcome if req else None
     if req is not None:
@@ -731,7 +790,7 @@ def task_events(req: Optional[Request], s: Optional[Served], rec: Optional[Recor
         add(rec.created_at, "record", "caller", rec.home, rec.kind, "")
         if rec.delivered_at is not None:
             add(rec.delivered_at, "delivered", "caller", rec.home,
-                short_state(rec.result_state) if rec.result_state else "", rec.result_text)
+                short_state(rec.result_state) if rec.result_state else "", rec.result_text, DELIVERED_TEXT_LIMIT)
     events.sort(key=lambda e: e["ts"])
     return events
 
@@ -768,7 +827,7 @@ def select(rows: list[dict], args) -> list[dict]:
             continue
         if args.state and row["state"] not in args.state:
             continue
-        if args.problems and row["state"] in OK_STATES:
+        if args.problems and not row["problem"] and row["question"] != "open":
             continue
         out.append(row)
     return out
@@ -779,7 +838,7 @@ def summarize(matching: list[dict], shown: int, data: Data, args, now: float) ->
     for row in matching:
         p = pairs[(row["caller"], row["peer"])]
         p["count"] += 1
-        p["problems"] += row["state"] not in OK_STATES
+        p["problems"] += row["problem"]
         if row["duration_s"] is not None:
             p["durations"].append(row["duration_s"])
     durations = [r["duration_s"] for r in matching if r["duration_s"] is not None]
@@ -796,7 +855,8 @@ def summarize(matching: list[dict], shown: int, data: Data, args, now: float) ->
         "shown": shown,
         "matching": len(matching),
         "states": dict(Counter(r["state"] for r in matching).most_common()),
-        "problems": sum(r["state"] not in OK_STATES for r in matching),
+        "problems": sum(r["problem"] for r in matching),
+        "questions": sum(r["question"] == "open" for r in matching),
         "unknown": sum(r["state"] in UNKNOWN_STATES for r in matching),
         "median_duration_s": round(statistics.median(durations), 3) if durations else None,
         "max_duration_s": max(durations) if durations else None,
@@ -845,7 +905,7 @@ def print_table(rows: list[dict], summary: dict, root: Path, args, out) -> None:
                           r["state"] + ("*" if r["resumed"] else ""), fmt_duration(r["duration_s"]),
                           cut(r["request"], 70) or "-"), file=out)
         if r["error"]:
-            print(f"{'':19}  error: {cut(r['error'], 100)}", file=out)
+            print(f"{'':19}  {'question' if r['question'] else 'error'}: {cut(r['error'], 100)}", file=out)
         for note in r["notes"]:
             print(f"{'':19}  note: {cut(note, 100)}", file=out)
     since = f", since {_local(args.since)}" if args.since is not None else ""
@@ -854,7 +914,7 @@ def print_table(rows: list[dict], summary: dict, root: Path, args, out) -> None:
           f"({summary['homes_read']} profiles read under {clean(str(root))})", file=out)
     if summary["states"]:
         print("States: " + ", ".join(f"{k} {v}" for k, v in summary["states"].items())
-              + f"; problems {summary['problems']}; unknown outcome {summary['unknown']}; "
+              + f"; problems {summary['problems']}; open questions {summary['questions']}; unknown outcome {summary['unknown']}; "
               f"duration median {fmt_duration(summary['median_duration_s'])}, "
               f"max {fmt_duration(summary['max_duration_s'])}", file=out)
     if resumed := sum(r["resumed"] for r in rows):

@@ -41,7 +41,7 @@ same host.
 | **Async fan-out** | `a2a_orchestrate` with `wait=false`, or when every matched peer is async, sends to all peers at once and delivers one combined result (modes `all`, `first`, `best`). Mode `first` cancels the others once one has succeeded; the blocking fan-out in mode `first` also returns at the first success. |
 | **Side question** | `a2a_ask` asks a busy agent about its running task without disturbing it. It uses the Hermes extension method `hermes/askTask`, built on core's `/btw` side-question engine, and the question carries the task's own request and progress. |
 | **Files (same host only)** | `a2a_call(files=[...])`. Files are copied into `<root>/a2a_exchange/<context>/` after a check of each path (regular file, last component not a symlink, at most 10 files of 100 MB); the receiver checks path, symlinks, size and sha256. A guard refuses protected files before anything is copied: credential stores (`.env`, `auth.json`, `config.yaml`, `~/.ssh`, `~/.netrc` and the like, in the user's home and in every Hermes home), system paths, files with more than one hard link, and everything inside a Hermes home except its work areas (`workspace/`, `home/`, `cache/`, `a2a_files/`, `a2a_exchange/` and the media cache folders), so `SOUL.md`, memories, skills, logs and config backups cannot be sent. The decision is made on the opened file, one protected file refuses the whole call, and every refusal is written to `a2a_audit.jsonl`. The guard cannot be switched off. The peer returns files with `[A2A_FILE] <path>` from the task's own context folder; returned files pass the same guard. They arrive in `<caller home>/a2a_files/<context>/`. File transfer with remote peers is refused. Exchange files are cleaned up after 7 days. The same clean-up rotates `a2a_audit.jsonl` at 10 MB (one older file is kept as `a2a_audit.jsonl.1`) and cuts conversation logs idle for 30 days to their owner line. |
-| **Live view** | An **A2A** page in the Hermes Webapp and Desktop app shows the calls between agents as they happen: a summary, a map of the agents, a live table and the detail of each call. Read-only, refreshed every 2 seconds. Installed with `scripts/a2a_override.sh install --monitor app`. See "Live view" below. |
+| **Live view** | An **A2A** page in the Hermes Webapp and Desktop app shows the calls between agents as they happen: a map of the agents you can arrange, the calls grouped by conversation, the detail of each call, and a notification when one needs you. Read-only, refreshed every 2 seconds. Installed with `scripts/a2a_override.sh install --monitor app`. See "Live view" below. |
 | **Safety** | Peer text injected into a session is framed as untrusted and its delimiters are neutralised, also in variant spellings. Peer-chosen states and ids are shown only as known states and safe labels. An async call made from a session that cannot be woken later runs blocking, and so does a fan-out made from inside an A2A task. Returned files can only come from the task's own folder. Remote peers can send no files. |
 
 Full design: `plugin/a2a/README.md` and `plugin/a2a/DESIGN.md`.
@@ -51,17 +51,28 @@ Full design: `plugin/a2a/README.md` and `plugin/a2a/DESIGN.md`.
 The **A2A** page in the sidebar of the Hermes Webapp and of the Desktop app shows who is calling whom right
 now. The picture is the page with sample data.
 
-![The A2A page with sample data: summary, agent map, task table and the detail of one call](docs/a2a-page.png)
+![The A2A page with sample data: summary, agent map, agent list, calls and the detail of one call](docs/a2a-page.png)
 
-- **Summary**: calls, problems, calls open now, refused files and the median duration in the chosen window,
-  and the calls with an unknown outcome when there are any.
-- **Agent map**: one circle per agent and one arrow per pair. An arrow is dashed and moving while a call on it
-  is open, and red when its last call was a problem. Clicking an agent filters the table.
-- **Tasks**: open calls first with their running time, then the finished ones, newest first. Filters for the
-  window (1 hour, 24 hours, 7 days), the agent, the state and "problems only". `*` marks a call resumed after a
-  gateway restart.
-- **Detail**: the events of the selected call in order, with the ids that join the caller's and the peer's
-  lines, refreshed every 5 seconds while the call is still running.
+- **Summary**: calls, calls open now, problems, questions waiting for an answer and the usual (median) duration
+  in the chosen window (1 hour, 24 hours, 7 days); refused files and calls with an unknown outcome when there
+  are any.
+- **Agent map**: one circle per agent and one arrow per pair, labelled with its number of calls. An arrow is
+  dashed and moving while a call on it is open, and red when its last call was a problem. Drag an agent, or use
+  the arrow keys, to place it where you want; the places are kept on that device until "Reset layout". Clicking
+  an agent shows only its calls. Beside the map, a list gives each agent's calls, problems and usual duration.
+- **Calls**: grouped by conversation, with the turn reached and the limit ("turn 6 of 15"), or one by one. Open
+  calls come first, with their running time and what the agent is doing. A standing opening of a request
+  ("Consent: …", "Read-only, change nothing") is shown as a small tag. A search box looks at the agents, the
+  request, the state and the ids. `*` marks a call resumed after a gateway restart.
+- **Detail**: the answer, the request and the events of the selected call, refreshed every 5 seconds while it is
+  still running. It opens beside the list, over it when the page is narrow, and as a full screen on a phone.
+  **Open chat** goes to the chat the call was made from; a result that waits for that chat is delivered then.
+- **Notifications**: while the app is open, one message per call when a result could not be delivered for 2
+  minutes or a question has waited 5 minutes: from the system while you are away from Hermes (Settings,
+  Notifications, "Plugin notifications" switches them off), in the app otherwise.
+
+A question of the called agent (`input-required`) is not a problem: it is amber until the caller calls again in
+the same conversation, then neutral.
 
 The page only reads the audit logs and the async records; it changes nothing and cannot cancel a call. Install
 it on the Hermes host:
@@ -213,7 +224,8 @@ over A2A.
 | `scripts/a2a_override.sh` | Installs, removes and reports on the override. |
 | `scripts/a2a_tasks.py` | The task view: one row per A2A task, read from the audit logs and records. |
 | `scripts/a2a_weekly_check.sh` | Checks the override against the installed Hermes and sends a message on a problem (with a systemd timer). |
-| `monitor/a2a-monitor/` | The live A2A view: the data package and the page for the Webapp and the Desktop app (plus a tab for the deprecated `hermes dashboard`). |
+| `monitor/a2a-monitor/` | The live A2A view: the data package and the page for the Webapp and the Desktop app. |
+| `monitor/tests/` | The tests of the data package, and of the page (`page/`, with Node). |
 | `docs/` | The chart and the screenshot used in this README. |
 
 ## Install
@@ -376,7 +388,7 @@ START                CALLER  PEER        MODE      STATE       DURATION  REQUEST
 2026-12-12 01:49:33  alpha   beta        -         replied        47.0s  Check the disk usage of /srv and report the largest directories
 
 6 tasks shown of 6 matching, since 2026-12-11 02:37:33 (3 profiles read under /home/user/.hermes)
-States: refused 1, open 1, rejected 1, failed 1, completed 1, replied 1; problems 3; unknown outcome 0; duration median 47.0s, max 5m00s
+States: refused 1, open 1, rejected 1, failed 1, completed 1, replied 1; problems 3; open questions 0; unknown outcome 0; duration median 47.0s, max 5m00s
 Resumed after a gateway restart (state marked *): 1 of the rows shown
 Caller -> peer: tasks, problems, median, max duration
   alpha -> beta: 4, 1 problems, median 2m53s, max 5m00s
@@ -394,7 +406,13 @@ reply, resume and chain lines and the caller's async record (link `task_id`). MO
 lines: `async` or `blocking` as the request logged it, the final state of the peer's reply line, the error
 or refusal of the caller's outcome line; `*` marks a task resumed after a gateway restart, and a chain line
 that failed or canceled a task shows as a `note:` under its row. `--json` adds `message_id`, `context_id`,
-`mode`, `resumed` and `notes` to each row.
+`mode`, `resumed` and `notes` to each row, and from the lines of newer plugin versions `turn` and `turn_limit` (the
+turn of the conversation), `session` (the chat the call was made from) and `progress` (the latest message of a
+running task).
+
+A task that ended with a question (`input-required`) is not counted as a problem. `question` in `--json` says
+whether it is `open` or `answered` (the caller called the same peer again in the same conversation), the footer
+counts the open ones, and `--problems` lists those too.
 
 Lines written by older versions of the plugin carry none of these fields. For those lines only, the caller's
 and the peer's lines are joined by identical text within 30 s (link `text+time`) or a record by peer and time
@@ -408,20 +426,20 @@ Tests: `python3 scripts/test_a2a_tasks.py`.
 
 `monitor/a2a-monitor/` is the live A2A view. It shows the same tasks as `scripts/a2a_tasks.py` and refreshes every 2 seconds while visible:
 
-- a summary strip: calls and problems in the chosen window, async tasks open now, refused files, median
-  duration, and the calls with an unknown outcome (state `sent`) when there are any;
-- an agent map: one node per profile, one arrow per caller and peer, animated while a task on it is open and
-  red when its last task was a problem; hovering an arrow shows its counts, clicking a node filters the table;
-- the task table: open tasks first with their elapsed time, then finished ones newest first, with filters for
-  agent, state, problems only and the window (1 hour, 24 hours, 7 days);
-- a detail panel for the selected task: its lines and records in order with their times, the full error and
-  the chain notes, fetched again every 5 seconds while the task is open, working or submitted.
+- the page reads the width it is given, not the window's: cards instead of a table below 640 px, the detail over
+  the list below 1000 px;
+- the places of the agents are fractions of the map, so they fit every width. They are kept in the page's own
+  storage in the app, with the window and the grouping chosen; new traffic never moves an agent you placed;
+- the text of a call is written by agents, so the page formats only headings, lists, bold, code and tables, and
+  shows links, images and HTML as plain text;
+- each poll names the version of the data the page has. When nothing changed, the answer is about 100 bytes
+  instead of the whole window.
 
-The monitor is read-only: its data routes (`GET /api/plugins/a2a-monitor/tasks` and `/task`) read the audit logs and
+The monitor is read-only: its data routes (`GET /api/plugins/a2a-monitor/tasks`, `/task` and `/attention`) read the audit logs and
 async records under the Hermes root (`$HERMES_ROOT`, else the root of `$HERMES_HOME`, else `~/.hermes`),
-writes nothing and calls no gateway. The page (`monitor/a2a-monitor/desktop/plugin.js`) adds an **A2A** entry to
-the sidebar of the Webapp and of the native Desktop app, and polls those two routes every 2 seconds while it is
-on screen. Install both on the Hermes host, restart the gateway (it mounts data routes only at start), then
+write nothing and call no gateway. The page (`monitor/a2a-monitor/desktop/plugin.js`) adds an **A2A** entry to
+the sidebar of the Webapp and of the native Desktop app, and polls the calls every 2 seconds while it is
+on screen. For the notifications it asks `/attention` once a minute while the app is open. Install both on the Hermes host, restart the gateway (it mounts data routes only at start), then
 reload the app:
 
 ```bash
@@ -432,8 +450,9 @@ systemctl --user restart hermes-gateway.service
 The installer places the page itself, with no `.hermes-package.json`, because a page the Desktop app copies out of
 a package starts switched off in every browser, while a page placed by hand starts switched on. For the same
 reason the installed package has no `desktop/` folder, and a copy the app made from an older install of this
-package is replaced by ours; a folder the app manages for any other package is left alone. The package still
-carries a tab for the deprecated `hermes dashboard`, which shows there without further steps.
+package is replaced by ours; a folder the app manages for any other package is left alone. The package has no
+tab in the deprecated `hermes dashboard`: `dashboard/dist/index.js` only keeps that program from reporting an
+error.
 
 `a2a-monitor` is enabled in `plugins.enabled` of the root home and of every profile. The Desktop app asks for the
 data as the profile selected in it, and the gateway answers `404 {"detail":"Plugin not found"}` for a profile
@@ -443,7 +462,8 @@ profile shows the same view. A profile created later is enabled by the next `ins
 `status` prints `monitor data:` (path, revision, and `enabled yes`, or the homes that do not
 enable `a2a-monitor`) and `monitor page:` (ours with
 revision, managed by the Desktop app, or absent); `remove` deletes what the installer placed. Tests:
-`~/.hermes/hermes-agent/venv/bin/python -m pytest monitor/tests -q -p no:cacheprovider`.
+`~/.hermes/hermes-agent/venv/bin/python -m pytest monitor/tests -q -p no:cacheprovider` for the data routes, and
+`cd monitor/tests/page && npm ci --ignore-scripts && npm test` for the page (Node 24, a real React in jsdom).
 
 When the Desktop app runs on another computer against a remote backend, clone this repository there and run
 `scripts/a2a_override.sh install --monitor page` (again to update it); it places only the page and installs no

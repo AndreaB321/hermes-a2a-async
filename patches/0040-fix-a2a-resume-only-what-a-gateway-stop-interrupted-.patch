@@ -1,7 +1,7 @@
 From a8723f0eed0285460c69aa19eaa408fc0f38d54f Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 01:11:22 +0000
-Subject: [PATCH 40/75] fix(a2a): resume only what a gateway stop interrupted;
+Subject: [PATCH 40/77] fix(a2a): resume only what a gateway stop interrupted;
  a cancelled or still-running task is never run again
 
 - Every terminal transition of a task removes its resume record

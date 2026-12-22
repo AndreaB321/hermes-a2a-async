@@ -1,7 +1,7 @@
 From 0ba5a6ca01af6a00ccbe0469295958625556e1a6 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 02:21:54 +0000
-Subject: [PATCH 45/75] fix(a2a): a resumed turn has its own message id, so the
+Subject: [PATCH 45/77] fix(a2a): a resumed turn has its own message id, so the
  gateway admits it
 
 The gateway admits a message id once. The resumed turn carried the task id of the first turn with other text (the notice and the request) and was refused, so the caller got the gateway's refusal text as the task's result. Its reply and attachments still resolve to the task.

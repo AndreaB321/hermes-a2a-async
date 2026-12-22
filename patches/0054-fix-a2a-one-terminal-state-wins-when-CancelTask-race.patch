@@ -1,7 +1,7 @@
 From 5d766eea955c1a6d94403d5a5b8bc4444a237c78 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:25:15 +0000
-Subject: [PATCH 54/75] fix(a2a): one terminal state wins when CancelTask races
+Subject: [PATCH 54/77] fix(a2a): one terminal state wins when CancelTask races
  the final reply
 
 CancelTask wrote CANCELED to the store before resolving the caller's Future;

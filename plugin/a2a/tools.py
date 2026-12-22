@@ -219,7 +219,7 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
         rpc_body["params"]["configuration"] = configuration
     mode = "async" if (configuration or {}).get("returnImmediately") else "blocking"
     security.audit("outbound", agent_label, rpc_body["id"], safe_message, message_id=rpc_params["message"].get("messageId"),
-                   mode=mode, context_id=ctx, event="request")
+                   mode=mode, context_id=ctx, event="request", session=_calling_session())
     try:  # from here on every path writes exactly one outcome line
         protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
         protocol.metrics.outbound_total += 1
@@ -239,6 +239,12 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
     if staged and isinstance(status, dict) and status.get("state") == protocol.STATE_REJECTED:
         exchange.remove_staged(staged, ctx)  # busy context, anti-loop...: the peer took no file
     return payload, ctx, rpc_url, rpc_body["id"], tenant
+
+
+def _calling_session() -> str:
+    """The stored id of the chat this call is made from (the monitor opens it), "" when there is none."""
+    from gateway.session_context import get_session_env
+    return get_session_env("HERMES_SESSION_ID", "") or ""
 
 
 def _audit_outcome(agent_label: str, rpc_id: str, mode: str, ctx: str, payload: Any = None, error: str = "",

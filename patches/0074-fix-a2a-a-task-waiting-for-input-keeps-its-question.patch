@@ -1,7 +1,7 @@
 From ecfdbfec5aed17277adea73d003be45157beead2 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 07:38:09 +0000
-Subject: [PATCH 74/75] fix(a2a): a task waiting for input keeps its question
+Subject: [PATCH 74/77] fix(a2a): a task waiting for input keeps its question
 
 The orphan sweep failed it after the reply timeout and replaced the question. It counts as settled: kept, trimmed with the finished tasks, and answered at once to a stream opened after the question.
 

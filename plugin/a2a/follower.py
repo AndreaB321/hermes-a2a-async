@@ -60,6 +60,8 @@ MAX_ATTEMPTS = 20  # refused injections, one per tick, before a result is held (
 HELD_RETRY_MAX = 600.0  # cap of the wait between two tries of a held result; opening its chat tries it at once
 HELD_KEPT = 7 * 86400.0  # a result refused for this long is set aside as .failed
 MAX_PENDING = 50  # undelivered records a follower tracks; a2a_call runs blocking beyond that
+_PROGRESS_EVERY = 2.0  # seconds between two writes of a task's progress to its record
+_PROGRESS_KEPT = 500  # chars of it
 _STREAM_READ_TIMEOUT = 90.0  # a Hermes peer sends a keepalive every 5 s
 _TICK_POLL_TIMEOUT = 10  # seconds of a tick's GetTask (the follow thread's own fallback poll allows 30)
 _BUSY_RETRY = 0.25  # first prompt retry of a result held back by a running turn; doubles up to the tick interval
@@ -443,6 +445,7 @@ class ResultFollower:
         self._lapsed: set[str] = set()  # inbound task ids whose result turn's end was never seen (RESULT_TURN_TIMEOUT)
         self._busy_retry: set[str] = set()  # keys with a live prompt-retry thread (``_retry_busy``)
         self._busy_hit: set[str] = set()  # keys whose last delivery was held back by a running turn
+        self._progress: dict[str, str] = {}  # key -> the latest progress text its stream carried
         self._retry_at: dict[str, float] = {}  # key of a held result -> when the tick tries it again (``clock``)
         self._stop = threading.Event()
         self.running = False
@@ -721,12 +724,33 @@ class ResultFollower:
                     self._activity[_key(rec)] = self.clock()
                     line = raw.decode("utf-8", "replace").strip()
                     if not line.startswith("data:"):
+                        self._note_progress(rec, "")  # a keepalive: write what the last write was too early for
                         continue
-                    if (outcome := self._stream_event(json.loads(line[5:].strip() or "{}"), artifacts)) is not None:
+                    event = json.loads(line[5:].strip() or "{}")
+                    self._note_progress(rec, _progress_text(event))
+                    if (outcome := self._stream_event(event, artifacts)) is not None:
                         return self._with_files(rec, outcome, artifacts)
         except Exception as e:  # a stream ends however it breaks; the poll takes over
             logger.debug("A2A: SubscribeToTask %s at %s ended: %s", rec["task_id"], rec["rpc_url"], e, exc_info=True)
         return None
+
+    def _note_progress(self, rec: dict, text: str) -> None:
+        """Keep the peer's latest progress ``text`` in the record of a running task, for the live view (it
+        reads the record files), at most one write every ``_PROGRESS_EVERY``. An empty ``text`` writes one
+        held back by that limit."""
+        with self._lock:
+            key, now = _key(rec), self.clock()
+            if text:
+                self._progress[key] = text[:_PROGRESS_KEPT]
+            latest = self._progress.get(key)
+            if not latest or latest == rec.get("progress") or now - float(rec.get("progress_at") or 0) < _PROGRESS_EVERY \
+                    or "result" in rec or self._stale(rec):
+                return
+            rec["progress"], rec["progress_at"] = latest, now
+            try:
+                self._write(rec)
+            except OSError as e:  # only the live view reads it: the stream goes on
+                logger.debug("A2A: writing the progress of task %s failed: %s", rec["task_id"], e)
 
     def _with_files(self, rec: dict, outcome: tuple[str, str], artifacts: list) -> tuple[str, str]:
         """A streamed outcome plus the result files its artifacts / final Task carried (D9)."""
@@ -794,6 +818,7 @@ class ResultFollower:
             with self._lock:
                 self._followed.discard(key)
                 self._activity.pop(key, None)
+                self._progress.pop(key, None)
 
     def _stayed_open(self, key: str, opened: float) -> bool:
         """The stream opened at ``opened`` received bytes and lasted ``max_backoff``: a peer that answers
@@ -1376,6 +1401,20 @@ def _read(path: Path) -> Optional[dict]:
         if isinstance(rec, dict) and rec.get("task_id"):
             return rec
     return None
+
+
+def _progress_text(event: Any) -> str:
+    """The status text of one stream payload of a task still running, "" for any other payload."""
+    if isinstance(event, dict) and "jsonrpc" in event:
+        event = event.get("result")
+    if not isinstance(event, dict):
+        return ""
+    update = next((event[k] for k in ("statusUpdate", "task") if isinstance(event.get(k), dict)), event)
+    status = update.get("status")
+    if not isinstance(status, dict) or _norm_state(status.get("state")) != protocol.STATE_WORKING:
+        return ""
+    message = status.get("message")
+    return protocol.extract_text(message).strip() if isinstance(message, dict) else ""
 
 
 def _local_chat(rec: dict) -> str:
