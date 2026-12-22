@@ -84,6 +84,25 @@ systemctl --user restart hermes-gateway.service    # the gateway loads the page'
 
 Then reload the Webapp or the Desktop app. More under "Live view: details".
 
+### On a Mac or another computer
+
+When the Desktop app runs on another computer and connects to the Hermes host, only the page is missing there.
+Install it from the app, with no terminal:
+
+1. **Capabilities → Plugins → Install from Git**, and paste this address:
+
+   ```
+   https://github.com/AndreaB321/hermes-a2a-async/tree/main/monitor/a2a-monitor/desktop
+   ```
+
+2. Press **Install**. The entry **A2A** appears in the sidebar.
+
+To update the page, do the same with **Force reinstall** on (under **Advanced**). To remove it, use the trash
+button beside `a2a-monitor` in **Capabilities → Plugins**.
+
+The address must end in `/monitor/a2a-monitor/desktop`. Do not use `plugin/a2a` there: that is the plugin of the
+Hermes host, and the app would install a second copy of it on the host, beside the one of `a2a_override.sh`.
+
 ## How it works
 
 The parts involved in an async call between two agents on the same host. Solid arrows are requests, dotted
@@ -465,9 +484,11 @@ revision, managed by the Desktop app, or absent); `remove` deletes what the inst
 `~/.hermes/hermes-agent/venv/bin/python -m pytest monitor/tests -q -p no:cacheprovider` for the data routes, and
 `cd monitor/tests/page && npm ci --ignore-scripts && npm test` for the page (Node 24, a real React in jsdom).
 
-When the Desktop app runs on another computer against a remote backend, clone this repository there and run
-`scripts/a2a_override.sh install --monitor page` (again to update it); it places only the page and installs no
-override. Its data comes from `install --monitor app` on the Hermes host it connects to.
+When the Desktop app runs on another computer against a remote backend, install the page from the app (see "On a
+Mac or another computer"). The terminal way is to clone this repository there and run
+`scripts/a2a_override.sh install --monitor page`; it places only the page and installs no override. Use one way
+only: the script does not update a page installed from the app. The data comes from `install --monitor app` on the
+Hermes host the app connects to.
 
 ## Tests
 
