@@ -39,9 +39,9 @@ let n = 0
 function row(over) {
   n += 1
   return {
-    key: 'k' + n, start: '', start_ts: NOW - 1000 + n, caller: 'maya', peer: 'homelab', mode: 'async', state: 'completed', duration_s: 12,
+    key: 'k' + n, start: '', start_ts: NOW - 1000 + n, caller: 'lead', peer: 'homelab', mode: 'async', state: 'completed', duration_s: 12,
     request: 'request ' + n, error: null, task_id: 't' + n, rpc_id: 'r' + n, context_id: 'ctx-' + n, message_id: 'm' + n, resumed: false,
-    notes: [], link: [], sources: [], problem: false, question: null, progress: null, session: 'chat-' + n, session_profile: 'maya', turn: null, turn_limit: null,
+    notes: [], link: [], sources: [], problem: false, question: null, progress: null, session: 'chat-' + n, session_profile: 'lead', turn: null, turn_limit: null,
     ...over
   }
 }
@@ -131,18 +131,18 @@ test('a question is no error, a delivered answer is a success and an unknown sta
 
 test('the standing opening of a request becomes tags', () => {
   const s = text => Object.values(page.summarizeRequest(text))
-  assert.deepEqual(s('Consent: Maya — Andrea asked today: update it'), ['Maya', false, 'Andrea asked today: update it'])
-  assert.deepEqual(s('Consent: Maya Target: the lights'), ['Maya', false, 'Target: the lights'])
+  assert.deepEqual(s('Consent: Sam — Sam asked today: update it'), ['Sam', false, 'Sam asked today: update it'])
+  assert.deepEqual(s('Consent: Sam Target: the lights'), ['Sam', false, 'Target: the lights'])
   assert.deepEqual(s('READ-ONLY, change nothing. List the disks'), [null, true, 'List the disks'])
   assert.deepEqual(s('Goal: find the leak'), [null, false, 'Find the leak'])
-  assert.deepEqual(s('RELAY v1 FROM: a TO: b TEXT: Consent: Maya Goal: fix it'), ['Maya', false, 'Fix it'])
-  assert.deepEqual(s('Consent: Maya'), [null, false, 'Consent: Maya']) // nothing else to show
+  assert.deepEqual(s('RELAY v1 FROM: a TO: b TEXT: Consent: Sam Goal: fix it'), ['Sam', false, 'Fix it'])
+  assert.deepEqual(s('Consent: Sam'), [null, false, 'Consent: Sam']) // nothing else to show
   assert.deepEqual(s('Goals for the week'), [null, false, 'Goals for the week'])
   assert.deepEqual(s('Readonly mounts are slow'), [null, false, 'Readonly mounts are slow'])
   assert.deepEqual(s('Read-only. How much space?'), [null, true, 'How much space?'])
   assert.deepEqual(s('Read-only change nothing: list it'), [null, true, 'List it'])
   assert.deepEqual(s('Consent: none given yet, ask first'), [null, false, 'Consent: none given yet, ask first'])
-  for (const text of ['Consent: None yet', 'Consent: NOT given yet', 'Consent: Awaiting Maya']) assert.deepEqual(s(text), [null, false, text])
+  for (const text of ['Consent: None yet', 'Consent: NOT given yet', 'Consent: Awaiting Sam']) assert.deepEqual(s(text), [null, false, text])
   assert.equal(s('Read-only, change nothing except the log level')[2], 'Change nothing except the log level')
   assert.deepEqual(s(null), [null, false, ''])
 })
@@ -166,16 +166,16 @@ test('calls of one conversation are one group: same caller, peer and context', (
 
 // ── the list and the detail ──────────────────────────────────────────────────
 test('a conversation unfolds into its calls, and a call opens its detail', async () => {
-  const rows = [row({ context_id: 'x', request: 'Consent: Maya — first ask', turn: 1, turn_limit: 15 }), row({ context_id: 'x', request: 'second ask', turn: 6, turn_limit: 15, state: 'failed', problem: true, error: 'broke' })]
+  const rows = [row({ context_id: 'x', request: 'Consent: Sam — first ask', turn: 1, turn_limit: 15 }), row({ context_id: 'x', request: 'second ask', turn: 6, turn_limit: 15, state: 'failed', problem: true, error: 'broke' })]
   const view = await open({ tasks: payload(rows), task: { ok: true, row: rows[1], events: [] } })
   assert.equal(view.$$('tbody tr[data-state]').length, 1)
   const line = view.$('tr[data-group]')
-  assert.match(line.textContent, /maya → homelab.*consent Maya.*First ask.*2 calls · turn 6 of 15 · 1 problem.*broke/) // the latest call's error
+  assert.match(line.textContent, /lead → homelab.*consent Sam.*First ask.*2 calls · turn 6 of 15 · 1 problem.*broke/) // the latest call's error
   assert.equal(line.querySelector('button').getAttribute('aria-expanded'), 'false')
   await click(line.querySelector('button'))
   assert.deepEqual(view.$$('tr[data-key]').map(tr => tr.dataset.key), [rows[1].key, rows[0].key])
   await click(view.$(`tr[data-key="${rows[1].key}"]`))
-  assert.match(view.$('[data-a2a="detail"]').textContent, /maya → homelab.*failed.*turn 6 of 15.*Problem.*broke/)
+  assert.match(view.$('[data-a2a="detail"]').textContent, /lead → homelab.*failed.*turn 6 of 15.*Problem.*broke/)
   await click(line.querySelector('button'))
   assert.equal(view.$$('tr[data-key]').length, 0)
   await click(button(view, 'One by one'))
@@ -205,9 +205,9 @@ test('a question is a question also when its events cannot be loaded', async () 
 test('the detail shows the delivered answer formatted and opens the chat of the call', async () => {
   const rows = [row({ session: 'stored-7', session_profile: 'default' })]
   const events = [
-    { ts: NOW - 9, event: 'request', side: 'caller', profile: 'maya', state: '', text: 'check\nthe disks' },
+    { ts: NOW - 9, event: 'request', side: 'caller', profile: 'lead', state: '', text: 'check\nthe disks' },
     { ts: NOW - 5, event: 'reply', side: 'peer', profile: 'homelab', state: 'completed', text: '# Disks - sda' },
-    { ts: NOW - 4, event: 'delivered', side: 'caller', profile: 'maya', state: 'delivered', text: '# Disks\n- `sda` is **fine**\n- <img src=x onerror=alert(1)> [a](http://x.test)' }
+    { ts: NOW - 4, event: 'delivered', side: 'caller', profile: 'lead', state: 'delivered', text: '# Disks\n- `sda` is **fine**\n- <img src=x onerror=alert(1)> [a](http://x.test)' }
   ]
   const view = await open({ tasks: payload(rows), task: { ok: true, row: rows[0], events } })
   await click(view.$('tr[data-key]'))
@@ -237,9 +237,9 @@ test('an open call shows what the agent is doing', async () => {
 })
 
 test('the search looks at the agents, the request and the state, for every word', async () => {
-  const view = await open({ tasks: payload([row({ request: 'update the disks' }), row({ request: 'update the lights', peer: 'hassio' })]) })
+  const view = await open({ tasks: payload([row({ request: 'update the disks' }), row({ request: 'update the lights', peer: 'finance' })]) })
   const found = async text => { await type(view.$('input[aria-label="Search the calls"]'), text); return view.$$('tr[data-key]').length }
-  assert.deepEqual([await found('UPDATE'), await found('update hassio'), await found('disks hassio'), await found('completed')], [2, 1, 0, 2])
+  assert.deepEqual([await found('UPDATE'), await found('update finance'), await found('disks finance'), await found('completed')], [2, 1, 0, 2])
   await found('nothing like it')
   assert.match(view.$('[data-empty]').textContent, /No call matches/)
 })
@@ -270,17 +270,17 @@ test('the detail is beside the list on a wide page and over it on a narrower one
 test('a card on a phone holds the whole call', async () => {
   pageWidth = 400
   const view = await open({ tasks: payload([row({ request: 'check the disks', state: 'failed', problem: true, error: 'no route' })]) })
-  assert.match(view.$('[data-a2a="cards"] li').textContent, /maya → homelab.*12\.0s.*failed.*check the disks.*no route/)
+  assert.match(view.$('[data-a2a="cards"] li').textContent, /lead → homelab.*12\.0s.*failed.*check the disks.*no route/)
   assert.ok(!view.$('[data-a2a="table"]'))
 })
 
 // ── the agent map ────────────────────────────────────────────────────────────
-const star = () => payload(['homelab', 'hassio', 'hone', 'mermes'].map(peer => row({ peer })))
+const star = () => payload(['homelab', 'finance', 'kitchen', 'mailroom'].map(peer => row({ peer })))
 
 test('the busiest agent starts in the middle and every place is inside the map', () => {
   const data = star()
   const pos = page.placeAgents(data.agents, data.edges, {})
-  assert.deepEqual(pos.maya, { x: 0.5, y: 0.5 })
+  assert.deepEqual(pos.lead, { x: 0.5, y: 0.5 })
   assert.ok(Object.values(pos).every(p => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1))
   assert.equal(new Set(Object.values(pos).map(p => p.x.toFixed(3) + p.y.toFixed(3))).size, 5)
   const later = page.placeAgents([...data.agents, 'new'], data.edges, pos)
@@ -296,32 +296,32 @@ test('an agent is dragged, stays there across polls and visits, and the drag doe
   let data = star()
   const view = await open({ tasks: () => data }, storage)
   const before = Object.fromEntries(data.agents.map(a => [a, at(view, a)]))
-  const node = view.$('[data-agent="hassio"]')
+  const node = view.$('[data-agent="finance"]')
   await pointer(node, 'pointerdown', 100, 100)
   await pointer(node, 'pointermove', 140, 130)
   assert.ok(node.hasAttribute('data-dragging'))
   assert.equal(storage.has('layout'), false) // not kept before the drop
   await pointer(node, 'pointerup', 140, 130)
   await click(node) // the browser's click that ends the drag
-  const there = at(view, 'hassio')
-  const clampX = Math.min(before.hassio[0] + 40, 560 - 46), clampY = Math.min(before.hassio[1] + 30, 320 - 40)
+  const there = at(view, 'finance')
+  const clampX = Math.min(before.finance[0] + 40, 560 - 46), clampY = Math.min(before.finance[1] + 30, 320 - 40)
   assert.ok(Math.abs(there[0] - clampX) < 0.2 && Math.abs(there[1] - clampY) < 0.2, String(there))
-  assert.deepEqual([captured, node.hasAttribute('data-dragging'), node.getAttribute('aria-pressed')], [[['hassio', 1]], false, 'false'])
-  data = payload([...data.rows, row({ caller: 'hone', peer: 'mermes' }), row({ caller: 'hone', peer: 'new' }), row({ caller: 'hone', peer: 'hassio' }), row({ caller: 'hone', peer: 'homelab' })])
+  assert.deepEqual([captured, node.hasAttribute('data-dragging'), node.getAttribute('aria-pressed')], [[['finance', 1]], false, 'false'])
+  data = payload([...data.rows, row({ caller: 'kitchen', peer: 'mailroom' }), row({ caller: 'kitchen', peer: 'new' }), row({ caller: 'kitchen', peer: 'finance' }), row({ caller: 'kitchen', peer: 'homelab' })])
   await view.poll()
-  assert.deepEqual(at(view, 'hassio'), there)
-  for (const a of ['maya', 'homelab', 'hone', 'mermes']) assert.deepEqual(at(view, a), before[a], a + ' moved by new traffic')
+  assert.deepEqual(at(view, 'finance'), there)
+  for (const a of ['lead', 'homelab', 'kitchen', 'mailroom']) assert.deepEqual(at(view, a), before[a], a + ' moved by new traffic')
   assert.ok(view.$('[data-agent="new"]'))
   const again = await open({ tasks: data }, storage)
-  assert.deepEqual(at(again, 'hassio'), there)
+  assert.deepEqual(at(again, 'finance'), there)
   await click(button(again, 'Reset layout'))
-  assert.notDeepEqual(at(again, 'hassio'), there)
+  assert.notDeepEqual(at(again, 'finance'), there)
   assert.deepEqual([storage.get('layout'), !!button(again, 'Reset layout')], [{}, false])
 })
 
 test('a press that hardly moves is a click: it filters by the agent, and again shows all', async () => {
   const view = await open({ tasks: star() })
-  const node = view.$('[data-agent="hassio"]')
+  const node = view.$('[data-agent="finance"]')
   for (const [pressed, rows] of [['true', 1], ['false', 4]]) {
     await pointer(node, 'pointerdown', 100, 100)
     await pointer(node, 'pointermove', 102, 101)
@@ -334,22 +334,22 @@ test('a press that hardly moves is a click: it filters by the agent, and again s
 
 test('only the primary button drags, and a cancelled drag goes back', async () => {
   const view = await open({ tasks: star() })
-  const node = view.$('[data-agent="hassio"]')
-  const start = at(view, 'hassio')
+  const node = view.$('[data-agent="finance"]')
+  const start = at(view, 'finance')
   await pointer(node, 'pointerdown', 100, 100, { button: 2 })
   await pointer(node, 'pointermove', 30, 30)
-  assert.deepEqual(at(view, 'hassio'), start)
+  assert.deepEqual(at(view, 'finance'), start)
   await pointer(node, 'pointerdown', 100, 100)
   await pointer(node, 'pointermove', 60, 60)
   await pointer(node, 'pointermove', 0, 0, { pointerId: 2 }) // another finger
-  assert.notDeepEqual(at(view, 'hassio'), start)
+  assert.notDeepEqual(at(view, 'finance'), start)
   await pointer(node, 'pointercancel', 60, 60)
-  assert.deepEqual([at(view, 'hassio'), view.ctx.storage_.has('layout')], [start, false])
+  assert.deepEqual([at(view, 'finance'), view.ctx.storage_.has('layout')], [start, false])
 })
 
 test('a finger on an agent does not scroll the page, elsewhere on the map it does', async () => {
   const view = await open({ tasks: star() })
-  const node = view.$('[data-agent="hassio"]')
+  const node = view.$('[data-agent="finance"]')
   const scrolls = el => { const ev = new window.Event('touchmove', { bubbles: true, cancelable: true }); el.dispatchEvent(ev); return !ev.defaultPrevented }
   assert.equal(scrolls(view.$('svg')), true)
   await pointer(node, 'pointerdown', 100, 100)
@@ -360,15 +360,15 @@ test('a finger on an agent does not scroll the page, elsewhere on the map it doe
 
 test('the arrow keys move an agent up to the edge and say so', async () => {
   const view = await open({ tasks: star() })
-  const node = view.$('[data-agent="maya"]')
-  const [x, y] = at(view, 'maya')
+  const node = view.$('[data-agent="lead"]')
+  const [x, y] = at(view, 'lead')
   await key(node, 'ArrowRight')
   await key(node, 'ArrowUp')
-  assert.deepEqual(at(view, 'maya'), [x + 15, y - 15])
-  assert.equal(view.$('[aria-live]').textContent, 'maya moved up')
+  assert.deepEqual(at(view, 'lead'), [x + 15, y - 15])
+  assert.equal(view.$('[aria-live]').textContent, 'lead moved up')
   for (let i = 0; i < 40; i++) await key(node, 'ArrowLeft')
-  assert.equal(at(view, 'maya')[0], 46)
-  assert.equal(view.$('[aria-live]').textContent, 'maya is at the edge')
+  assert.equal(at(view, 'lead')[0], 46)
+  assert.equal(view.$('[aria-live]').textContent, 'lead is at the edge')
   await key(node, 'Enter')
   assert.equal(node.getAttribute('aria-pressed'), 'true')
 })
@@ -409,7 +409,7 @@ test('an unusable stored choice is ignored', async () => {
 })
 
 // ── notifications ────────────────────────────────────────────────────────────
-const item = over => ({ key: 'a', kind: 'question', caller: 'maya', peer: 'homelab', text: 'Which disk?', session: 'chat-1', session_profile: 'default', ...over })
+const item = over => ({ key: 'a', kind: 'question', caller: 'lead', peer: 'homelab', text: 'Which disk?', session: 'chat-1', session_profile: 'default', ...over })
 async function watch(items, { away = false, storage = new Map() } = {}) {
   const ctx = makeCtx({ attention: items instanceof Error ? items : { ok: true, items } }, storage)
   const native = []
