@@ -1,0 +1,118 @@
+From 087399ae2c10b36f6b0365a10f0c2be482282b32 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:37:43 +0000
+Subject: [PATCH 72/77] fix(a2a): an abandoned turn's task never takes the next
+ task's reply
+
+Drain the abandoned turns before picking the task a reply belongs to, and map a resumed turn's own message id to its task. A file the sandbox does not mount is named by its host path. test_a2a_rpc_url expects one card fetch: the card is cached. One resume test waits for the store instead of racing it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/adapter.py         |  6 ++++--
+ tests/plugins/test_a2a_abandoned_turn.py | 11 ++++++++++-
+ tests/plugins/test_a2a_files.py          |  6 ++++++
+ tests/plugins/test_a2a_resume.py         |  2 ++
+ tests/plugins/test_a2a_rpc_url.py        |  3 ++-
+ 5 files changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 1b48feb948..2b542420ea 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -193,7 +193,7 @@ def _agent_path(path: Path) -> str:
+     """The path as the agent's terminal sees it (a sandboxed backend mounts the cache elsewhere)."""
+     with contextlib.suppress(Exception):
+         from terminal_backends.credential_files import to_agent_visible_cache_path
+-        return to_agent_visible_cache_path(str(path))
++        return to_agent_visible_cache_path(str(path)) or str(path)  # None: the cache is not mounted in the sandbox
+     return str(path)
+ 
+ 
+@@ -1656,6 +1656,7 @@ class A2AAdapter(BasePlatformAdapter):
+     def _running_task_of(self, context_id: str) -> str:
+         """The oldest pending task of ``context_id`` still waiting for its reply (the one whose turn runs)."""
+         with self._pending_lock:
++            self._drain_abandoned_locked()  # an abandoned turn's task must not take the next task's reply
+             return next((tid for tid in self._pending_order.get(context_id, ())
+                          if tid in self._pending and not self._pending[tid][1].done() and tid not in self._deferred), "")
+ 
+@@ -1725,7 +1726,8 @@ class A2AAdapter(BasePlatformAdapter):
+ 
+     def on_processing_abandoned(self, event: MessageEvent) -> None:
+         """Finalizer path: note this exact task lock-free, then let the loop fail its waiter."""
+-        task_id, source = str(getattr(event, "message_id", "") or ""), getattr(event, "source", None)
++        task_id = resume.task_of(str(getattr(event, "message_id", "") or ""))  # a resumed turn has its own id
++        source = getattr(event, "source", None)
+         if not task_id or source is None:
+             return
+         self._abandoned.append((task_id, str(getattr(source, "chat_id", "") or "")))
+diff --git a/tests/plugins/test_a2a_abandoned_turn.py b/tests/plugins/test_a2a_abandoned_turn.py
+index c54fc63a60..4b42f97c32 100644
+--- a/tests/plugins/test_a2a_abandoned_turn.py
++++ b/tests/plugins/test_a2a_abandoned_turn.py
+@@ -8,7 +8,7 @@ from types import SimpleNamespace
+ 
+ from gateway.config import PlatformConfig
+ from gateway.platforms.event import abandon_processing
+-from plugins.platforms.a2a import protocol
++from plugins.platforms.a2a import protocol, resume
+ from plugins.platforms.a2a.adapter import A2AAdapter
+ from tests.loopback_ports import listen_port
+ 
+@@ -110,3 +110,12 @@ def test_loop_fails_the_abandoned_waiter_without_another_reply():
+         return fut.result(timeout=0)
+ 
+     assert asyncio.run(run()) == _ABANDONED
++
++
++def test_an_abandoned_resumed_turn_fails_its_task():
++    """A turn resumed after a restart carries an id of its own (``resume.turn_id``), not the task id."""
++    adapter = A2AAdapter(PlatformConfig(enabled=True))
++    fut = adapter._add_pending("task-1", "ctx")
++    abandon_processing(adapter, _event(resume.turn_id("task-1", 1), "ctx"))
++    adapter._drain_abandoned()
++    assert fut.result(timeout=0) == _ABANDONED
+diff --git a/tests/plugins/test_a2a_files.py b/tests/plugins/test_a2a_files.py
+index 0395f21686..369baf7081 100644
+--- a/tests/plugins/test_a2a_files.py
++++ b/tests/plugins/test_a2a_files.py
+@@ -244,3 +244,9 @@ def test_cleanup_removes_only_entries_older_than_7_days():
+     assert contextvars.copy_context().run(exchange.cleanup, None, exchange.MAX_AGE_SECONDS, later) == 2
+     assert young_ex.exists() and young_in.exists()
+     assert not old_ex.exists() and not old_in.exists() and not old_ex.parent.exists()
++
++
++def test_a_file_path_the_sandbox_does_not_mount_is_named_by_its_host_path(monkeypatch):
++    from plugins.platforms.a2a.adapter import _agent_path
++    monkeypatch.setattr("terminal_backends.credential_files.to_agent_visible_cache_path", lambda _path: None)
++    assert _agent_path(Path("/srv/cache/report.txt")) == "/srv/cache/report.txt"
+diff --git a/tests/plugins/test_a2a_resume.py b/tests/plugins/test_a2a_resume.py
+index 4f924a5d7f..6400db7fc4 100644
+--- a/tests/plugins/test_a2a_resume.py
++++ b/tests/plugins/test_a2a_resume.py
+@@ -777,6 +777,8 @@ def test_a_turn_the_gateway_parked_at_startup_does_not_fail_the_task(monkeypatch
+         adapter.gateway_runner._startup_restore_queue.clear()
+         event._hermes_startup_restore_replay = True  # as _drain_startup_restore_queue marks it
+         bw._on_loop(adapter, adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS))
++        # The task's waiter thread stores the end of the turn, a moment after the hook returned.
++        wait_until(lambda: bw._get_task(url, task["id"])["status"]["state"] != protocol.STATE_WORKING, what="the task's end")
+         return parked, bw._get_task(url, task["id"])["status"]["state"]
+ 
+     assert bw._live(adapter, flow) == (protocol.STATE_WORKING, protocol.STATE_FAILED)
+diff --git a/tests/plugins/test_a2a_rpc_url.py b/tests/plugins/test_a2a_rpc_url.py
+index 2cb425a45d..9c25b1c492 100644
+--- a/tests/plugins/test_a2a_rpc_url.py
++++ b/tests/plugins/test_a2a_rpc_url.py
+@@ -55,7 +55,8 @@ def test_call_orchestrate_and_discover_agree_on_endpoint(monkeypatch, advertised
+     assert "ok" in tools.a2a_call({"agent": base, "message": "hi"})
+     assert f"URL: {base}{path}" in tools.a2a_discover({"url": base}).splitlines()
+     card_url = base + "/.well-known/agent-card.json"
+-    assert gets == [(card_url, "Bearer test-token")] * 2 + [(card_url, None)] * 2
++    # The two calls with the token share one kept card; the tokenless call has its own; discover always fetches.
++    assert gets == [(card_url, "Bearer test-token")] + [(card_url, None)] * 2
+     assert posts == [
+         (base + path, "Bearer test-token", card_tenant or "configured"),
+         (base + path, "Bearer test-token", card_tenant or "configured"),
+-- 
+2.47.3
+

@@ -1,7 +1,7 @@
-From ef3e95f8690b0a196f5110ec03ebd695d303423a Mon Sep 17 00:00:00 2001
+From c0223349a88114cba0db1985ad058acf24fe7fb5 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:14:38 +0000
-Subject: [PATCH 48/71] fix(a2a): returned [A2A_FILE] files pass the outbound
+Subject: [PATCH 48/77] fix(a2a): returned [A2A_FILE] files pass the outbound
  file guard
 
 A peer agent could hard-link a credential file (a profile's .env) into
@@ -26,7 +26,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  4 files changed, 140 insertions(+), 19 deletions(-)
 
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 29599690b6..28d9e76761 100644
+index 12730c59dd..f7f5593e19 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -254,13 +254,15 @@ def _return_files_hint(context_id: str) -> str:
@@ -50,7 +50,7 @@ index 29599690b6..28d9e76761 100644
  
  
  class A2ARequestHandler(BaseHTTPRequestHandler):
-@@ -1146,9 +1148,13 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1165,9 +1167,13 @@ class A2AAdapter(BasePlatformAdapter):
          Returns (reply, result file Parts): the reply's ``[A2A_FILE]`` lines and the turn's
          attachments become files (refusals become notes in the reply)."""
          files: list[dict] = []

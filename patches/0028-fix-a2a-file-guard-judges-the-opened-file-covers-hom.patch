@@ -1,7 +1,7 @@
-From af45f785d92338f93ec9ce0775623a959a252825 Mon Sep 17 00:00:00 2001
+From e6ebc1da69c60097775bddf466cfc9fb7239ef86 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 22:29:34 +0000
-Subject: [PATCH 28/71] fix(a2a): file guard judges the opened file, covers
+Subject: [PATCH 28/77] fix(a2a): file guard judges the opened file, covers
  home credential files and audits every protected file
 
 - check_outbound opens each file (O_NOFOLLOW) and judges what was opened: type, size, identity
@@ -218,10 +218,10 @@ index ed5113b6e9..eb6c8f029c 100644
  
  
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index b6ac1dccb6..3bee2bd818 100644
+index cfd01c2d2b..262e27fee3 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -249,7 +249,8 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -276,7 +276,8 @@ def a2a_call(args: dict, **_: Any) -> str:
          try:
              files = exchange.check_outbound(args["files"])
          except exchange.ProtectedFile as e:
@@ -232,7 +232,7 @@ index b6ac1dccb6..3bee2bd818 100644
          except ValueError as e:
              return f"Error: {e}; nothing was sent."
 diff --git a/scripts/boundary_lint_baseline.json b/scripts/boundary_lint_baseline.json
-index 7f6fc65803..e9ed1bfc58 100644
+index 0778998abc..6ef0b6b74a 100644
 --- a/scripts/boundary_lint_baseline.json
 +++ b/scripts/boundary_lint_baseline.json
 @@ -241,7 +241,10 @@

@@ -179,6 +179,7 @@ out="$(run install --root "$r" --monitor app)"; rc=$?
 w="$r/plugins/a2a-monitor"; d="$r/desktop-plugins/a2a-monitor"
 check "--monitor app: package, a2a_tasks.py and marker present" bash -c "[[ $rc == 0 && -f '$w/plugin.yaml' && -f '$w/dashboard/plugin_api.py' && -f '$w/dashboard/dist/index.js' && -f '$w/dashboard/a2a_tasks.py' && -f '$w/$MM' ]]"
 check "--monitor app: the installed package has no desktop/" test ! -e "$w/desktop"
+check "--monitor app: the tab for hermes dashboard is hidden, its script registers nothing visible" bash -c "python3 -c \"import json,sys; m=json.load(open(sys.argv[1])); sys.exit(not (m['tab']['hidden'] is True and m['entry'] == 'dist/index.js' and 'css' not in m))\" '$w/dashboard/manifest.json' && [[ ! -e '$w/dashboard/dist/style.css' ]] && grep -q 'register(\"a2a-monitor\", () => null)' '$w/dashboard/dist/index.js'"
 check "--monitor app: page placed, identical to the source, with our marker" bash -c "[[ -f '$d/$MM' ]] && cmp -s '$PJS' '$d/plugin.js'"
 check "--monitor app: no .hermes-package.json written anywhere" test -z "$(find "$r" -name .hermes-package.json)"
 check "--monitor app: a2a-monitor enabled in the root config, foo kept" bash -c "$(declare -f has_mon enabled_list); has_mon '$r/config.yaml' && enabled_list '$r/config.yaml' | grep -qx foo"

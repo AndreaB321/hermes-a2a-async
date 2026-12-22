@@ -1,7 +1,7 @@
-From fb300e9fe019fc528d03f546df7fa51ad6b9f13b Mon Sep 17 00:00:00 2001
+From 5d766eea955c1a6d94403d5a5b8bc4444a237c78 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:25:15 +0000
-Subject: [PATCH 54/71] fix(a2a): one terminal state wins when CancelTask races
+Subject: [PATCH 54/77] fix(a2a): one terminal state wins when CancelTask races
  the final reply
 
 CancelTask wrote CANCELED to the store before resolving the caller's Future;
@@ -21,10 +21,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  4 files changed, 128 insertions(+), 18 deletions(-)
 
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 717afa2dd7..38bcea6b9f 100644
+index a1531aa003..05748b40fb 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -1035,7 +1035,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1054,7 +1054,7 @@ class A2AAdapter(BasePlatformAdapter):
              self._activate_task(task_id)
              try:
                  reply, state = self._forward_to_profile(agent, peer, context_id, framed, input_id=input_id or task_id)
@@ -33,7 +33,7 @@ index 717afa2dd7..38bcea6b9f 100644
                  return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"], files=files), None
              finally:
                  self._pop_pending(task_id)
-@@ -1145,14 +1145,21 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1164,14 +1164,21 @@ class A2AAdapter(BasePlatformAdapter):
                  protocol.STATE_COMPLETED if completed else protocol.STATE_FAILED)
  
      def _record_outcome(self, task_id: str, context_id: str, peer: str, state: str, reply: str,
@@ -60,7 +60,7 @@ index 717afa2dd7..38bcea6b9f 100644
              reply, files, protected = self._scope_ctx.copy().run(_export_results, task_id, context_id, reply, attachments)
          for real, category in protected:
              security.audit("outbound", peer, task_id, f"file refused ({category}): {real}",
-@@ -1166,7 +1173,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1185,7 +1192,8 @@ class A2AAdapter(BasePlatformAdapter):
                  m.record_latency(time.time() - started)
          else:
              m.tasks_failed += 1
@@ -70,7 +70,7 @@ index 717afa2dd7..38bcea6b9f 100644
          if callback_url := self.tasks.pop_push_url(task_id):
              # Off this thread: it writes the caller's reply or the stream's terminal events next, and a
              # slow callback would hold them for the POST's timeout. In this profile's scope, as the waiter.
-@@ -1177,7 +1185,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1196,7 +1204,7 @@ class A2AAdapter(BasePlatformAdapter):
              except RuntimeError:
                  protocol.metrics.push_failed += 1
                  logger.exception("A2A: push notification for task %s not sent: no thread", task_id)
@@ -79,7 +79,7 @@ index 717afa2dd7..38bcea6b9f 100644
  
      def _finalize_task(self, pending: dict, state: str, reply: str) -> tuple[str, str]:
          """Record a dispatched task's outcome; returns (state, reply) after redaction and
-@@ -1188,7 +1196,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1207,7 +1215,8 @@ class A2AAdapter(BasePlatformAdapter):
              stripped = reply.lstrip()
              if state == protocol.STATE_COMPLETED and stripped.upper().startswith(protocol.INPUT_REQUIRED_MARKER):
                  state, reply = protocol.STATE_INPUT_REQUIRED, stripped[len(protocol.INPUT_REQUIRED_MARKER):].strip()
@@ -89,7 +89,7 @@ index 717afa2dd7..38bcea6b9f 100644
              return state, reply
          finally:
              self._pop_pending(task_id)
-@@ -1371,7 +1380,11 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1390,7 +1399,11 @@ class A2AAdapter(BasePlatformAdapter):
              baseline = self._bg_baseline.get(task_id) if queued_behind is not None else None
              owned = (sorted(self._scope_ctx.copy().run(_session_processes, session_key) - baseline)
                       if baseline is not None else [])

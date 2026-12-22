@@ -1,0 +1,152 @@
+From 3174ecd03abe8427e7e6d24c58eadc7173ea4a4d Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:08:38 +0000
+Subject: [PATCH 76/77] feat(a2a): name the calling chat and the turn in the
+ audit log
+
+The caller's request line carries the id of the chat the call was made from, and the serving side's
+request and refusal lines carry the turn of the conversation and its limit, so a tool that shows the
+calls can open the chat of one and say how near a conversation is to the anti-loop limit.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/README.md        |  4 +++-
+ plugins/platforms/a2a/adapter.py       |  6 ++++--
+ plugins/platforms/a2a/security.py      |  3 ++-
+ plugins/platforms/a2a/tools.py         |  8 ++++++-
+ tests/plugins/test_a2a_audit_fields.py | 30 ++++++++++++++++++++++----
+ 5 files changed, 42 insertions(+), 9 deletions(-)
+
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 672f3136fb..6ad52da16f 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -349,7 +349,9 @@ tool-progress lines and plugin or system messages never become progress.
+   `a2a_audit.jsonl.1`, replacing the previous one).
+   Each line has `ts`, `direction`, `peer`, `task_id` and `summary`, plus, when known: `event`
+   (`request`, `outcome`, `reply`, `refused`), `message_id`, `mode` (`blocking` or `async`), `state`,
+-  `context_id`, `agent` (the addressed agent's slug) and `rpc_id`. The caller's `outcome` line carries
++  `context_id`, `agent` (the addressed agent's slug), `rpc_id`, `session` (on the caller's `request`
++  line: the id of the chat the call was made from) and `turn` (on the serving side: `<turn of the
++  context>/<limit>`). The caller's `outcome` line carries
+   the request's JSON-RPC id (`rpc_id`, the `task_id` of its `request` line) and the peer's task id and state.
+ - Conversations persist to `~/.hermes/a2a_conversations/` — they survive context
+   compaction and restarts (`a2a_history` recalls them). A log idle for 30 days loses its messages;
+diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
+index 2b542420ea..b85ffc890f 100644
+--- a/plugins/platforms/a2a/adapter.py
++++ b/plugins/platforms/a2a/adapter.py
+@@ -1039,14 +1039,16 @@ class A2AAdapter(BasePlatformAdapter):
+             logger.warning("A2A: anti-loop triggered for context %s (turn %d > %d)", context_id, turn, max_turns)
+             refusal = (f"Anti-loop protection: context {context_id} exceeded "
+                        f"{max_turns} turns. Start a new context or increase A2A_MAX_PINGPONG_TURNS.")
+-            security.audit("inbound", peer, task_id, refusal, state="rejected", context_id=context_id, event="refused")
++            security.audit("inbound", peer, task_id, refusal, state="rejected", context_id=context_id, event="refused",
++                           turn=f"{turn}/{max_turns}")
+             return self._end_task(rec, protocol.STATE_REJECTED, refusal)
+         file_notes = self._scope_ctx.copy().run(self._receive_files, params, context_id, task_id, agent, remote=remote)
+         text = "\n\n".join(filter(None, [text, file_notes]))
+         framed = security.wrap_inbound(peer, text) + "\n\n" + self._scope_ctx.copy().run(_return_files_hint, context_id)
+         security.audit("inbound", peer, task_id, text, message_id=message_id or protocol.extract_message_id(params),
+                        mode="async" if async_mode else "blocking", context_id=context_id,
+-                       agent=self._scope_for_agent(agent)[0], event="request")
++                       agent=self._scope_for_agent(agent)[0], event="request",
++                       turn=f"{turn}/{max_turns}" if turn else "")
+         if not retry:
+             protocol.persist_message(context_id, "user", text, task_id, input_id=input_id or "")
+             protocol.metrics.inbound_total += 1
+diff --git a/plugins/platforms/a2a/security.py b/plugins/platforms/a2a/security.py
+index fac8dc5ca6..e23683892a 100644
+--- a/plugins/platforms/a2a/security.py
++++ b/plugins/platforms/a2a/security.py
+@@ -374,7 +374,8 @@ def post_callback(url: str, body: bytes, headers: dict, *, localhost_mode: bool,
+         return response.status_code  # the peer's body is never read: only the status matters
+ 
+ 
+-_AUDIT_EXTRA = ("message_id", "mode", "state", "context_id", "agent", "rpc_id", "event")
++# ``session``: the calling chat of a request; ``turn``: "<turn of the context>/<limit>" on the serving side.
++_AUDIT_EXTRA = ("message_id", "mode", "state", "context_id", "agent", "rpc_id", "event", "session", "turn")
+ AUDIT_FILE = "a2a_audit.jsonl"  # in the profile home; the clean-up rotates it to ``<name>.1``
+ 
+ 
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 65e397412f..9f3439c9b0 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -219,7 +219,7 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+         rpc_body["params"]["configuration"] = configuration
+     mode = "async" if (configuration or {}).get("returnImmediately") else "blocking"
+     security.audit("outbound", agent_label, rpc_body["id"], safe_message, message_id=rpc_params["message"].get("messageId"),
+-                   mode=mode, context_id=ctx, event="request")
++                   mode=mode, context_id=ctx, event="request", session=_calling_session())
+     try:  # from here on every path writes exactly one outcome line
+         protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
+         protocol.metrics.outbound_total += 1
+@@ -241,6 +241,12 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+     return payload, ctx, rpc_url, rpc_body["id"], tenant
+ 
+ 
++def _calling_session() -> str:
++    """The stored id of the chat this call is made from (the monitor opens it), "" when there is none."""
++    from gateway.session_context import get_session_env
++    return get_session_env("HERMES_SESSION_ID", "") or ""
++
++
+ def _audit_outcome(agent_label: str, rpc_id: str, mode: str, ctx: str, payload: Any = None, error: str = "",
+                    refused: str = "") -> None:
+     """The caller's outcome line of one SendMessage: the peer's task id and state, or the error (redacted
+diff --git a/tests/plugins/test_a2a_audit_fields.py b/tests/plugins/test_a2a_audit_fields.py
+index fef0ec1456..0c016a2552 100644
+--- a/tests/plugins/test_a2a_audit_fields.py
++++ b/tests/plugins/test_a2a_audit_fields.py
+@@ -1,6 +1,6 @@
+-"""A2A audit lines carry ``message_id``, ``mode``, ``state``, ``context_id``, ``agent``, ``rpc_id`` and
+-``event``, so a reporting tool can pair a caller's request with the peer's task and see each task's
+-mode and final state. The five original fields keep their names and meaning."""
++"""A2A audit lines carry ``message_id``, ``mode``, ``state``, ``context_id``, ``agent``, ``rpc_id``,
++``event``, ``session`` and ``turn``, so a reporting tool can pair a caller's request with the peer's task,
++see each task's mode and final state, the chat a call was made from and the turn of its conversation. The five original fields keep their names and meaning."""
+ 
+ from __future__ import annotations
+ 
+@@ -101,6 +101,27 @@ def test_refused_file_line_has_event_refused(monkeypatch, tmp_path):
+     assert (rec["event"], rec["state"]) == ("refused", "refused")
+ 
+ 
++def test_the_request_line_names_the_calling_chat(monkeypatch, peer):
++    from gateway.session_context import clear_session_vars, set_session_vars
++
++    _config(monkeypatch, peer.url, is_async=False)
++    tokens = set_session_vars(platform="local", chat_id="chat-1", session_id="stored-1")
++    try:
++        tools.a2a_call({"agent": "peer", "message": "do the thing"})
++    finally:
++        clear_session_vars(tokens)
++    (req,) = _event("request")
++    (out,) = _event("outcome")
++    assert req["session"] == "stored-1" and "session" not in out
++
++
++def test_a_call_from_outside_a_chat_names_none(monkeypatch, peer):
++    _config(monkeypatch, peer.url, is_async=False)
++    _call({})
++    (req,) = _event("request")
++    assert "session" not in req
++
++
+ # ── both sides of one exchange against a live adapter ───────────────────────
+ 
+ @pytest.mark.parametrize("immediate", [False, True])
+@@ -244,7 +265,8 @@ def test_served_agent_slug_on_the_inbound_line_and_the_anti_loop_refusal(monkeyp
+         msg = protocol.text_message(protocol.ROLE_USER, text, context_id="ctx-loop")
+         adapter._prepare_task({"tenant": "dev", "message": msg}, "peer-x", agent=adapter._agents["dev"])
+     (inb,) = _event("request", direction="inbound")
+-    assert (inb["agent"], inb["peer"], inb["context_id"]) == ("dev", "peer-x", "ctx-loop")
++    assert (inb["agent"], inb["peer"], inb["context_id"], inb["turn"]) == ("dev", "peer-x", "ctx-loop", "1/1")
+     (ref,) = _event("refused")
+     assert (ref["direction"], ref["state"], ref["context_id"]) == ("inbound", "rejected", "ctx-loop")
+     assert ref["summary"].startswith("Anti-loop protection: context ctx-loop exceeded 1 turns.")
++    assert ref["turn"] == "2/1"
+-- 
+2.47.3
+

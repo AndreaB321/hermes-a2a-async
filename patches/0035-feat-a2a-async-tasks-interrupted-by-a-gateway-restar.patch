@@ -1,7 +1,7 @@
-From d87f9fce27e414251e791a440a6c38934c1a4f82 Mon Sep 17 00:00:00 2001
+From 65d3939270fca3b2e9975a16a274e03ba003e19c Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 00:18:19 +0000
-Subject: [PATCH 35/71] feat(a2a): async tasks interrupted by a gateway restart
+Subject: [PATCH 35/77] feat(a2a): async tasks interrupted by a gateway restart
  are resumed once
 
 An admitted async (returnImmediately) inbound task is recorded in
@@ -68,7 +68,7 @@ index bdc8afe2fc..9816a8cc64 100644
  ├── protocol.py      # Agent Card, JSON-RPC framing, task store, persistence
  ├── security.py      # auth/identity, injection filters, redaction, audit
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 27e0218b1b..96e84e849c 100644
+index 0520e17df3..7e4428bee7 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -163,7 +163,8 @@ Chained calls (A -> B -> C): a turn serving an inbound **async** task may call
@@ -104,7 +104,7 @@ index 27e0218b1b..96e84e849c 100644
  during its turn (the text it says before calling tools) becomes the task's
  latest status message, in state `TASK_STATE_WORKING`: `GetTask` returns it in
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index b00240175f..bdbf6909e7 100644
+index 59eb8d71ad..a3cbec563c 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -32,7 +32,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
@@ -116,7 +116,7 @@ index b00240175f..bdbf6909e7 100644
  
  logger = logging.getLogger(__name__)
  
-@@ -490,7 +490,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -495,7 +495,8 @@ class A2AAdapter(BasePlatformAdapter):
              logger.error("A2A: exposed on non-loopback bind %s with no A2A_TRUSTED_PEERS; every dispatch will be refused (403). "
                           "Set A2A_TRUSTED_PEERS, or A2A_ALLOW_ALL_USERS=true for a trusted network.", self.host)
          self._wire_plugin_handlers(None)  # plugin-registered native handlers
@@ -126,7 +126,7 @@ index b00240175f..bdbf6909e7 100644
          self._follower = follower.start_follower(self._scope_ctx)
          scope = self._scope_ctx.copy()
          _daemon_thread(lambda: scope.run(follower.cleanup_files), "a2a-files-cleanup")
-@@ -510,8 +511,9 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -515,8 +516,9 @@ class A2AAdapter(BasePlatformAdapter):
              self._httpd = None
          # Fail any in-flight replies so blocked HTTP threads don't hang.
          with self._pending_lock:
@@ -138,7 +138,7 @@ index b00240175f..bdbf6909e7 100644
              self._pending.clear()
              self._pending_order.clear()
              self._active_tasks.clear()
-@@ -879,14 +881,22 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -898,14 +900,22 @@ class A2AAdapter(BasePlatformAdapter):
  
      def _finish_async(self, pending: dict) -> None:
          """Waiter thread of a return-immediately task: record the agent's final reply whenever it
@@ -167,7 +167,7 @@ index b00240175f..bdbf6909e7 100644
  
      def _scope_for_agent(self, agent: Optional[dict]) -> tuple[str, str]:
          row = agent or self._agents[""]
-@@ -987,6 +997,14 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1006,6 +1016,14 @@ class A2AAdapter(BasePlatformAdapter):
                  return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"], files=files), None
              finally:
                  self._pop_pending(task_id)
@@ -182,7 +182,7 @@ index b00240175f..bdbf6909e7 100644
          if self._loop is None or self._message_handler is None:
              return self._end_task(rec, protocol.STATE_FAILED, "Agent gateway not ready to accept A2A tasks.")
          fut = self._add_pending(task_id, context_id)
-@@ -1008,7 +1026,9 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1027,7 +1045,9 @@ class A2AAdapter(BasePlatformAdapter):
              with self._pending_lock:
                  self._async_tasks[task_id] = (context_id, session_key, time.time())
                  self._async_contexts[context_id] = task_id
@@ -193,7 +193,7 @@ index b00240175f..bdbf6909e7 100644
          try:
              asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
          except Exception as e:  # any failure to hand the task over is answered as a failed task
-@@ -1019,6 +1039,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1038,6 +1058,7 @@ class A2AAdapter(BasePlatformAdapter):
              finally:
                  self._pop_pending(task_id)
                  self._release_async(task_id)
@@ -201,7 +201,7 @@ index b00240175f..bdbf6909e7 100644
          self.tasks.set_state(task_id, protocol.STATE_WORKING)
          pending = {"task_id": task_id, "context_id": context_id, "peer": peer, "future": fut, "created_iso": rec["created_iso"], "started": time.time()}
          if async_mode:
-@@ -1245,6 +1266,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1264,6 +1285,8 @@ class A2AAdapter(BasePlatformAdapter):
                                                    (updates, self._progress_emitter(handler, task_id, rec["context_id"], req_id)))
              finally:
                  self.tasks.unlisten(task_id, updates)
@@ -210,7 +210,7 @@ index b00240175f..bdbf6909e7 100644
              done = self.tasks.get(task_id, *self._task_scope(agent, peer)) or {}
              self._emit_terminal(handler, task_id, rec["context_id"], state, reply, req_id=req_id, files=done.get("files"))
          except (BrokenPipeError, ConnectionResetError):
-@@ -1598,6 +1621,9 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1628,6 +1651,9 @@ class A2AAdapter(BasePlatformAdapter):
                  self._complete_reply(awaiting, _streamed if held is None else held)
          elif task_id and (held := self._take_deferred(task_id)) is not None:
              self._complete_reply(task_id, held)  # final text + attachments are in

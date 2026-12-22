@@ -193,7 +193,7 @@ def _agent_path(path: Path) -> str:
     """The path as the agent's terminal sees it (a sandboxed backend mounts the cache elsewhere)."""
     with contextlib.suppress(Exception):
         from terminal_backends.credential_files import to_agent_visible_cache_path
-        return to_agent_visible_cache_path(str(path))
+        return to_agent_visible_cache_path(str(path)) or str(path)  # None: the cache is not mounted in the sandbox
     return str(path)
 
 
@@ -357,6 +357,8 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
             return self._error(403, None, protocol.ERR_UNAUTHORIZED, refusal)
         try:
             length = int(self.headers.get("Content-Length", 0))
+            if length < 0:  # rfile.read(-1) reads to EOF, skipping the _MAX_BODY cap
+                return self._error(400, None, protocol.ERR_PARSE, "invalid Content-Length")
             if length > _MAX_BODY:
                 return self._error(413, None, protocol.ERR_PARSE, "payload too large")
             req = json.loads((self.rfile.read(length) if length else b"{}").decode("utf-8"))
@@ -449,6 +451,9 @@ class A2AAdapter(BasePlatformAdapter):
         self._context_owners: OrderedDict[str, str] = OrderedDict()
         self._context_owners_lock = threading.Lock()
         self._pending_lock = threading.Lock()
+        # (task_id, context_id) of turns a finalizer abandoned. Appended without a lock (the
+        # finalizer may run while this thread holds _pending_lock); drained under it.
+        self._abandoned: deque[tuple[str, str]] = deque()
         # Return-immediately tasks still running: task_id -> (context_id, session_key, started), and
         # context_id -> task_id (one live async task per context; a new message there is refused).
         self._async_tasks: dict[str, tuple[str, str, float]] = {}
@@ -814,12 +819,26 @@ class A2AAdapter(BasePlatformAdapter):
         entry[1].set_result((state, text))
         return True
 
+    def _drain_abandoned_locked(self) -> None:
+        """Fail each abandoned task, so a later reply in its context reaches the next waiter."""
+        while self._abandoned:
+            task_id, context_id = self._abandoned.popleft()
+            entry = self._pending.get(task_id)
+            if entry is not None and entry[0] == context_id:
+                self._resolve_locked(task_id, protocol.STATE_FAILED, "[agent processing abandoned]")
+
+    def _drain_abandoned(self) -> None:
+        with self._pending_lock:
+            self._drain_abandoned_locked()
+
     def _resolve_task(self, task_id: str, state: str, text: str) -> bool:
         with self._pending_lock:
+            self._drain_abandoned_locked()
             return self._resolve_locked(task_id, state, text)
 
     def _resolve_oldest_for_context(self, context_id: str, state: str, text: str) -> bool:
         with self._pending_lock:
+            self._drain_abandoned_locked()
             return any(self._resolve_locked(tid, state, text) for tid in self._pending_order.get(context_id, ()))
 
     def note_progress(self, context_id: str, text: str) -> bool:
@@ -1020,14 +1039,16 @@ class A2AAdapter(BasePlatformAdapter):
             logger.warning("A2A: anti-loop triggered for context %s (turn %d > %d)", context_id, turn, max_turns)
             refusal = (f"Anti-loop protection: context {context_id} exceeded "
                        f"{max_turns} turns. Start a new context or increase A2A_MAX_PINGPONG_TURNS.")
-            security.audit("inbound", peer, task_id, refusal, state="rejected", context_id=context_id, event="refused")
+            security.audit("inbound", peer, task_id, refusal, state="rejected", context_id=context_id, event="refused",
+                           turn=f"{turn}/{max_turns}")
             return self._end_task(rec, protocol.STATE_REJECTED, refusal)
         file_notes = self._scope_ctx.copy().run(self._receive_files, params, context_id, task_id, agent, remote=remote)
         text = "\n\n".join(filter(None, [text, file_notes]))
         framed = security.wrap_inbound(peer, text) + "\n\n" + self._scope_ctx.copy().run(_return_files_hint, context_id)
         security.audit("inbound", peer, task_id, text, message_id=message_id or protocol.extract_message_id(params),
                        mode="async" if async_mode else "blocking", context_id=context_id,
-                       agent=self._scope_for_agent(agent)[0], event="request")
+                       agent=self._scope_for_agent(agent)[0], event="request",
+                       turn=f"{turn}/{max_turns}" if turn else "")
         if not retry:
             protocol.persist_message(context_id, "user", text, task_id, input_id=input_id or "")
             protocol.metrics.inbound_total += 1
@@ -1637,6 +1658,7 @@ class A2AAdapter(BasePlatformAdapter):
     def _running_task_of(self, context_id: str) -> str:
         """The oldest pending task of ``context_id`` still waiting for its reply (the one whose turn runs)."""
         with self._pending_lock:
+            self._drain_abandoned_locked()  # an abandoned turn's task must not take the next task's reply
             return next((tid for tid in self._pending_order.get(context_id, ())
                          if tid in self._pending and not self._pending[tid][1].done() and tid not in self._deferred), "")
 
@@ -1703,6 +1725,18 @@ class A2AAdapter(BasePlatformAdapter):
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         return {"name": f"a2a:{chat_id}", "type": "dm"}
+
+    def on_processing_abandoned(self, event: MessageEvent) -> None:
+        """Finalizer path: note this exact task lock-free, then let the loop fail its waiter."""
+        task_id = resume.task_of(str(getattr(event, "message_id", "") or ""))  # a resumed turn has its own id
+        source = getattr(event, "source", None)
+        if not task_id or source is None:
+            return
+        self._abandoned.append((task_id, str(getattr(source, "chat_id", "") or "")))
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):  # loop may close after the check
+                loop.call_soon_threadsafe(self._drain_abandoned)
 
     def _gateway_draining(self) -> bool:
         """The gateway runner is stopping/restarting (same signal as gateway/wake.py ``_runner_draining``)."""

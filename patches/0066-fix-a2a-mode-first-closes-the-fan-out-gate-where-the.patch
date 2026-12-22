@@ -1,7 +1,7 @@
-From 90119d1b0f31acde05658322cf13748cb295d51b Mon Sep 17 00:00:00 2001
+From b07faa72c45ba93c030ddbae8052d06e35095167 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:51:38 +0000
-Subject: [PATCH 66/71] fix(a2a): mode first closes the fan-out gate where the
+Subject: [PATCH 66/77] fix(a2a): mode first closes the fan-out gate where the
  first success is recorded
 
 In a blocking a2a_orchestrate in mode first, the tool's thread closed the
@@ -20,10 +20,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 82 insertions(+), 8 deletions(-)
 
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 84467bd3b0..7212ed489b 100644
+index f6d7222283..c1a8c0381a 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -804,12 +804,19 @@ def _match_peers_by_capability(capability: str) -> list[tuple[str, dict]]:
+@@ -831,12 +831,19 @@ def _match_peers_by_capability(capability: str) -> list[tuple[str, dict]]:
  
  
  class _FanoutGate:
@@ -46,7 +46,7 @@ index 84467bd3b0..7212ed489b 100644
  
  
  _FANOUT_GATE: contextvars.ContextVar[Optional[_FanoutGate]] = contextvars.ContextVar("a2a_fanout_gate", default=None)
-@@ -826,8 +833,10 @@ def _call_peer_sync(agent_name: str, peer_entry: dict, message: str, context_id:
+@@ -853,8 +860,10 @@ def _call_peer_sync(agent_name: str, peer_entry: dict, message: str, context_id:
          gate = _FANOUT_GATE.get()
          with gate.lock if gate else contextlib.nullcontext():
              if not (gate and gate.closed):
@@ -59,7 +59,7 @@ index 84467bd3b0..7212ed489b 100644
          _cancel_late_task(agent_name, payload, rpc_url, tenant)
          return (agent_name, LATE_REPLY)
      except Exception as e:
-@@ -887,7 +896,7 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
+@@ -914,7 +923,7 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
      """Mode first returns at the first success without waiting for the calls still running: their
      replies are discarded (``_call_peer_sync``) and each thread ends when its HTTP call does."""
      results: list[tuple[str, str]] = []
@@ -68,7 +68,7 @@ index 84467bd3b0..7212ed489b 100644
      calls: queue.SimpleQueue = queue.SimpleQueue()
      done: queue.SimpleQueue = queue.SimpleQueue()
      for name, entry in matches:  # each call keeps this call's profile and session scope
-@@ -913,13 +922,13 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
+@@ -940,13 +949,13 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
              threading.Thread(target=work, name=f"a2a-fanout-{i}", daemon=True).start()
          for _ in matches:
              results.append(done.get())

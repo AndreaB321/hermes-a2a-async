@@ -1,6 +1,6 @@
-"""A2A audit lines carry ``message_id``, ``mode``, ``state``, ``context_id``, ``agent``, ``rpc_id`` and
-``event``, so a reporting tool can pair a caller's request with the peer's task and see each task's
-mode and final state. The five original fields keep their names and meaning."""
+"""A2A audit lines carry ``message_id``, ``mode``, ``state``, ``context_id``, ``agent``, ``rpc_id``,
+``event``, ``session`` and ``turn``, so a reporting tool can pair a caller's request with the peer's task,
+see each task's mode and final state, the chat a call was made from and the turn of its conversation. The five original fields keep their names and meaning."""
 
 from __future__ import annotations
 
@@ -99,6 +99,27 @@ def test_refused_file_line_has_event_refused(monkeypatch, tmp_path):
     assert _call({"files": [str(secret)]}).startswith("Error:")
     (rec,) = _lines()
     assert (rec["event"], rec["state"]) == ("refused", "refused")
+
+
+def test_the_request_line_names_the_calling_chat(monkeypatch, peer):
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    _config(monkeypatch, peer.url, is_async=False)
+    tokens = set_session_vars(platform="local", chat_id="chat-1", session_id="stored-1")
+    try:
+        tools.a2a_call({"agent": "peer", "message": "do the thing"})
+    finally:
+        clear_session_vars(tokens)
+    (req,) = _event("request")
+    (out,) = _event("outcome")
+    assert req["session"] == "stored-1" and "session" not in out
+
+
+def test_a_call_from_outside_a_chat_names_none(monkeypatch, peer):
+    _config(monkeypatch, peer.url, is_async=False)
+    _call({})
+    (req,) = _event("request")
+    assert "session" not in req
 
 
 # ── both sides of one exchange against a live adapter ───────────────────────
@@ -244,7 +265,8 @@ def test_served_agent_slug_on_the_inbound_line_and_the_anti_loop_refusal(monkeyp
         msg = protocol.text_message(protocol.ROLE_USER, text, context_id="ctx-loop")
         adapter._prepare_task({"tenant": "dev", "message": msg}, "peer-x", agent=adapter._agents["dev"])
     (inb,) = _event("request", direction="inbound")
-    assert (inb["agent"], inb["peer"], inb["context_id"]) == ("dev", "peer-x", "ctx-loop")
+    assert (inb["agent"], inb["peer"], inb["context_id"], inb["turn"]) == ("dev", "peer-x", "ctx-loop", "1/1")
     (ref,) = _event("refused")
     assert (ref["direction"], ref["state"], ref["context_id"]) == ("inbound", "rejected", "ctx-loop")
     assert ref["summary"].startswith("Anti-loop protection: context ctx-loop exceeded 1 turns.")
+    assert ref["turn"] == "2/1"

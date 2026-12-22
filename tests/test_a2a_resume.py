@@ -777,6 +777,8 @@ def test_a_turn_the_gateway_parked_at_startup_does_not_fail_the_task(monkeypatch
         adapter.gateway_runner._startup_restore_queue.clear()
         event._hermes_startup_restore_replay = True  # as _drain_startup_restore_queue marks it
         bw._on_loop(adapter, adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS))
+        # The task's waiter thread stores the end of the turn, a moment after the hook returned.
+        wait_until(lambda: bw._get_task(url, task["id"])["status"]["state"] != protocol.STATE_WORKING, what="the task's end")
         return parked, bw._get_task(url, task["id"])["status"]["state"]
 
     assert bw._live(adapter, flow) == (protocol.STATE_WORKING, protocol.STATE_FAILED)

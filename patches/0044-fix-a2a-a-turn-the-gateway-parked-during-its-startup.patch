@@ -1,7 +1,7 @@
-From 0da3e866396362e8abd294749ce4a20f8bacdc43 Mon Sep 17 00:00:00 2001
+From 7d9663e46337c5bedff8254476c99428693cb20d Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 02:12:29 +0000
-Subject: [PATCH 44/71] fix(a2a): a turn the gateway parked during its startup
+Subject: [PATCH 44/77] fix(a2a): a turn the gateway parked during its startup
  restore does not fail the task
 
 While the gateway's startup restore runs, an inbound message is queued and its
@@ -17,10 +17,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  3 files changed, 46 insertions(+)
 
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index a6fdef154e..129b4f2af3 100644
+index 9119a388e4..b77e587d05 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -1651,6 +1651,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1681,6 +1681,8 @@ class A2AAdapter(BasePlatformAdapter):
          """Resolve the task future when processing ends without a reply send (failures,
          cancellations, empty runs, or a reply the gateway already streamed to the user) so the
          HTTP thread returns promptly."""

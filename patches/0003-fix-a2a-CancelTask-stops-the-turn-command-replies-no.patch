@@ -1,7 +1,7 @@
-From 56f3b04bd59828e5e180c97e3104371eb5261956 Mon Sep 17 00:00:00 2001
+From 8e5462fddda6de58330c0de45b85e497f192f4ff Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:14:07 +0000
-Subject: [PATCH 03/71] fix(a2a): CancelTask stops the turn; command replies no
+Subject: [PATCH 03/77] fix(a2a): CancelTask stops the turn; command replies no
  longer complete tasks (async stage 2, D7)
 
 - send(): a notify send completes the task its reply_to names. The base
@@ -63,7 +63,7 @@ index d32a8ec607..20ed92fb70 100644
    bindu) — heavy, niche; revisit if there's real demand.
  
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 0e36736649..3dbcc6debe 100644
+index 2a4e11b106..db80e6eb19 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -60,8 +60,13 @@ The result arrives later as a new message in the session that made the call:
@@ -83,10 +83,10 @@ index 0e36736649..3dbcc6debe 100644
  Delivery injects the message into the caller's session, which the plugin may
  do only with this grant in the calling profile's `config.yaml` (the gateway
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 2f6d5d5ac8..11915d6e9a 100644
+index b882c83750..b90d55e8bf 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -941,9 +941,27 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -960,9 +960,27 @@ class A2AAdapter(BasePlatformAdapter):
          self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
          self._turns.reset(rec["context_id"])
          self._resolve_task(task_id, protocol.STATE_CANCELED, "")
@@ -114,7 +114,7 @@ index 2f6d5d5ac8..11915d6e9a 100644
      def _register_inline_push(self, task_id: str, params: dict, agent: Optional[dict] = None, peer: str = "") -> None:
          """v1.0: message/send can carry configuration.taskPushNotificationConfig."""
          cfg = (params.get("configuration") or {}).get("taskPushNotificationConfig") or {}
-@@ -1005,15 +1023,28 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1024,15 +1042,28 @@ class A2AAdapter(BasePlatformAdapter):
          logger.debug("A2A: push notification sent for task %s", task_id)
  
      async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None):

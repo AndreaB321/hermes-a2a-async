@@ -132,7 +132,8 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
   500) stays queryable via `tasks/get` / `tasks/list`, and `tasks/subscribe`
   reattaches to a running task's stream via store watchers. A watchdog fails
   orphaned tasks after 5 minutes (idempotent transitions — no double
-  counting in metrics).
+  counting in metrics). A task waiting for input is not orphaned: its question
+  is the reply, and it stays queryable (bounded with the terminal ones).
 - **Return-immediately tasks** (`configuration.returnImmediately: true` or
   `blocking: false`, local agent only): dispatched like any task, answered at
   once as WORKING, and recorded by a per-task waiter thread (run in the
@@ -228,7 +229,10 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
   repeated text is dropped, so several registrations of the hook (one per
   profile plugin manager) push it once. Tasks forwarded to another profile
   (`_forward_to_profile`) are not covered: they hold no pending entry here,
-  so `note_progress` finds no task for their context.
+  so `note_progress` finds no task for their context. The caller's follower
+  writes the latest WORKING text of an async task it is subscribed to into the
+  task's pending record (`progress`, cut at 500 chars, and `progress_at`), at
+  most every 2 s, for tools that show the calls; it is never injected.
 - **input-required:** the platform hint tells the agent to start a reply with
   `[INPUT_REQUIRED]` when it needs clarification; the adapter maps that to
   `TASK_STATE_INPUT_REQUIRED` with the question in `status.message`.
@@ -331,7 +335,14 @@ dir, checks for every record that its peer is still configured at the same
 endpoint (a record whose peer left the config or moved is reported lost
 without a request, even while its stream is alive), sends GetTask only for
 records whose stream is down or silent for 60 s (up to 8 at a time, 10 s
-each) and retries refused injections. A result held back because the
+each) and retries refused injections. The gateway refuses a local chat it has
+closed, so a refusal is not final: `_refused` holds the result after 20 tries
+(`_retry_at`, doubling up to 10 minutes) and the `on_session_open` hook
+(`session_opened`) tries it at once when its chat is opened. `a2a_task_get`
+from the calling session takes a refused result instead (`hand_over`), but not
+a fan-out member's, whose group still delivers its one message. It is
+set aside as `.failed` after 7 days, or after 20 tries for a call made serving
+an inbound task, which must not stay open for days. A result held back because the
 caller's turn still runs is retried on its own thread after 0.25 s,
 doubling, until the tick interval, where the tick takes it over; a chained
 call would otherwise wait for the next tick. A record past its peer's

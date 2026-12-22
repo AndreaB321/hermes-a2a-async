@@ -1,7 +1,7 @@
-From 4c6e61f97733c677c32b506e6579e9368f1f4754 Mon Sep 17 00:00:00 2001
+From b1746d0234ecf5efc3d3c37bdff8290beb130404 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:25:08 +0000
-Subject: [PATCH 04/71] feat(a2a): agent interim text becomes the running
+Subject: [PATCH 04/77] feat(a2a): agent interim text becomes the running
  task's progress (async stage 2, D5)
 
 The plugin subscribes the core on_interim_message hook, which fires only for
@@ -46,7 +46,7 @@ index 2142d13c1b..9f0cd58811 100644
              name="a2a", label="A2A", adapter_factory=lambda cfg: A2AAdapter(cfg),
              check_fn=check_requirements, validate_config=validate_config, is_connected=is_connected,
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 11915d6e9a..17dafed6d0 100644
+index b90d55e8bf..018045b865 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -12,11 +12,13 @@ import hashlib
@@ -91,7 +91,7 @@ index 11915d6e9a..17dafed6d0 100644
  
  # (adapter handler, v1.0 PascalCase method per §5.3/§9.4, *legacy slash aliases still accepted)
  _METHOD_TABLE = (
-@@ -383,10 +404,12 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -388,10 +409,12 @@ class A2AAdapter(BasePlatformAdapter):
                           "Set A2A_TRUSTED_PEERS, or A2A_ALLOW_ALL_USERS=true for a trusted network.", self.host)
          self._wire_plugin_handlers(None)  # plugin-registered native handlers
          self._follower = follower.start_follower(self._scope_ctx)
@@ -104,8 +104,8 @@ index 11915d6e9a..17dafed6d0 100644
          self._watchdog_stop.set()
          follower.stop_follower(self._follower)
          self._follower = None
-@@ -625,6 +648,18 @@ class A2AAdapter(BasePlatformAdapter):
-         with self._pending_lock:
+@@ -644,6 +667,18 @@ class A2AAdapter(BasePlatformAdapter):
+             self._drain_abandoned_locked()
              return any(self._resolve_locked(tid, state, text) for tid in self._pending_order.get(context_id, ()))
  
 +    def note_progress(self, context_id: str, text: str) -> bool:
@@ -123,7 +123,7 @@ index 11915d6e9a..17dafed6d0 100644
      def _context_busy(self, context_id: str) -> Optional[str]:
          with self._pending_lock:
              return _CONTEXT_BUSY if context_id in self._async_contexts else None
-@@ -807,11 +842,29 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -826,11 +861,29 @@ class A2AAdapter(BasePlatformAdapter):
              self._pop_pending(task_id)
  
      @staticmethod
@@ -155,7 +155,7 @@ index 11915d6e9a..17dafed6d0 100644
                  return fut.result(timeout=_SSE_KEEPALIVE if keepalive else max(0.0, deadline - time.time()))
              except FuturesTimeout:
                  if time.time() >= deadline:
-@@ -824,9 +877,9 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -843,9 +896,9 @@ class A2AAdapter(BasePlatformAdapter):
              except Exception:
                  return on_timeout
  
@@ -167,7 +167,7 @@ index 11915d6e9a..17dafed6d0 100644
  
      def _rpc_message_send(self, req_id: Any, params: dict, peer: str, agent: Optional[dict] = None, v1_response: bool = False) -> dict:
          async_mode = _returns_immediately(params) and bool((agent or self._agents[""]).get("local", True))
-@@ -885,7 +938,13 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -904,7 +957,13 @@ class A2AAdapter(BasePlatformAdapter):
              submitted = protocol.build_task(task_id, context_id, protocol.STATE_SUBMITTED, created_at=pending["created_iso"])
              self._sse_write(handler, protocol.sse_data(protocol.stream_task(submitted), req_id))
              self._sse_write(handler, protocol.sse_data(protocol.status_update(task_id, context_id, protocol.STATE_WORKING), req_id))
@@ -182,7 +182,7 @@ index 11915d6e9a..17dafed6d0 100644
              pending = None
              self._emit_terminal(handler, task_id, context_id, state, reply, req_id=req_id)
          except (BrokenPipeError, ConnectionResetError):
-@@ -904,8 +963,13 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -923,8 +982,13 @@ class A2AAdapter(BasePlatformAdapter):
                  return self._sse_write(handler, protocol.sse_done())
              # An async task has no reply window: wait (with keepalives) until it is terminal.
              deadline = float("inf") if self._is_async_task(task_id) else time.time() + _reply_timeout()

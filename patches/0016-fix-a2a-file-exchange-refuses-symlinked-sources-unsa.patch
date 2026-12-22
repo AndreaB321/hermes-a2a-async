@@ -1,7 +1,7 @@
-From 79ecdc4669416b74564e5e8810a28fb221fae02d Mon Sep 17 00:00:00 2001
+From f6c4ba10fe5d848ede93520b3e2dc42030a6dd95 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:11:25 +0000
-Subject: [PATCH 16/71] fix(a2a): file exchange refuses symlinked sources,
+Subject: [PATCH 16/77] fix(a2a): file exchange refuses symlinked sources,
  unsafe context ids and a symlinked context folder
 
 - check_outbound refuses a path whose final component is a symlink and records the size it
@@ -191,10 +191,10 @@ index 010cf30bd4..93da87b5bd 100644
      lines = [f"[file received: {p}]" for p in paths] + notes
      return "\n".join(lines)
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index dc60996dad..de05f0edd3 100644
+index 9bf002d6f5..68864faab9 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -96,24 +96,28 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
+@@ -124,24 +124,28 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
  
  
  def _post_send_message(agent_label: str, peer: dict, message: str, context_id: str,
@@ -228,7 +228,7 @@ index dc60996dad..de05f0edd3 100644
      if tenant:
          rpc_body["params"]["tenant"] = tenant
      if configuration:
-@@ -147,7 +151,7 @@ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
+@@ -174,7 +178,7 @@ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
  
  
  def _send_task(agent_label: str, peer: dict, message: str, context_id: str,
@@ -237,7 +237,7 @@ index dc60996dad..de05f0edd3 100644
      """One blocking SendMessage to a peer -> (reply_text, context_id, state)."""
      payload, ctx, _rpc, rpc_id, _tenant = _post_send_message(agent_label, peer, message, context_id, files=files)
      return _record_reply(payload, ctx, rpc_id)
-@@ -303,7 +307,7 @@ def _call_error(agent: str, e: Exception) -> str:
+@@ -330,7 +334,7 @@ def _call_error(agent: str, e: Exception) -> str:
  
  
  def _call_blocking(agent: str, peer: dict, message: str, context_id: str, note: str = "",

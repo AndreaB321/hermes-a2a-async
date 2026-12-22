@@ -1,7 +1,7 @@
-From 9a39b9858586291f595e792ec7db92b51d1972d7 Mon Sep 17 00:00:00 2001
+From 875adfb4b515ed5363f5c2b845b47e8db7e5c070 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:26:56 +0000
-Subject: [PATCH 57/71] fix(a2a): calls keep a peer's Agent Card instead of
+Subject: [PATCH 57/77] fix(a2a): calls keep a peer's Agent Card instead of
  fetching it before every send
 
 _peer_endpoint fetched the card (one or two GETs, up to 30 s) before every
@@ -25,10 +25,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 tests/plugins/test_a2a_card_cache.py
 
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 1cedcd964b..5c2c502c95 100644
+index bf48657a8d..95c5c861fb 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
-@@ -302,7 +302,9 @@ tool-progress lines and plugin or system messages never become progress.
+@@ -303,7 +303,9 @@ tool-progress lines and plugin or system messages never become progress.
    `a2a_discover` / `a2a_call`, so a card forged under a legitimate `kid` can no
    longer steer a call. Inert until configured. An attacker who controls the
    card can instead drop its signature, so set `A2A_REQUIRE_CARD_SIGNATURE` to
@@ -40,7 +40,7 @@ index 1cedcd964b..5c2c502c95 100644
  - Every exchange is logged to `~/.hermes/a2a_audit.jsonl`.
    Each line has `ts`, `direction`, `peer`, `task_id` and `summary`, plus, when known: `event`
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 8cbb2d4a66..3dcbb3bdf8 100644
+index 60438d3eec..77a71229e5 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
 @@ -11,11 +11,13 @@ import json
@@ -55,10 +55,10 @@ index 8cbb2d4a66..3dcbb3bdf8 100644
  from concurrent.futures import ThreadPoolExecutor, as_completed
 -from typing import Any, Optional
 +from typing import Any, Callable, Optional
+ from urllib.parse import urlsplit
  
  from gateway.platforms._shared import coerce_port as _coerce_int, get_scoped_secret as _get_scoped_secret
- 
-@@ -82,6 +84,60 @@ def _fetch_card(base_url: str, headers: dict, timeout: int) -> dict:
+@@ -84,6 +86,60 @@ def _fetch_card(base_url: str, headers: dict, timeout: int) -> dict:
      return _http_get_json(base + "/.well-known/agent.json", headers, timeout)
  
  
@@ -119,7 +119,7 @@ index 8cbb2d4a66..3dcbb3bdf8 100644
  def _select_jsonrpc_interface(card: Optional[dict]) -> Optional[dict]:
      if isinstance(card, dict):
          for iface in card.get("supportedInterfaces", []) or []:
-@@ -143,6 +199,8 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+@@ -171,6 +227,8 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
              raise ValueError(f"Peer '{agent_label}' returned an error: {resp['error'].get('message', resp['error'])}")
          payload = protocol.unwrap_send_message_response(resp.get("result", {}))
      except BaseException as e:  # the send was refused or never arrived: the staged copies would only linger
@@ -128,7 +128,7 @@ index 8cbb2d4a66..3dcbb3bdf8 100644
          _audit_outcome(agent_label, rpc_body["id"], mode, ctx, error=str(e))
          exchange.remove_staged(staged, ctx)
          raise
-@@ -205,13 +263,19 @@ def _outcome_verdict(text: str) -> dict[str, str]:
+@@ -233,13 +291,19 @@ def _outcome_verdict(text: str) -> dict[str, str]:
  
  def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
      """(rpc_url, tenant) of a peer from its Agent Card, fetched best-effort (the base URL when it is
@@ -154,7 +154,7 @@ index 8cbb2d4a66..3dcbb3bdf8 100644
      # A required signature must also block calls when fetching the Agent Card fails:
      # the configured base URL is not an authenticated fallback.
      trusted, reason = security.verify_peer_card(card)
-@@ -265,16 +329,20 @@ _AUTH_ERR = "Error: peer '{agent}' rejected auth (HTTP {code}). Check the config
+@@ -292,16 +356,20 @@ _AUTH_ERR = "Error: peer '{agent}' rejected auth (HTTP {code}). Check the config
  _HTTP_CALL_ERRORS = {401: _AUTH_ERR, 403: _AUTH_ERR, 429: "Error: peer '{agent}' rate limited us (HTTP 429). Retry later."}
  
  def a2a_discover(args: dict, **_: Any) -> str:

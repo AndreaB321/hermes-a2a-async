@@ -19,6 +19,7 @@ import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
 from gateway.platforms._shared import coerce_port as _coerce_int, get_scoped_secret as _get_scoped_secret
 
@@ -43,7 +44,7 @@ def _configured_peers() -> dict:
 
 def _peer_from_entry(entry: dict, **extra: Any) -> dict:
     return {"url": entry.get("url", ""), "auth": entry.get("auth", {}) or {},
-            "timeout": int(entry.get("timeout", _DEFAULT_TIMEOUT)), **extra}
+            "timeout": int(entry.get("timeout", _DEFAULT_TIMEOUT)), "tenant": entry.get("tenant", ""), **extra}
 
 
 def _resolve_peer(agent: str) -> Optional[dict]:
@@ -51,7 +52,7 @@ def _resolve_peer(agent: str) -> Optional[dict]:
     if agent.startswith(("http://", "https://")):
         return {"url": agent, "auth": {}, "timeout": _DEFAULT_TIMEOUT, "capabilities": []}
     entry = _configured_peers().get(agent)
-    return _peer_from_entry(entry, capabilities=entry.get("capabilities", []) or [], tenant=entry.get("tenant", ""),
+    return _peer_from_entry(entry, capabilities=entry.get("capabilities", []) or [],
                             **{"async": entry.get("async") is True}) if entry else None
 
 
@@ -76,6 +77,7 @@ def _http_post_json(url: str, body: dict, headers: dict, timeout: int) -> dict:
 
 def _fetch_card(base_url: str, headers: dict, timeout: int) -> dict:
     """GET the v1.0 agent-card.json; on 404 fall back to the v0.2 agent.json alias."""
+    _http_origin(base_url)
     base = base_url.rstrip("/")
     try:
         return _http_get_json(base + "/.well-known/agent-card.json", headers, timeout)
@@ -147,13 +149,39 @@ def _select_jsonrpc_interface(card: Optional[dict]) -> Optional[dict]:
     return None
 
 
+def _http_origin(url: str) -> tuple[str, str, int]:
+    # urllib.parse silently strips some controls. Validate the original string first.
+    if not isinstance(url, str) or not url.isprintable() or " " in url:
+        raise ValueError("Invalid A2A peer URL")
+    parsed = urlsplit(url)
+    # A malformed port raises ValueError; an explicit port 0 is not a default.
+    scheme, host, port = parsed.scheme.lower(), (parsed.hostname or "").lower().rstrip("."), parsed.port
+    if (
+        scheme not in ("http", "https") or not host or parsed.username is not None
+        or parsed.password is not None or parsed.netloc.endswith(":")
+    ):
+        raise ValueError("Expected a valid HTTP(S) peer URL without userinfo")
+    return scheme, host, port if port is not None else {"http": 80, "https": 443}[scheme]
+
+
+def _rpc_endpoint(base_url: str, card: Optional[dict]) -> tuple[str, str]:
+    """Resolve the RPC URL and tenant together: neither may come from a rejected interface."""
+    origin = _http_origin(base_url)  # An invalid base has no safe fallback.
+    iface = _select_jsonrpc_interface(card)
+    candidate = (iface or card).get("url") if isinstance(card, dict) else None
+    if candidate:
+        with contextlib.suppress(ValueError):
+            if _http_origin(candidate) == origin:
+                # Retain the exact peer authority: even a trailing dot can change proxy routing.
+                rpc = urlsplit(candidate)._replace(netloc=urlsplit(base_url).netloc, fragment="")
+                return rpc.geturl(), str((iface or {}).get("tenant") or "")
+        logger.warning("a2a: invalid or cross-origin card RPC URL; using base URL instead")
+        return base_url, ""
+    return base_url.rstrip("/"), ""
+
+
 def _rpc_url(base_url: str, card: Optional[dict]) -> str:
-    """Card's JSONRPC interface (v1.0 supportedInterfaces) > card's legacy top-level url > base."""
-    if iface := _select_jsonrpc_interface(card):
-        return str(iface["url"])
-    if isinstance(card, dict) and isinstance(card.get("url"), str) and card["url"]:
-        return card["url"]
-    return base_url.rstrip("/")
+    return _rpc_endpoint(base_url, card)[0]
 
 
 def _post_send_message(agent_label: str, peer: dict, message: str, context_id: str,
@@ -191,7 +219,7 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
         rpc_body["params"]["configuration"] = configuration
     mode = "async" if (configuration or {}).get("returnImmediately") else "blocking"
     security.audit("outbound", agent_label, rpc_body["id"], safe_message, message_id=rpc_params["message"].get("messageId"),
-                   mode=mode, context_id=ctx, event="request")
+                   mode=mode, context_id=ctx, event="request", session=_calling_session())
     try:  # from here on every path writes exactly one outcome line
         protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
         protocol.metrics.outbound_total += 1
@@ -211,6 +239,12 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
     if staged and isinstance(status, dict) and status.get("state") == protocol.STATE_REJECTED:
         exchange.remove_staged(staged, ctx)  # busy context, anti-loop...: the peer took no file
     return payload, ctx, rpc_url, rpc_body["id"], tenant
+
+
+def _calling_session() -> str:
+    """The stored id of the chat this call is made from (the monitor opens it), "" when there is none."""
+    from gateway.session_context import get_session_env
+    return get_session_env("HERMES_SESSION_ID", "") or ""
 
 
 def _audit_outcome(agent_label: str, rpc_id: str, mode: str, ctx: str, payload: Any = None, error: str = "",
@@ -282,9 +316,8 @@ def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
     trusted, reason = security.verify_peer_card(card)
     if not trusted:
         raise ValueError(f"Peer '{agent_label}' Agent Card rejected: {reason}")
-    iface = _select_jsonrpc_interface(card)
-    tenant = str(iface["tenant"]) if iface and iface.get("tenant") else str(peer.get("tenant") or "")
-    return _rpc_url(base_url, card), tenant
+    rpc_url, card_tenant = _rpc_endpoint(base_url, card)
+    return rpc_url, card_tenant or str(peer.get("tenant") or "")
 
 
 def _send_task(agent_label: str, peer: dict, message: str, context_id: str,
@@ -664,6 +697,8 @@ def a2a_task_get(args: dict, **_: Any) -> str:
     target, error = _task_target(args)
     if target is None:
         return error
+    if target.get("refused_since") and isinstance(target.get("result"), dict):
+        return _refused_result(target)
     try:
         resp = _task_rpc("GetTask", target)
     except Exception as e:  # tool boundary: the model gets the error text
@@ -690,17 +725,43 @@ def a2a_task_get(args: dict, **_: Any) -> str:
         else "No progress message yet; the peer is still working.")
 
 
-def _delivered_result(rec: dict) -> str:
-    """a2a_task_get of a task whose '[A2A result]' was already handed to the session: the kept text."""
-    import time as _time
+def _kept_result(rec: dict) -> str:
+    """Header and body of the result kept in ``rec`` (a delivered task's tombstone, or a refused result):
+    the same body an '[A2A result]' message carries."""
+    from . import follower as _follower
     result = rec.get("result")
     if not isinstance(result, dict):
         result = {}
-    state, text = str(result.get("state") or ""), str(result.get("text") or "")
+    rec = {**rec, "peer": rec.get("peer", "?"),
+           "result": {**result, "state": str(result.get("state") or ""), "text": str(result.get("text") or "")}}
+    return f"{_task_header(rec, {}, rec['result']['state'])}\n{_follower._result_body(rec)}"
+
+
+def _refused_result(rec: dict) -> str:
+    """a2a_task_get of a finished task whose result the gateway refused to inject (the chat was closed): the
+    kept text, not another GetTask (the peer may have forgotten the task). The session it is for takes it
+    here, and no '[A2A result]' message follows; for any other session, and for a delegated child (which
+    has its parent's session key), it stays to be delivered."""
+    from hermes_cli.plugin_session import in_delegated_child
+    from . import follower as _follower
+    caller, fol = _follower.capture_caller() or {}, _follower.current_follower()
+    if caller.get("session_key") and caller["session_key"] == rec.get("session_key") and fol is not None \
+            and not in_delegated_child() and (taken := fol.hand_over(rec)) is not None:
+        return (f"{_kept_result(taken)}\n\n(This result could not be delivered while this chat was closed. This is "
+                f"its delivery: no '[A2A result]' message follows.)")
+    # Delivered between the read of the record and now.
+    if (done := next((r for r in _follower.find_delivered(rec["task_id"]) if r.get("rpc_url") == rec.get("rpc_url")), None)):
+        return _delivered_result(done)
+    group = " (the combined result of its fan-out group)" if rec.get("group") else ""
+    return (f"{_kept_result(rec)}\n\n(The gateway has refused to deliver this result so far, probably because its chat "
+            f"is closed. The follower still delivers it as an '[A2A result]' message{group}.)")
+
+
+def _delivered_result(rec: dict) -> str:
+    """a2a_task_get of a task whose '[A2A result]' was already handed to the session: the kept text."""
+    import time as _time
     when = _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(float(rec.get("delivered_at") or 0)))
-    body = (security.frame_peer_reply(rec.get("peer", "?"), rec["task_id"], text) if text and state != "lost"
-            else text or "(no text)")
-    return (f"{_task_header({**rec, 'peer': rec.get('peer', '?')}, {}, state)}\n{body}\n\n"
+    return (f"{_kept_result(rec)}\n\n"
             f"(Delivered to this session as an '[A2A result]' message at {when}; this is the kept copy.)")
 
 
@@ -730,8 +791,11 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
         reason = (resp.get("error") or {}).get("message") if isinstance(resp.get("error"), dict) else ""
         head = f"Error: task {security.safe_label(tid)} was not cancelled:"
         return f"{head}\n{_peer_error(target, reason)}" if reason else f"{head} peer answered state {_short_state(state)}."
-    if target["pending"]:
-        _follower.update_record(target, state=state)
+    if target["pending"] and (rec := _follower.update_record(target, state=state)) is not None \
+            and isinstance(kept := rec.get("result"), dict) \
+            and _follower._norm_state(kept.get("state")) == protocol.STATE_INPUT_REQUIRED:
+        # The peer's question, kept but not delivered yet, was cancelled with its task.
+        _follower.update_record(target, result={**kept, "state": state, "text": ""})
     tail = (" It counts as cancelled in the combined '[A2A result]' message of its fan-out group "
             f"{security.safe_label(_group_of(target))}." if _group_of(target)
             else " No '[A2A result]' message will follow for it." if target["pending"] else "")
@@ -782,7 +846,9 @@ def a2a_task_list(args: dict | None = None, **_: Any) -> str:
     lines = [f"Pending async A2A tasks ({len(recs)}):"] if recs else ["No pending async A2A tasks in this profile."]
     for rec in recs:
         state = ((rec.get("result") or {}).get("state") if isinstance(rec.get("result"), dict) else "") or rec.get("state") or ""
-        note = " (cancelled by you)" if rec.get("caller_cancelled") else ""
+        note = " (cancelled by you)" if rec.get("caller_cancelled") else \
+            " (finished, not delivered yet: its chat was closed; a2a_task_get returns the result)" \
+            if rec.get("refused_since") and isinstance(rec.get("result"), dict) else ""
         group = f" group={security.safe_label(_group_of(rec))}" if _group_of(rec) else ""
         lines.append(f"  - peer={rec.get('peer', '?')} task={security.safe_label(rec['task_id'])} "
                      f"context={security.safe_label(rec.get('context_id'))} age={int(max(0, now - float(rec.get('created_at') or now)))}s state={_short_state(state)}{group}{note}")

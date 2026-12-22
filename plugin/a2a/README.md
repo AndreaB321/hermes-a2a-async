@@ -148,8 +148,15 @@ no keepalive) for 60 s; these polls run up to 8 at a time, each waiting at most
 10 s. It picks up new records and delivers each result once. A result that
 arrives while the calling session still runs a turn is tried again after
 0.25 s, then at doubling intervals up to 30 s.
-A record is deleted when the gateway accepts the injection; a refused one is
-retried every 30 s and, after 20 refusals, kept as `<task id>.json.failed`.
+A record is deleted when the gateway accepts the injection. The gateway
+refuses a chat it has closed, which it does some minutes after the last client
+left it (`sessions.orphan_end_grace_s`, 300 s by default). A refused result is
+retried every 30 s; after 20 refusals it is held: tried at growing intervals
+(up to 10 minutes) and at once when its chat is opened again. In that chat
+`a2a_task_get` returns it too, and then no message follows (except for a
+fan-out member: the group's combined message still comes). A result refused
+for 7 days is kept as `<task id>.json.failed`, and so is, after 20 refusals,
+the result of a chained call (no person opens that session).
 
 A call still without a result `async_max_age` seconds after it was made
 (`a2a_agents.<peer>.async_max_age`; 86400, i.e. 24 hours, when unset or for a
@@ -303,6 +310,9 @@ latest status message, in state `TASK_STATE_WORKING`: `GetTask` returns it in
 stream stays open until the task is terminal. The text is redacted like any
 reply and capped at 2000 characters. Approval prompts, busy acknowledgements,
 tool-progress lines and plugin or system messages never become progress.
+The caller's pending record of an async call holds the latest one (`progress`,
+500 characters, renewed at most every 2 seconds), so a tool that shows the
+calls can show what the peer is doing.
 
 ## Security
 
@@ -324,7 +334,8 @@ tool-progress lines and plugin or system messages never become progress.
   the first caller to send to one claims it, a shared-token caller included.
 - Inbound text — including `/`-prefixed text — is run through
   prompt-injection filters and framed as untrusted peer input; remote peers
-  cannot invoke operator slash commands.
+  cannot invoke operator slash commands, and `@` context references in their
+  text stay literal (nothing from this host is attached for them).
 - Outbound text is scrubbed of credential-shaped strings.
 - **Peer Agent Card signatures** (A2A v1.0 §8.4). A peer's card — its endpoints
   and skills — is attacker-controlled until its signature is checked against a
@@ -341,7 +352,9 @@ tool-progress lines and plugin or system messages never become progress.
   `a2a_audit.jsonl.1`, replacing the previous one).
   Each line has `ts`, `direction`, `peer`, `task_id` and `summary`, plus, when known: `event`
   (`request`, `outcome`, `reply`, `refused`), `message_id`, `mode` (`blocking` or `async`), `state`,
-  `context_id`, `agent` (the addressed agent's slug) and `rpc_id`. The caller's `outcome` line carries
+  `context_id`, `agent` (the addressed agent's slug), `rpc_id`, `session` (on the caller's `request`
+  line: the id of the chat the call was made from) and `turn` (on the serving side: `<turn of the
+  context>/<limit>`). The caller's `outcome` line carries
   the request's JSON-RPC id (`rpc_id`, the `task_id` of its `request` line) and the peer's task id and state.
 - Conversations persist to `~/.hermes/a2a_conversations/` — they survive context
   compaction and restarts (`a2a_history` recalls them). A log idle for 30 days loses its messages;

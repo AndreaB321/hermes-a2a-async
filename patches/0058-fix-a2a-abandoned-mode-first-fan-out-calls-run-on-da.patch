@@ -1,7 +1,7 @@
-From d4fc9abb882cd22e40718e093c018bb42278f15a Mon Sep 17 00:00:00 2001
+From 95bf22cbf7ab6f201b87027673b1beade00545bd Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:30:25 +0000
-Subject: [PATCH 58/71] fix(a2a): abandoned mode-first fan-out calls run on
+Subject: [PATCH 58/77] fix(a2a): abandoned mode-first fan-out calls run on
  daemon threads
 
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
@@ -11,7 +11,7 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  2 files changed, 70 insertions(+), 12 deletions(-)
 
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 3dcbb3bdf8..84467bd3b0 100644
+index 77a71229e5..f6d7222283 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
 @@ -10,13 +10,14 @@ import http.client
@@ -28,9 +28,9 @@ index 3dcbb3bdf8..84467bd3b0 100644
 -from concurrent.futures import ThreadPoolExecutor, as_completed
 +from concurrent.futures import ThreadPoolExecutor
  from typing import Any, Callable, Optional
+ from urllib.parse import urlsplit
  
- from gateway.platforms._shared import coerce_port as _coerce_int, get_scoped_secret as _get_scoped_secret
-@@ -887,23 +888,36 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
+@@ -914,23 +915,36 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
      replies are discarded (``_call_peer_sync``) and each thread ends when its HTTP call does."""
      results: list[tuple[str, str]] = []
      gate = _FanoutGate()

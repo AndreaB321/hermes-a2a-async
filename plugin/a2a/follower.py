@@ -56,8 +56,12 @@ PENDING_DIR = "a2a_pending"
 POLL_INTERVAL = 30.0  # seconds between GetTask safety-net polls / directory rescans / inject retries
 MAX_BACKOFF = 30.0  # cap of the resubscribe backoff
 _FIRST_BACKOFF = 1.0  # the resubscribe backoff after a stream that stayed open
-MAX_ATTEMPTS = 20  # refused injections before a record is set aside as .failed
+MAX_ATTEMPTS = 20  # refused injections, one per tick, before a result is held (retried less and less often)
+HELD_RETRY_MAX = 600.0  # cap of the wait between two tries of a held result; opening its chat tries it at once
+HELD_KEPT = 7 * 86400.0  # a result refused for this long is set aside as .failed
 MAX_PENDING = 50  # undelivered records a follower tracks; a2a_call runs blocking beyond that
+_PROGRESS_EVERY = 2.0  # seconds between two writes of a task's progress to its record
+_PROGRESS_KEPT = 500  # chars of it
 _STREAM_READ_TIMEOUT = 90.0  # a Hermes peer sends a keepalive every 5 s
 _TICK_POLL_TIMEOUT = 10  # seconds of a tick's GetTask (the follow thread's own fallback poll allows 30)
 _BUSY_RETRY = 0.25  # first prompt retry of a result held back by a running turn; doubles up to the tick interval
@@ -441,6 +445,8 @@ class ResultFollower:
         self._lapsed: set[str] = set()  # inbound task ids whose result turn's end was never seen (RESULT_TURN_TIMEOUT)
         self._busy_retry: set[str] = set()  # keys with a live prompt-retry thread (``_retry_busy``)
         self._busy_hit: set[str] = set()  # keys whose last delivery was held back by a running turn
+        self._progress: dict[str, str] = {}  # key -> the latest progress text its stream carried
+        self._retry_at: dict[str, float] = {}  # key of a held result -> when the tick tries it again (``clock``)
         self._stop = threading.Event()
         self.running = False
         self._last_cleanup = time.time()  # the adapter's connect() ran one
@@ -718,12 +724,36 @@ class ResultFollower:
                     self._activity[_key(rec)] = self.clock()
                     line = raw.decode("utf-8", "replace").strip()
                     if not line.startswith("data:"):
+                        self._note_progress(rec, "")  # a keepalive: write what the last write was too early for
                         continue
-                    if (outcome := self._stream_event(json.loads(line[5:].strip() or "{}"), artifacts)) is not None:
+                    event = json.loads(line[5:].strip() or "{}")
+                    self._note_progress(rec, _progress_text(event))
+                    if (outcome := self._stream_event(event, artifacts)) is not None:
                         return self._with_files(rec, outcome, artifacts)
         except Exception as e:  # a stream ends however it breaks; the poll takes over
             logger.debug("A2A: SubscribeToTask %s at %s ended: %s", rec["task_id"], rec["rpc_url"], e, exc_info=True)
         return None
+
+    def _note_progress(self, rec: dict, text: str) -> None:
+        """Keep the peer's latest progress ``text`` in the record of a running task, for the live view (it
+        reads the record files), at most one write every ``_PROGRESS_EVERY``. An empty ``text`` writes one
+        held back by that limit."""
+        with self._lock:
+            key, now = _key(rec), self.clock()
+            if text:
+                self._progress[key] = text[:_PROGRESS_KEPT]
+            latest = self._progress.get(key)
+            if not latest or latest == rec.get("progress") or now - float(rec.get("progress_at") or 0) < _PROGRESS_EVERY \
+                    or "result" in rec or self._stale(rec):
+                return
+            # The tool may have marked the file from another process (``_deliver_locked``): its mark stays.
+            if (kept := _read(_record_path(self.pending_dir, rec))) is None:
+                return
+            rec["progress"], rec["progress_at"] = latest, now
+            try:
+                self._write({**rec, **{k: kept[k] for k in ("caller_cancelled",) if k in kept}})
+            except OSError as e:  # only the live view reads it: the stream goes on
+                logger.debug("A2A: writing the progress of task %s failed: %s", rec["task_id"], e)
 
     def _with_files(self, rec: dict, outcome: tuple[str, str], artifacts: list) -> tuple[str, str]:
         """A streamed outcome plus the result files its artifacts / final Task carried (D9)."""
@@ -791,6 +821,7 @@ class ResultFollower:
             with self._lock:
                 self._followed.discard(key)
                 self._activity.pop(key, None)
+                self._progress.pop(key, None)
 
     def _stayed_open(self, key: str, opened: float) -> bool:
         """The stream opened at ``opened`` received bytes and lasted ``max_backoff``: a peer that answers
@@ -832,7 +863,7 @@ class ResultFollower:
             if (gid := _group_id(rec)) is None or gid in checked:
                 continue
             with self._lock:
-                if self._stale(rec):
+                if self._stale(rec) or self._waits(rec):
                     continue
             checked.add(gid)
             try:
@@ -851,6 +882,8 @@ class ResultFollower:
             streaming = self._streaming(rec)
         gid = _group_id(rec)
         if isinstance(result := rec.get("result"), dict):
+            if self._waits(rec):
+                return
             if gid is None or gid not in checked:
                 if gid is not None:
                     checked.add(gid)
@@ -1013,6 +1046,7 @@ class ResultFollower:
                 self._lapsed.discard(inbound)
             self._delivered.add(key)
             self._records.pop(key, None)
+            self._retry_at.pop(key, None)
             rec["delivered_at"] = self.clock()
             try:
                 self._write(rec)
@@ -1023,21 +1057,86 @@ class ResultFollower:
                     path.unlink()
             logger.info("A2A: delivered async result of task %s (%s) from %s", tid, short_state(state), rec["peer"])
             return True
-        rec["attempts"] = int(rec.get("attempts", 0)) + 1
-        if rec["attempts"] >= self.max_attempts:
-            logger.error("A2A: result of task %s from %s was refused %d times; kept as %s.failed (check "
-                         "plugins.entries.%s.allow_gateway_injection and the caller session)", tid, rec["peer"],
-                         rec["attempts"], path.name, getattr(self.ctx, "plugin_id", "?"))
-            self._write(rec)
-            with contextlib.suppress(OSError):
-                os.replace(path, path.with_name(path.name + ".failed"))
-            self._delivered.add(key)
-            self._records.pop(key, None)
-        else:
-            logger.warning("A2A: result of task %s not accepted for injection (attempt %d); retrying next tick",
-                           tid, rec["attempts"])
-            self._write(rec)
+        self._refused([rec], f"result of task {tid} from {rec['peer']}")
         return False
+
+    def _refused(self, recs: list[dict], what: str) -> None:
+        """Under the lock: the injection of ``recs`` (one record, or the members of a group) was refused.
+        The gateway refuses a session it has closed, which is what it does to a chat some minutes after
+        its last viewer left, so a refusal is not final: after ``max_attempts`` tries, one per tick, the
+        result is held and tried less and less often (``HELD_RETRY_MAX``), at once when its chat is opened
+        again (``session_opened``). Refused for ``HELD_KEPT``, it is set aside as ``.failed``. The result of a
+        call made serving an inbound task is set aside after ``max_attempts``: no person opens that session,
+        and its task must not wait for days."""
+        now = self.clock()
+        attempts = max((int(rec.get("attempts", 0)) for rec in recs), default=0) + 1
+        since = min((float(rec.get("refused_since") or now) for rec in recs), default=now)
+        gone = now - since >= HELD_KEPT or (attempts >= self.max_attempts and any(_inbound_task(rec) for rec in recs))
+        for rec in recs:
+            rec["attempts"], rec["refused_since"] = attempts, since
+            self._write(rec)
+            key = _key(rec)
+            if gone:
+                path = _record_path(self.pending_dir, rec)
+                with contextlib.suppress(OSError):
+                    os.replace(path, path.with_name(path.name + ".failed"))
+                self._delivered.add(key)
+                self._records.pop(key, None)
+                self._retry_at.pop(key, None)
+            elif attempts >= self.max_attempts:
+                # The exponent is capped: the wait reaches HELD_RETRY_MAX long before 2**16 ticks.
+                self._retry_at[key] = now + min(self.poll_interval * 2 ** min(attempts - self.max_attempts, 16),
+                                                HELD_RETRY_MAX)
+        if gone:
+            logger.error("A2A: %s was refused %d times; set aside as .failed (check plugins.entries.%s."
+                         "allow_gateway_injection and the caller session)", what, attempts,
+                         getattr(self.ctx, "plugin_id", "?"))
+        elif attempts == self.max_attempts:
+            logger.warning("A2A: %s was refused %d times and is held: its chat is probably closed. It is delivered "
+                           "when that chat is opened again, and kept for %s", what, attempts, _duration(HELD_KEPT))
+        elif attempts < self.max_attempts:
+            logger.warning("A2A: %s not accepted for injection (attempt %d); retrying next tick", what, attempts)
+
+    def _waits(self, rec: dict) -> bool:
+        """``rec`` holds a result refused ``max_attempts`` times whose next try is not due yet."""
+        with self._lock:
+            return self.clock() < self._retry_at.get(_key(rec), 0.0)
+
+    def session_opened(self, session_id: str) -> None:
+        """A client opened the local chat ``session_id``: the refused results of its calls are tried now,
+        off the caller's thread, and again on every tick should the gateway not take them yet."""
+        with self._lock:
+            recs = [rec for rec in self._records.values()
+                    if isinstance(rec.get("result"), dict) and rec.get("refused_since") and _local_chat(rec) == session_id]
+            groups = {gid for rec in recs if (gid := _group_id(rec)) is not None}
+            for rec in self._records.values():  # a group's count is that of all its members, running ones too
+                if rec in recs or _group_id(rec) in groups:
+                    rec["attempts"] = 0
+                    self._retry_at.pop(_key(rec), None)
+        if recs:
+            self._run_thread(lambda: self._deliver_reopened(recs), "a2a-session-opened")
+
+    def _deliver_reopened(self, recs: list[dict]) -> None:
+        checked: set[str] = set()
+        for rec in recs:
+            try:
+                self._tick_one(rec, checked, [])
+            except Exception:
+                logger.warning("A2A: delivering the held result of task %s failed; the tick retries it",
+                               rec.get("task_id"), exc_info=True)
+
+    def hand_over(self, target: dict) -> Optional[dict]:
+        """The refused result of ``target`` (its peer, rpc url and task id), handed to the session that asked
+        for it instead of injected: its record becomes a tombstone and is returned. None when that call has
+        no refused result here (any more), or its result belongs to a fan-out group, whose one combined message
+        stays to be delivered, or to an inbound task."""
+        with self._lock:
+            rec = self._records.get(_key(target))
+            if rec is None or not isinstance(rec.get("result"), dict) or not rec.get("refused_since") \
+                    or rec.get("group") or _inbound_task(rec):
+                return None
+            self._retire([rec])
+            return dict(rec)
 
     def _retry_busy(self, rec: dict) -> None:
         """Under the lock: the result of ``rec`` is kept but its inbound session runs a turn. Without this
@@ -1107,7 +1206,8 @@ class ResultFollower:
                 if not group_outcome(group.get("mode"), members)[0]:
                     return False
                 if not self._inject(rec, format_group(group, members)):
-                    self._group_refused(members)
+                    self._refused([m for m in members if not m.get("inline")],
+                                  f"combined result of fan-out group {group['id']}")
                     return False
                 cancel = self._retire(members)
                 logger.info("A2A: delivered the combined result of fan-out group %s (%d peers)", group["id"],
@@ -1160,6 +1260,7 @@ class ResultFollower:
             if rec.get("inline"):
                 continue
             key, path = _key(rec), _record_path(self.pending_dir, rec)
+            self._retry_at.pop(key, None)
             if not isinstance(rec.get("result"), dict):
                 rec["result"] = {"state": protocol.STATE_CANCELED, "text": ""}
                 cancel.append(dict(rec))
@@ -1174,29 +1275,6 @@ class ResultFollower:
                 with contextlib.suppress(OSError):
                     path.unlink()
         return cancel
-
-    def _group_refused(self, members: list[dict]) -> None:
-        """Under the lock: the combined injection was refused. Every member record counts the attempt;
-        at ``max_attempts`` they are all set aside as ``.failed``."""
-        recs = [rec for rec in members if not rec.get("inline")]
-        attempts = max((int(rec.get("attempts", 0)) for rec in recs), default=0) + 1
-        gid = _group_id(recs[0]) if recs else "?"
-        for rec in recs:
-            rec["attempts"] = attempts
-            self._write(rec)
-            if attempts >= self.max_attempts:
-                path = _record_path(self.pending_dir, rec)
-                with contextlib.suppress(OSError):
-                    os.replace(path, path.with_name(path.name + ".failed"))
-                self._delivered.add(_key(rec))
-                self._records.pop(_key(rec), None)
-        if attempts >= self.max_attempts:
-            logger.error("A2A: combined result of fan-out group %s was refused %d times; its records are kept as "
-                         ".failed (check plugins.entries.%s.allow_gateway_injection and the caller session)", gid,
-                         attempts, getattr(self.ctx, "plugin_id", "?"))
-        else:
-            logger.warning("A2A: combined result of fan-out group %s not accepted for injection (attempt %d); "
-                           "retrying next tick", gid, attempts)
 
     def cancel_members(self, recs: list[dict]) -> None:
         """Best-effort CancelTask of members no longer awaited, all at once and off the caller's path:
@@ -1264,9 +1342,10 @@ class ResultFollower:
 
     # ── tool-side helpers ────────────────────────────────────────────────────
     def at_capacity(self, adding: int = 1) -> bool:
-        """Whether ``adding`` more undelivered records would pass the ``MAX_PENDING`` this follower tracks."""
+        """Whether ``adding`` more undelivered records would pass the ``MAX_PENDING`` this follower tracks.
+        A refused result waits for its chat, not for a peer: it does not count."""
         with self._lock:
-            return len(self._records) + adding > MAX_PENDING
+            return sum(1 for rec in self._records.values() if not rec.get("refused_since")) + adding > MAX_PENDING
 
     def injection_allowed(self) -> bool:
         """Whether this profile's config grants the plugin gateway injection (same key the host reads)."""
@@ -1325,6 +1404,33 @@ def _read(path: Path) -> Optional[dict]:
         if isinstance(rec, dict) and rec.get("task_id"):
             return rec
     return None
+
+
+def _progress_text(event: Any) -> str:
+    """The status text of one stream payload of a task still running, "" for any other payload."""
+    if isinstance(event, dict) and "jsonrpc" in event:
+        event = event.get("result")
+    if not isinstance(event, dict):
+        return ""
+    update = next((event[k] for k in ("statusUpdate", "task") if isinstance(event.get(k), dict)), event)
+    status = update.get("status")
+    if not isinstance(status, dict) or _norm_state(status.get("state")) != protocol.STATE_WORKING:
+        return ""
+    message = status.get("message")
+    return protocol.extract_text(message).strip() if isinstance(message, dict) else ""
+
+
+def _local_chat(rec: dict) -> str:
+    """The gateway session id of ``rec``'s caller when that is a local chat (Desktop, web, phone, CLI), else ""."""
+    origin = rec.get("origin")
+    return str(origin.get("chat_id") or "") if isinstance(origin, dict) and origin.get("platform") == "local" else ""
+
+
+def on_session_open(session_id: str = "", **_: Any) -> None:
+    """``on_session_open`` hook (a client opened a local chat; runs in the owning profile's scope):
+    results the gateway refused while that chat was closed are delivered now."""
+    if session_id and (fol := current_follower()) is not None:
+        fol.session_opened(session_id)
 
 
 def _inbound_task(rec: Any) -> str:
@@ -1419,4 +1525,4 @@ def new_record(*, peer: str, rpc_url: str, task_id: str, context_id: str, tenant
 
 __all__ = ["ResultFollower", "capture_caller", "current_follower", "find_delivered", "find_records", "format_group",
            "format_result", "group_outcome",
-           "list_delivered", "list_records", "new_record", "register_context", "start_follower", "stop_follower", "task_request", "update_record"]
+           "list_delivered", "list_records", "new_record", "on_session_open", "register_context", "start_follower", "stop_follower", "task_request", "update_record"]

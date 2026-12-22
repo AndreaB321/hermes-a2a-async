@@ -1,7 +1,7 @@
-From 4a42463443d82f6a870353b08f63e9756b405ffc Mon Sep 17 00:00:00 2001
+From f16274e2dc81fd1830995efa71813a00a4077a1c Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:52:45 +0000
-Subject: [PATCH 21/71] docs(a2a): bring README, DESIGN and manifest in line
+Subject: [PATCH 21/77] docs(a2a): bring README, DESIGN and manifest in line
  with the code
 
 Nine tools, files are copied not hard-linked, what the sender checks,
@@ -88,7 +88,7 @@ index 6c5553ecb7..2923d3f9b3 100644
  ├── security.py      # auth/identity, injection filters, redaction, audit
  ├── DESIGN.md
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 26f7f67ae6..55af42a321 100644
+index 2236453711..58c937ce1a 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -32,7 +32,7 @@ a2a_agents:
@@ -164,10 +164,10 @@ index 520aa6d0d7..a1f597ae32 100644
    CrewAI, Google ADK, OpenClaw, ...).
  
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index f50a696c6f..425ca3d136 100644
+index a72e3ae627..4ae82f0e26 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -180,7 +180,7 @@ def _record_reply(payload: Any, ctx: str, rpc_id: str) -> tuple[str, str, str]:
+@@ -207,7 +207,7 @@ def _record_reply(payload: Any, ctx: str, rpc_id: str) -> tuple[str, str, str]:
  
  
  def _with_result_files(text: str, task: Any, context_id: str) -> str:

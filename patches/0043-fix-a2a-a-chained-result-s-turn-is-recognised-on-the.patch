@@ -1,7 +1,7 @@
-From 7c03550089c709e0af938e16e79352d05832ecea Mon Sep 17 00:00:00 2001
+From fe05af304c8ca9b43c902d0a79ff5e9b9dafe692 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 01:46:49 +0000
-Subject: [PATCH 43/71] fix(a2a): a chained result's turn is recognised on the
+Subject: [PATCH 43/77] fix(a2a): a chained result's turn is recognised on the
  session-authority lane, so its reply completes the task
 
 Under a session authority (every production gateway) an injected result's turn
@@ -61,10 +61,10 @@ index 474cf1ab4b..315d1f2c12 100644
    a task that waits for nothing else; results go only into a still-open
    task (else retired and cancelled at the peer); the calling peer must
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 95e93b434d..a6fdef154e 100644
+index ea5d466d29..9119a388e4 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -582,7 +582,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -587,7 +587,7 @@ class A2AAdapter(BasePlatformAdapter):
                         for tid in self._awaiting_bg]
          settled = []
          for tid, session_key, baseline in waiting:
@@ -73,7 +73,7 @@ index 95e93b434d..a6fdef154e 100644
                      or chain.outstanding(self, tid) > 0)
              unanswered = not busy and chain.lapsed(self, tid)  # its last result turn was never seen to end
              with self._pending_lock:
-@@ -1520,6 +1520,14 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1539,6 +1539,14 @@ class A2AAdapter(BasePlatformAdapter):
          protocol.metrics.push_sent += 1
          logger.debug("A2A: push notification sent for task %s", task_id)
  
@@ -88,7 +88,7 @@ index 95e93b434d..a6fdef154e 100644
      async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None):
          """Fulfil a pending reply Future of this context (``chat_id`` = A2A context id).
          Only sends carrying ``metadata['notify']`` (the base adapter's final-reply marker) satisfy
-@@ -1649,7 +1657,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1679,7 +1687,8 @@ class A2AAdapter(BasePlatformAdapter):
          if awaiting := self._awaiting_task_of(str(getattr(getattr(event, "source", None), "chat_id", "") or "")):
              # The turn whose reply made the task wait has ended; any other turn on the context was
              # started by the gateway (a peer's result or a process notice) and its final reply is the task's.

@@ -1,7 +1,7 @@
-From 2b883e59a980cd5078cdeceec9617c6f18cd5577 Mon Sep 17 00:00:00 2001
+From 3abce02e288ffe1f992e742e0f40272abba1712e Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 21:58:12 +0000
-Subject: [PATCH 25/71] feat(a2a): refuse to send Hermes key files and
+Subject: [PATCH 25/77] feat(a2a): refuse to send Hermes key files and
  credential stores to a peer
 
 a2a_call(files=[...]) accepted any regular file, so an agent could send
@@ -49,7 +49,7 @@ index 2923d3f9b3..e3325dafc3 100644
    and staged copies are removed when the send is refused.
  - **Receiver** (`adapter._receive_files`): a part is accepted only when its path lies inside the
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 55af42a321..5effa54be5 100644
+index 58c937ce1a..8f1cf3d60d 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -154,8 +154,14 @@ shared by every profile (`~/.hermes`), and sent as a `file://` part with its siz
@@ -226,10 +226,10 @@ index f54b220398..ed5113b6e9 100644
              dest = _unique(folder, f"{scope[:12]}-{_safe_name(name)}")
              sha = _copy(fd, dest)
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 4dc40499a8..b6ac1dccb6 100644
+index 6253078ba1..cfd01c2d2b 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -248,6 +248,9 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -275,6 +275,9 @@ def a2a_call(args: dict, **_: Any) -> str:
              return f"Error: {exchange.REMOTE_REFUSED} (peer '{agent}' is at {peer['url']}); nothing was sent."
          try:
              files = exchange.check_outbound(args["files"])
@@ -239,7 +239,7 @@ index 4dc40499a8..b6ac1dccb6 100644
          except ValueError as e:
              return f"Error: {e}; nothing was sent."
      wait = _as_bool(args.get("wait"))
-@@ -672,7 +675,8 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
+@@ -699,7 +702,8 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
                    "context_id": _str("Optional: context id from a prior reply, to continue the conversation."),
                    "files": {"type": "array", "items": {"type": "string"},
                              "description": "Optional: paths of local files to hand the peer (same-host peers only; "
@@ -250,7 +250,7 @@ index 4dc40499a8..b6ac1dccb6 100644
                             "returns a task id at once and delivers the result later as a new message. Default: "
                             "the peer's 'async' setting (blocking when unset)."}},
 diff --git a/scripts/boundary_lint_baseline.json b/scripts/boundary_lint_baseline.json
-index 328c3217a4..7f6fc65803 100644
+index e4cfcd79f2..0778998abc 100644
 --- a/scripts/boundary_lint_baseline.json
 +++ b/scripts/boundary_lint_baseline.json
 @@ -241,6 +241,8 @@

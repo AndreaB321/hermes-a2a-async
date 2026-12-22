@@ -1,0 +1,14 @@
+# systemd user unit: copy both files to ~/.config/systemd/user and adapt the path of the repository.
+[Unit]
+Description=Weekly check that the A2A override fits the installed Hermes (Telegram message on a problem)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/projects/hermes-a2a-async/scripts/a2a_weekly_check.sh
+# 1: a problem was found and reported. Only 2 (the message could not be sent) fails the unit.
+SuccessExitStatus=1
+Nice=15
+NoNewPrivileges=yes
+TimeoutStartSec=1200

@@ -1,7 +1,7 @@
-From a1dbe16aabaa9e87efb333486d04cd80ddb19a58 Mon Sep 17 00:00:00 2001
+From 865fdce172bd31e2daa4a4b5c766455beb8a7ef7 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:25:21 +0000
-Subject: [PATCH 56/71] fix(a2a): an async task this side cannot follow is
+Subject: [PATCH 56/77] fix(a2a): an async task this side cannot follow is
  cancelled, not left running
 
 A returnImmediately reply whose status is not an object raised AttributeError out of
@@ -22,10 +22,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 tests/plugins/test_a2a_unfollowable_reply.py
 
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 8dbfdd86a7..8cbb2d4a66 100644
+index 168edbb2fc..60438d3eec 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -148,7 +148,8 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+@@ -176,7 +176,8 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
          raise
      if outcome:
          _audit_outcome(agent_label, rpc_body["id"], mode, ctx, payload=payload)
@@ -35,7 +35,7 @@ index 8dbfdd86a7..8cbb2d4a66 100644
          exchange.remove_staged(staged, ctx)  # busy context, anti-loop...: the peer took no file
      return payload, ctx, rpc_url, rpc_body["id"], tenant
  
-@@ -170,6 +171,8 @@ def _audit_outcome(agent_label: str, rpc_id: str, mode: str, ctx: str, payload:
+@@ -198,6 +199,8 @@ def _audit_outcome(agent_label: str, rpc_id: str, mode: str, ctx: str, payload:
  
  
  UNUSABLE_TASK_ID = "peer returned an unusable task id"
@@ -44,7 +44,7 @@ index 8dbfdd86a7..8cbb2d4a66 100644
  
  
  def _usable_task_id(task_id: str) -> bool:
-@@ -179,10 +182,25 @@ def _usable_task_id(task_id: str) -> bool:
+@@ -207,10 +210,25 @@ def _usable_task_id(task_id: str) -> bool:
          ord(c) < 32 or 127 <= ord(c) < 160 or "\ud800" <= c <= "\udfff" for c in task_id)
  
  
@@ -71,7 +71,7 @@ index 8dbfdd86a7..8cbb2d4a66 100644
  
  
  def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
-@@ -322,22 +340,35 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -349,22 +367,35 @@ def a2a_call(args: dict, **_: Any) -> str:
  
  def _follow_reply(fol: Any, caller: dict, agent: str, peer: dict, sent: tuple) -> tuple[str, str]:
      """(tool text, refusal) of an async call's reply: the answer given at once, or its task followed;
@@ -112,7 +112,7 @@ index 8dbfdd86a7..8cbb2d4a66 100644
          return (f"Error: peer '{agent}' returned task id {shown_task}, which is still pending for an earlier "
                  f"call; this call's result cannot be followed, so none will arrive. The earlier call is "
                  f"unaffected."), _follower.REUSED_TASK_ID
-@@ -347,6 +378,11 @@ def _follow_reply(fol: Any, caller: dict, agent: str, peer: dict, sent: tuple) -
+@@ -374,6 +405,11 @@ def _follow_reply(fol: Any, caller: dict, agent: str, peer: dict, sent: tuple) -
              f"again for it; carry on with other work."), ""
  
  
@@ -124,7 +124,7 @@ index 8dbfdd86a7..8cbb2d4a66 100644
  def _async_route(adding: int, chained: bool = False) -> tuple[Any, dict, str]:
      """(follower, caller, "") when ``adding`` new async tasks can be followed and their results
      delivered to this session; else (None, {}, the note saying why the call runs blocking).
-@@ -848,7 +884,8 @@ def _start_fanout(fol: Any, caller: dict, group: dict, matches: list[tuple[str,
+@@ -875,7 +911,8 @@ def _start_fanout(fol: Any, caller: dict, group: dict, matches: list[tuple[str,
                    sent: list[tuple[str, Any]]) -> str:
      """The pending members of a fan-out's sends go to the follower as one group (see _orchestrate_async)."""
      from . import follower as _follower
@@ -134,7 +134,7 @@ index 8dbfdd86a7..8cbb2d4a66 100644
      if _follower.group_outcome(group["mode"], _inline_view(group))[0]:
          with fol._lock:  # a member whose task id is still pending belongs to an older call: never cancelled
              cancel = fol.drop_reused(group, records)
-@@ -874,12 +911,14 @@ def _start_fanout(fol: Any, caller: dict, group: dict, matches: list[tuple[str,
+@@ -901,12 +938,14 @@ def _start_fanout(fol: Any, caller: dict, group: dict, matches: list[tuple[str,
  
  
  def _fanout_members(sent: list[tuple[str, Any]], matches: list[tuple[str, dict]],
@@ -151,7 +151,7 @@ index 8dbfdd86a7..8cbb2d4a66 100644
      lines: dict[str, str] = {}
      for name, out in sent:
          if isinstance(out, str):
-@@ -887,26 +926,29 @@ def _fanout_members(sent: list[tuple[str, Any]], matches: list[tuple[str, dict]]
+@@ -914,26 +953,29 @@ def _fanout_members(sent: list[tuple[str, Any]], matches: list[tuple[str, dict]]
              lines[name] = f"  - {name}: not sent: {out}"
              continue
          payload, ctx, rpc_url, rpc_id, tenant = out

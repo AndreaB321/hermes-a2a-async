@@ -1,7 +1,7 @@
-From 54b8fdbcba60ba975e835037c57cf57fdf73746c Mon Sep 17 00:00:00 2001
+From 3a77255aa3b50cfaa640106f8df0758196a1a796 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 06:59:03 +0000
-Subject: [PATCH 14/71] fix(a2a): async call blocks when the session cannot be
+Subject: [PATCH 14/77] fix(a2a): async call blocks when the session cannot be
  woken; key pending records by peer, url and task
 
 An async a2a_call from a turn that serves an inbound A2A task (or from a session
@@ -330,10 +330,10 @@ index e147783f98..2a8e76c472 100644
 +__all__ = ["ResultFollower", "capture_caller", "current_follower", "find_delivered", "find_records", "format_result",
 +           "list_delivered", "list_records", "new_record", "register_context", "start_follower", "stop_follower", "task_request", "update_record"]
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 2374316dcb..d5b894e6c5 100644
+index 7329de35ed..647781a8d7 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -246,6 +246,11 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -273,6 +273,11 @@ def a2a_call(args: dict, **_: Any) -> str:
          return _call_blocking(agent, peer, message, context_id,
                                note=_BLOCKING_NO_INJECTION.format(plugin_id=getattr(fol.ctx, "plugin_id", "platforms/a2a")),
                                files=files)
@@ -345,7 +345,7 @@ index 2374316dcb..d5b894e6c5 100644
      if (caller := _follower.capture_caller()) is None:
          return _call_blocking(agent, peer, message, context_id, note=_BLOCKING_NO_SESSION, files=files)
      try:
-@@ -271,6 +276,8 @@ _BLOCKING_NO_FOLLOWER = ("ran blocking: no A2A result follower runs for this pro
+@@ -298,6 +303,8 @@ _BLOCKING_NO_FOLLOWER = ("ran blocking: no A2A result follower runs for this pro
  _BLOCKING_NO_INJECTION = ("ran blocking: async results need plugins.entries.{plugin_id}.allow_gateway_injection: "
                            "true in config.yaml")
  _BLOCKING_NO_SESSION = "ran blocking: no caller session to deliver a later result to"
@@ -354,7 +354,7 @@ index 2374316dcb..d5b894e6c5 100644
  _BLOCKING_TERMINAL = "the peer finished at once, so no async result will follow"
  
  
-@@ -348,16 +355,44 @@ def a2a_history(args: dict, **_: Any) -> str:
+@@ -375,16 +382,44 @@ def a2a_history(args: dict, **_: Any) -> str:
      return "\n".join(lines)
  
  
@@ -404,7 +404,7 @@ index 2374316dcb..d5b894e6c5 100644
      if not agent:
          return None, (f"Error: task '{task_id}' is not one of this profile's pending async calls (see "
                        f"a2a_task_list); pass 'agent' (the peer it was sent to).")
-@@ -393,9 +428,12 @@ def _short_state(state: str) -> str:
+@@ -420,9 +455,12 @@ def _short_state(state: str) -> str:
  def a2a_task_get(args: dict, **_: Any) -> str:
      """GetTask on the peer: state, latest progress text, final text once terminal."""
      from . import follower as _follower
@@ -420,7 +420,7 @@ index 2374316dcb..d5b894e6c5 100644
      target, error = _task_target(args)
      if target is None:
          return error
-@@ -408,7 +446,7 @@ def a2a_task_get(args: dict, **_: Any) -> str:
+@@ -435,7 +473,7 @@ def a2a_task_get(args: dict, **_: Any) -> str:
      task = resp.get("result") if isinstance(resp.get("result"), dict) else {}
      state = _follower._norm_state((task.get("status") or {}).get("state"))
      if target["pending"]:
@@ -429,7 +429,7 @@ index 2374316dcb..d5b894e6c5 100644
      if _follower.is_client_terminal(state):
          tail = ("\n\n(The follower still delivers this result as an '[A2A result]' message.)"
                  if target["pending"] else "")
-@@ -442,7 +480,7 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
+@@ -469,7 +507,7 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
      tid = target["task_id"]
      # Marked before the request, so the follower cannot inject the CANCELED result in between.
      if target["pending"]:
@@ -438,7 +438,7 @@ index 2374316dcb..d5b894e6c5 100644
      try:
          resp = _task_rpc("CancelTask", target)
      except Exception as e:
-@@ -451,11 +489,11 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
+@@ -478,11 +516,11 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
      state = _follower._norm_state((task.get("status") or {}).get("state"))
      if state != protocol.STATE_CANCELED:
          if target["pending"]:
@@ -453,7 +453,7 @@ index 2374316dcb..d5b894e6c5 100644
              + (" No '[A2A result]' message will follow for it." if target["pending"] else ""))
  
 diff --git a/scripts/boundary_lint_baseline.json b/scripts/boundary_lint_baseline.json
-index c41803cf49..328c3217a4 100644
+index 7a8aa001dd..e4cfcd79f2 100644
 --- a/scripts/boundary_lint_baseline.json
 +++ b/scripts/boundary_lint_baseline.json
 @@ -243,6 +243,7 @@

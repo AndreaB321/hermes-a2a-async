@@ -1,7 +1,7 @@
-From 9a812fb8389a36cf1fb40f8b9d55a6b686a470e7 Mon Sep 17 00:00:00 2001
+From f8f6f466605399f73acbef4f883f6b8502a9b8ae Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:03:05 +0000
-Subject: [PATCH 09/71] fix(a2a): keep delivered async results, frame peer
+Subject: [PATCH 09/77] fix(a2a): keep delivered async results, frame peer
  text, give up on lost peers
 
 - An accepted injection only means the turn was scheduled: the pending
@@ -273,11 +273,11 @@ index e042cca106..e147783f98 100644
 +__all__ = ["ResultFollower", "capture_caller", "current_follower", "format_result", "list_delivered", "list_records",
 +           "new_record", "read_delivered", "read_record", "register_context", "start_follower", "stop_follower", "task_request", "update_record"]
 diff --git a/plugins/platforms/a2a/security.py b/plugins/platforms/a2a/security.py
-index c9fb5919cb..2a00cdb620 100644
+index c00e2ed39a..88ff5119f5 100644
 --- a/plugins/platforms/a2a/security.py
 +++ b/plugins/platforms/a2a/security.py
-@@ -238,6 +238,32 @@ def wrap_inbound(peer: str, text: str) -> str:
-     return PRIVACY_PREFIX.format(peer=peer or "unknown") + filter_inbound((text or "").strip())
+@@ -240,6 +240,32 @@ def wrap_inbound(peer: str, text: str) -> str:
+     return PRIVACY_PREFIX.format(peer=peer or "unknown") + inert_references(filter_inbound((text or "").strip()))
  
  
 +# A remote agent's reply handed back to the calling model (async result injected in role user,
@@ -310,10 +310,10 @@ index c9fb5919cb..2a00cdb620 100644
      """Scrub credentials (the shared egress scrub — every pattern ``agent/redact.py`` knows, fail-closed)
      and e-mail addresses before text ships to a remote peer."""
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 5d80f3ca86..2374316dcb 100644
+index 2222031ff2..7329de35ed 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -381,8 +381,8 @@ def _task_rpc(method: str, target: dict, extra: Optional[dict] = None, max_timeo
+@@ -408,8 +408,8 @@ def _task_rpc(method: str, target: dict, extra: Optional[dict] = None, max_timeo
  
  
  def _task_header(target: dict, task: dict, state: str) -> str:
@@ -324,7 +324,7 @@ index 5d80f3ca86..2374316dcb 100644
  
  
  def _short_state(state: str) -> str:
-@@ -392,6 +392,10 @@ def _short_state(state: str) -> str:
+@@ -419,6 +419,10 @@ def _short_state(state: str) -> str:
  
  def a2a_task_get(args: dict, **_: Any) -> str:
      """GetTask on the peer: state, latest progress text, final text once terminal."""
@@ -335,7 +335,7 @@ index 5d80f3ca86..2374316dcb 100644
      target, error = _task_target(args)
      if target is None:
          return error
-@@ -402,17 +406,31 @@ def a2a_task_get(args: dict, **_: Any) -> str:
+@@ -429,17 +433,31 @@ def a2a_task_get(args: dict, **_: Any) -> str:
      if "error" in resp:
          return f"Error: peer '{target['peer']}' answered GetTask with: {(resp['error'] or {}).get('message', resp['error'])}"
      task = resp.get("result") if isinstance(resp.get("result"), dict) else {}
@@ -371,7 +371,7 @@ index 5d80f3ca86..2374316dcb 100644
  
  
  def a2a_task_cancel(args: dict, **_: Any) -> str:
-@@ -464,24 +482,31 @@ def a2a_ask(args: dict, **_: Any) -> str:
+@@ -491,24 +509,31 @@ def a2a_ask(args: dict, **_: Any) -> str:
              return f"Error: peer '{target['peer']}' does not support side questions ({_ASK_METHOD} is a Hermes extension)."
          return f"Error: peer '{target['peer']}' could not answer: {err.get('message', err)}"
      answer = str((resp.get("result") or {}).get("answer") or "").strip() if isinstance(resp.get("result"), dict) else ""

@@ -1,7 +1,7 @@
-From 671b0c33738344bcc9566a126df898b96344c38b Mon Sep 17 00:00:00 2001
+From 19d82c3d38df07c59554b504a7d514ef052d296f Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:47:10 +0000
-Subject: [PATCH 62/71] fix(a2a): the clean-up bounds the audit log,
+Subject: [PATCH 62/77] fix(a2a): the clean-up bounds the audit log,
  conversation logs and set-aside files
 
 The periodic clean-up (adapter start and every 6 h) now also:
@@ -69,7 +69,7 @@ index 315d1f2c12..9f010e41ef 100644
  ## Requirements traced to the cluster
  
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 9275deb485..db55479a37 100644
+index 70e958a92c..01963a6de3 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -236,7 +236,11 @@ task and adding a line `[A2A_FILE] <path>` to its final reply, or by sending the
@@ -85,7 +85,7 @@ index 9275deb485..db55479a37 100644
  
  ## Inbound — be callable
  
-@@ -321,13 +325,15 @@ tool-progress lines and plugin or system messages never become progress.
+@@ -322,13 +326,15 @@ tool-progress lines and plugin or system messages never become progress.
    5 minutes (a failed fetch for 30 s) per peer URL and token, and check its
    signature again on every call; `a2a_discover` always fetches it fresh.
  - Push callbacks are SSRF-guarded and HMAC-SHA256 signed (`X-A2A-Signature`).
@@ -397,10 +397,10 @@ index f2c209d361..5b0a21d530 100644
      """True when the context's durable log already holds the forwarded input ``input_id``."""
      # limit=0 slices out[-0:], i.e. every entry.
 diff --git a/plugins/platforms/a2a/security.py b/plugins/platforms/a2a/security.py
-index ea0c5f0ba3..772bb0cbff 100644
+index 255b5d0da8..7411a136a7 100644
 --- a/plugins/platforms/a2a/security.py
 +++ b/plugins/platforms/a2a/security.py
-@@ -371,6 +371,23 @@ def post_callback(url: str, body: bytes, headers: dict, *, localhost_mode: bool,
+@@ -373,6 +373,23 @@ def post_callback(url: str, body: bytes, headers: dict, *, localhost_mode: bool,
  
  
  _AUDIT_EXTRA = ("message_id", "mode", "state", "context_id", "agent", "rpc_id", "event")
@@ -424,7 +424,7 @@ index ea0c5f0ba3..772bb0cbff 100644
  
  
  def audit(direction: str, peer: str, task_id: str, summary: str, **extra: Any) -> None:
-@@ -383,7 +400,7 @@ def audit(direction: str, peer: str, task_id: str, summary: str, **extra: Any) -
+@@ -385,7 +402,7 @@ def audit(direction: str, peer: str, task_id: str, summary: str, **extra: Any) -
          rec = {"ts": time.time(), "direction": direction, "peer": str(peer)[:200], "task_id": str(task_id)[:200],
                 "summary": (summary or "")[:500]}
          rec.update({k: str(extra[k])[:200] for k in _AUDIT_EXTRA if extra.get(k) not in (None, "")})

@@ -1,7 +1,7 @@
-From 463d6de30c9ab143560419141ed3809782c04bb0 Mon Sep 17 00:00:00 2001
+From 23ca31faf2f1360ee01d1afcd00619fb2ce4d125 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 17:25:58 +0000
-Subject: [PATCH 70/71] chore(a2a): say why three threads are started with a
+Subject: [PATCH 70/77] chore(a2a): say why three threads are started with a
  stored scope (HX012)
 
 ask_session, ResultFollower._run_thread and the blocking fan-out start a plain
@@ -43,10 +43,10 @@ index ca0b19cd8b..bb1aec1946 100644
          thread.start()
          return thread
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 7212ed489b..a81cfa3f8a 100644
+index c1a8c0381a..312b1c4229 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -919,6 +919,7 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
+@@ -946,6 +946,7 @@ def _orchestrate_blocking(capability: str, message: str, mode: str, context_id:
  
      try:
          for i in range(min(len(matches), _ORCHESTRATE_MAX_WORKERS)):  # daemon: never held up at exit

@@ -1,7 +1,7 @@
-From aa431e84bda4b09423d4d7e04d13e1cbf9fcddc9 Mon Sep 17 00:00:00 2001
+From 963fa63d1688d7cf3f2546b6c54bf1f6dd615070 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:06:10 +0000
-Subject: [PATCH 10/71] fix(a2a): cancel stops blocking turns, async refused
+Subject: [PATCH 10/77] fix(a2a): cancel stops blocking turns, async refused
  beside blocking, no files for remote callers, progress per profile
 
 - cancel of a blocking task stops its turn via _task_sessions (_stop_turn takes context_id, session_key)
@@ -18,7 +18,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 tests/plugins/test_a2a_review_fixes.py
 
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 1c057e1e9c..b0833c31b1 100644
+index e0071280c9..1d0445f378 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -9,6 +9,7 @@ import asyncio
@@ -56,7 +56,7 @@ index 1c057e1e9c..b0833c31b1 100644
  def _active_profile_name() -> str:
      try:
          from hermes_cli.profiles import get_active_profile_name
-@@ -334,9 +345,10 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
+@@ -336,9 +347,10 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
          # Messages read and write this profile's conversation logs; this thread carries no profile scope.
          scope = adapter._scope_ctx.copy()
          if handler_name == "_rpc_message_send":
@@ -69,7 +69,7 @@ index 1c057e1e9c..b0833c31b1 100644
          elif handler_name == "_rpc_tasks_subscribe":
              adapter._rpc_tasks_subscribe(self, req_id, params, agent=agent, peer=identity)
          else:  # plain JSON task / push-config queries, scoped to the caller's own tasks
-@@ -494,6 +506,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -499,6 +511,8 @@ class A2AAdapter(BasePlatformAdapter):
              if (time.time() - started > timeout and session_key and not self._session_running(session_key)
                      and self._resolve_task(tid, protocol.STATE_FAILED, "[task orphaned — no turn running for its context]")):
                  logger.warning("A2A: async task %s orphaned (no running turn for %s)", tid, session_key)
@@ -78,7 +78,7 @@ index 1c057e1e9c..b0833c31b1 100644
                  failed.append(tid)
          return failed
  
-@@ -704,9 +718,12 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -723,9 +737,12 @@ class A2AAdapter(BasePlatformAdapter):
          return lambda text: self._sse_write(handler, protocol.sse_data(
              protocol.status_update(task_id, context_id, protocol.STATE_WORKING, text), req_id))
  
@@ -93,7 +93,7 @@ index 1c057e1e9c..b0833c31b1 100644
  
      def _release_async(self, task_id: str) -> None:
          with self._pending_lock:
-@@ -743,12 +760,14 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -762,12 +779,14 @@ class A2AAdapter(BasePlatformAdapter):
          return protocol.build_task(rec["task_id"], rec["context_id"], state, text, created_at=rec["created_iso"]), None
  
      def _prepare_task(self, params: dict, peer: str, agent: Optional[dict] = None,
@@ -111,7 +111,7 @@ index 1c057e1e9c..b0833c31b1 100644
          has_files = bool(exchange.file_parts(params) or exchange.raw_parts(params))
          forwarded = not agent.get("local", True)
          message_id = protocol.extract_message_id(params) if forwarded else ""
-@@ -766,7 +785,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -785,7 +804,7 @@ class A2AAdapter(BasePlatformAdapter):
          refusal = ("Empty task — nothing to do." if not text and not has_files
                     else _UNSAFE_CONTEXT_ID if not protocol.is_file_safe_context_id(context_id)
                     else self._claim_context(context_id, owner, record=bool(self._security_context.peer_tokens))
@@ -120,7 +120,7 @@ index 1c057e1e9c..b0833c31b1 100644
          if refusal:
              rec = self.tasks.create(protocol.new_task_id(), context_id, peer, *self._scope_for_agent(agent), owner=owner)
              return self._end_task(rec, protocol.STATE_REJECTED, refusal)
-@@ -790,7 +809,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -809,7 +828,7 @@ class A2AAdapter(BasePlatformAdapter):
              logger.warning("A2A: anti-loop triggered for context %s (turn %d > %d)", context_id, turn, max_turns)
              return self._end_task(rec, protocol.STATE_REJECTED, f"Anti-loop protection: context {context_id} exceeded "
                                    f"{max_turns} turns. Start a new context or increase A2A_MAX_PINGPONG_TURNS.")
@@ -129,7 +129,7 @@ index 1c057e1e9c..b0833c31b1 100644
          text = "\n\n".join(filter(None, [text, file_notes]))
          framed = security.wrap_inbound(peer, text) + "\n\n" + self._scope_ctx.copy().run(_return_files_hint, context_id)
          security.audit("inbound", peer, task_id, text)
-@@ -817,6 +836,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -836,6 +855,7 @@ class A2AAdapter(BasePlatformAdapter):
          with self._pending_lock:
              self._task_sessions[task_id] = session_key
          if async_mode:
@@ -137,7 +137,7 @@ index 1c057e1e9c..b0833c31b1 100644
              with self._pending_lock:
                  self._async_tasks[task_id] = (context_id, session_key, time.time())
                  self._async_contexts[context_id] = task_id
-@@ -836,11 +856,13 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -855,11 +875,13 @@ class A2AAdapter(BasePlatformAdapter):
              _daemon_thread(lambda: scope.run(self._finish_async, pending), f"a2a-async-{task_id[:8]}")
          return None, pending
  
@@ -152,7 +152,7 @@ index 1c057e1e9c..b0833c31b1 100644
          if not parts and not raws:
              return ""
          home = None if agent.get("local", True) else _profile_home(str(agent.get("profile") or agent.get("slug") or ""))
-@@ -958,9 +980,10 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -977,9 +999,10 @@ class A2AAdapter(BasePlatformAdapter):
          return self._await_future(pending["future"], pending["started"] + _reply_timeout(), keepalive,
                                    (protocol.STATE_FAILED, "[agent did not reply in time]"), progress)
  
@@ -165,7 +165,7 @@ index 1c057e1e9c..b0833c31b1 100644
          if task is None:
              if pending is None:
                  return _err(req_id, -32603, "failed to prepare task")
-@@ -1003,13 +1026,14 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1022,13 +1045,14 @@ class A2AAdapter(BasePlatformAdapter):
              self._sse_write(handler, protocol.sse_data(ev, req_id))
          self._sse_write(handler, protocol.sse_done())
  
@@ -182,7 +182,7 @@ index 1c057e1e9c..b0833c31b1 100644
              if terminal is not None:
                  return self._emit_terminal(handler, terminal["id"], terminal["contextId"], terminal["status"]["state"],
                                             protocol.extract_text(terminal.get("status", {}).get("message", {}) or {}), req_id=req_id)
-@@ -1085,11 +1109,11 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1104,11 +1128,11 @@ class A2AAdapter(BasePlatformAdapter):
          if rec["state"] in protocol.TERMINAL_STATES:
              return _err(req_id, protocol.ERR_TASK_NOT_CANCELABLE, f"task {task_id} already {rec['state']}")
          with self._pending_lock:  # read first: once the Future resolves, the waiter thread releases it
@@ -196,7 +196,7 @@ index 1c057e1e9c..b0833c31b1 100644
          rec = self.tasks.get(task_id, *self._task_scope(agent, peer)) or rec
          return _ok(req_id, protocol.TaskStore.to_task(rec))
  
-@@ -1118,16 +1142,15 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1137,16 +1161,15 @@ class A2AAdapter(BasePlatformAdapter):
              return _err(req_id, protocol.ERR_ASK_UNAVAILABLE, security.redact_outbound(str(e)))
          return _ok(req_id, {"answer": security.redact_outbound(answer)})
  

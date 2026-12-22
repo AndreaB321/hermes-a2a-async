@@ -1,7 +1,7 @@
-From 49bf8a8e35e4a240baec74345c2ec3d7f1f32410 Mon Sep 17 00:00:00 2001
+From bc276a825ada6a2084d5daf483d0cf626e41989c Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:26:37 +0000
-Subject: [PATCH 55/71] fix(a2a): a result-file export that raises still ends
+Subject: [PATCH 55/77] fix(a2a): a result-file export that raises still ends
  the task
 
 The outcome claim is held while the files are exported, so no other
@@ -15,10 +15,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  2 files changed, 26 insertions(+), 1 deletion(-)
 
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 38bcea6b9f..5e689be6cc 100644
+index 05748b40fb..3b0bfd0f1f 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -1160,7 +1160,11 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1179,7 +1179,11 @@ class A2AAdapter(BasePlatformAdapter):
              if not own:  # another caller records it
                  return state, reply, files
          elif state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):

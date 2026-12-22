@@ -1,7 +1,7 @@
-From 1e6c6a375d71155805c1f78d328650fb0c9c0715 Mon Sep 17 00:00:00 2001
+From 7cf55771a5fe12e52632e4117ad85ed5675260bf Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:49:19 +0000
-Subject: [PATCH 64/71] fix(a2a): a result claimed before its delivery is the
+Subject: [PATCH 64/77] fix(a2a): a result claimed before its delivery is the
  one both logged and injected
 
 When the expiry claimed a record (the lost note) while the follow thread already

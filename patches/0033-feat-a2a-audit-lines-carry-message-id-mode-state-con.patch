@@ -1,7 +1,7 @@
-From f961a6ad9006ef2e38bf1f24697d587a58661195 Mon Sep 17 00:00:00 2001
+From 3f51bc957ce1b5b0ea6551d9b6aac8db234bd99b Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 23:45:49 +0000
-Subject: [PATCH 33/71] feat(a2a): audit lines carry message id, mode, state,
+Subject: [PATCH 33/77] feat(a2a): audit lines carry message id, mode, state,
  context and agent
 
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
@@ -15,10 +15,10 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  create mode 100644 tests/plugins/test_a2a_audit_fields.py
 
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 6012c7b637..273a6f6cc3 100644
+index 168d912152..940b8938aa 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
-@@ -252,6 +252,10 @@ tool-progress lines and plugin or system messages never become progress.
+@@ -253,6 +253,10 @@ tool-progress lines and plugin or system messages never become progress.
    also reject unsigned or unfetchable peer cards.
  - Push callbacks are SSRF-guarded and HMAC-SHA256 signed (`X-A2A-Signature`).
  - Every exchange is logged to `~/.hermes/a2a_audit.jsonl`.
@@ -30,10 +30,10 @@ index 6012c7b637..273a6f6cc3 100644
    compaction and restarts (`a2a_history` recalls them).
  
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index ded31ecc2d..d976f00938 100644
+index 986213a9ba..587c456fa9 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
-@@ -918,6 +918,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -937,6 +937,7 @@ class A2AAdapter(BasePlatformAdapter):
                     or self._context_busy(context_id, async_mode, reserve="" if forwarded else task_id))
          if refusal:
              rec = self.tasks.create(protocol.new_task_id(), context_id, peer, *self._scope_for_agent(agent), owner=owner)
@@ -41,7 +41,7 @@ index ded31ecc2d..d976f00938 100644
              return self._end_task(rec, protocol.STATE_REJECTED, refusal)
          try:
              return self._admit_task(params, peer, agent, async_mode, remote, text, forwarded, message_id,
-@@ -947,12 +948,16 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -966,12 +967,16 @@ class A2AAdapter(BasePlatformAdapter):
          if turn > max_turns:
              protocol.metrics.anti_loop_triggers += 1
              logger.warning("A2A: anti-loop triggered for context %s (turn %d > %d)", context_id, turn, max_turns)
@@ -61,7 +61,7 @@ index ded31ecc2d..d976f00938 100644
          if not retry:
              protocol.persist_message(context_id, "user", text, task_id, input_id=input_id or "")
              protocol.metrics.inbound_total += 1
-@@ -1061,7 +1066,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1080,7 +1085,7 @@ class A2AAdapter(BasePlatformAdapter):
          if state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
              reply, files = self._scope_ctx.copy().run(_export_results, task_id, context_id, reply, attachments)
          protocol.persist_message(context_id, "agent", reply, task_id)
@@ -71,10 +71,10 @@ index ded31ecc2d..d976f00938 100644
          if state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
              m.outbound_total, m.tasks_completed = m.outbound_total + 1, m.tasks_completed + 1
 diff --git a/plugins/platforms/a2a/security.py b/plugins/platforms/a2a/security.py
-index c03818cb67..6e880ba475 100644
+index ec5b516113..d7e11ebd42 100644
 --- a/plugins/platforms/a2a/security.py
 +++ b/plugins/platforms/a2a/security.py
-@@ -370,11 +370,16 @@ def post_callback(url: str, body: bytes, headers: dict, *, localhost_mode: bool,
+@@ -372,11 +372,16 @@ def post_callback(url: str, body: bytes, headers: dict, *, localhost_mode: bool,
          return response.status_code  # the peer's body is never read: only the status matters
  
  
@@ -94,10 +94,10 @@ index c03818cb67..6e880ba475 100644
              fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
      except Exception:
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index afacd83952..2b96e083c7 100644
+index 6ad188e3fc..4c8493a4a6 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -127,22 +127,34 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+@@ -155,22 +155,34 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
          rpc_body["params"]["tenant"] = tenant
      if configuration:
          rpc_body["params"]["configuration"] = configuration
@@ -134,7 +134,7 @@ index afacd83952..2b96e083c7 100644
  def _peer_endpoint(agent_label: str, peer: dict) -> tuple[str, str]:
      """(rpc_url, tenant) of a peer from its Agent Card, fetched best-effort (the base URL when it is
      unreachable). Raises ValueError when the card fails a required signature check."""
-@@ -252,7 +264,8 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -279,7 +291,8 @@ def a2a_call(args: dict, **_: Any) -> str:
              files = exchange.check_outbound(args["files"])
          except exchange.ProtectedFile as e:
              for real, category in e.files:

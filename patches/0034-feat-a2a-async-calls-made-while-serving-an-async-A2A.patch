@@ -1,7 +1,7 @@
-From 56927c846fa6fd395e7fdd285599c8871e487725 Mon Sep 17 00:00:00 2001
+From ec3fa350f0629ba65ff419ae9acef152a34c4f8c Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 00:01:35 +0000
-Subject: [PATCH 34/71] feat(a2a): async calls made while serving an async A2A
+Subject: [PATCH 34/77] feat(a2a): async calls made while serving an async A2A
  task (A -> B -> C)
 
 A turn serving an inbound async task may call another peer async when the
@@ -45,7 +45,7 @@ index 6e2e1fb757..bdc8afe2fc 100644
  - `a2a_history(context_id, limit?)` — recall a persisted conversation
    (this is the production consumer of the persistence layer).
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 273a6f6cc3..27e0218b1b 100644
+index 940b8938aa..0520e17df3 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -155,10 +155,22 @@ It uses `hermes/askTask`, a **Hermes extension** to A2A JSON-RPC (params
@@ -76,7 +76,7 @@ index 273a6f6cc3..27e0218b1b 100644
  ### Files (same host only)
  
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index d976f00938..b00240175f 100644
+index 587c456fa9..59eb8d71ad 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -32,7 +32,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
@@ -88,7 +88,7 @@ index d976f00938..b00240175f 100644
  
  logger = logging.getLogger(__name__)
  
-@@ -448,6 +448,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -453,6 +453,7 @@ class A2AAdapter(BasePlatformAdapter):
          # Async tasks waiting for background work: task_id -> {"reply": the final reply that made it
          # wait, "idle_since": when the watchdog first saw no such process or turn (None meanwhile)}.
          self._awaiting_bg: dict[str, dict] = {}
@@ -96,7 +96,7 @@ index d976f00938..b00240175f 100644
  
      @property
      def name(self) -> str:
-@@ -489,6 +490,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -494,6 +495,7 @@ class A2AAdapter(BasePlatformAdapter):
              logger.error("A2A: exposed on non-loopback bind %s with no A2A_TRUSTED_PEERS; every dispatch will be refused (403). "
                           "Set A2A_TRUSTED_PEERS, or A2A_ALLOW_ALL_USERS=true for a trusted network.", self.host)
          self._wire_plugin_handlers(None)  # plugin-registered native handlers
@@ -104,7 +104,7 @@ index d976f00938..b00240175f 100644
          self._follower = follower.start_follower(self._scope_ctx)
          scope = self._scope_ctx.copy()
          _daemon_thread(lambda: scope.run(follower.cleanup_files), "a2a-files-cleanup")
-@@ -520,6 +522,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -525,6 +527,7 @@ class A2AAdapter(BasePlatformAdapter):
              self._deferred.clear()
              self._deferred_timers.clear()
              self._awaiting_bg.clear()
@@ -112,7 +112,7 @@ index d976f00938..b00240175f 100644
  
      def _watchdog_loop(self) -> None:
          """Background thread that fails orphaned tasks (keeps them queryable)."""
-@@ -566,7 +569,8 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -571,7 +574,8 @@ class A2AAdapter(BasePlatformAdapter):
                         for tid in self._awaiting_bg]
          settled = []
          for tid, session_key, baseline in waiting:
@@ -122,7 +122,7 @@ index d976f00938..b00240175f 100644
              with self._pending_lock:
                  state = self._awaiting_bg.get(tid)
                  if state is None or busy or state["idle_since"] is None:
-@@ -797,20 +801,31 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -816,20 +820,31 @@ class A2AAdapter(BasePlatformAdapter):
          with self._pending_lock:
              session_key = self._async_tasks.get(task_id, ("", "", 0.0))[1]
              baseline = self._bg_baseline.get(task_id, frozenset())
@@ -157,7 +157,7 @@ index d976f00938..b00240175f 100644
      def _awaiting_task_of(self, context_id: str) -> str:
          """The async task of ``context_id`` waiting for background work, or ""."""
          with self._pending_lock:
-@@ -854,6 +869,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -873,6 +888,7 @@ class A2AAdapter(BasePlatformAdapter):
          with self._pending_lock:
              entry = self._async_tasks.pop(task_id, None)
              self._bg_baseline.pop(task_id, None)
@@ -165,7 +165,7 @@ index d976f00938..b00240175f 100644
              if entry and self._async_contexts.get(entry[0]) == task_id:
                  self._async_contexts.pop(entry[0], None)
  
-@@ -870,6 +886,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -889,6 +905,7 @@ class A2AAdapter(BasePlatformAdapter):
                                                               (protocol.STATE_FAILED, "[agent did not reply in time]")))
          finally:
              self._release_async(pending["task_id"])
@@ -173,7 +173,7 @@ index d976f00938..b00240175f 100644
  
      def _scope_for_agent(self, agent: Optional[dict]) -> tuple[str, str]:
          row = agent or self._agents[""]
-@@ -991,6 +1008,7 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1010,6 +1027,7 @@ class A2AAdapter(BasePlatformAdapter):
              with self._pending_lock:
                  self._async_tasks[task_id] = (context_id, session_key, time.time())
                  self._async_contexts[context_id] = task_id
@@ -531,10 +531,10 @@ index 8130ce9068..6b490bd8c7 100644
  
  
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index 2b96e083c7..e5afa7380c 100644
+index 4c8493a4a6..83ff29f631 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -18,7 +18,7 @@ from typing import Any, Optional
+@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
  
  from gateway.platforms._shared import coerce_port as _coerce_int, get_scoped_secret as _get_scoped_secret
  
@@ -543,7 +543,7 @@ index 2b96e083c7..e5afa7380c 100644
  from hermes_cli.urllib_security import open_credentialed_url
  
  logger = logging.getLogger(__name__)
-@@ -99,8 +99,8 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
+@@ -127,8 +127,8 @@ def _rpc_url(base_url: str, card: Optional[dict]) -> str:
  
  
  def _post_send_message(agent_label: str, peer: dict, message: str, context_id: str,
@@ -554,7 +554,7 @@ index 2b96e083c7..e5afa7380c 100644
      """POST one SendMessage -> (payload, context_id, rpc_url, rpc_id, tenant). Raises urllib errors /
      ValueError for the caller to format; handles redaction, audit, outbound persistence, metrics.
      ``files`` (from ``exchange.check_outbound``): staged into the shared exchange folder of the context and sent as
-@@ -117,6 +117,8 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
+@@ -145,6 +145,8 @@ def _post_send_message(agent_label: str, peer: dict, message: str, context_id: s
      safe_message = security.redact_outbound(message)
      # v1.0: contextId lives inside the Message, not at the params top level.
      rpc_params: dict[str, Any] = {"message": protocol.text_message(protocol.ROLE_USER, safe_message, context_id=ctx)}
@@ -563,7 +563,7 @@ index 2b96e083c7..e5afa7380c 100644
      rpc_body: dict[str, Any] = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "SendMessage", "params": rpc_params}
      staged: list[dict] = []
      if files:
-@@ -273,12 +275,13 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -300,12 +302,13 @@ def a2a_call(args: dict, **_: Any) -> str:
      if not (peer.get("async") if wait is None else not wait):
          return _call_blocking(agent, peer, message, context_id, files=files)
      from . import follower as _follower
@@ -579,7 +579,7 @@ index 2b96e083c7..e5afa7380c 100644
      except Exception as e:  # tool boundary: the model gets the error text
          logger.debug("A2A: call to %s failed", agent, exc_info=True)
          return _call_error(agent, e)
-@@ -297,24 +300,31 @@ def a2a_call(args: dict, **_: Any) -> str:
+@@ -324,24 +327,31 @@ def a2a_call(args: dict, **_: Any) -> str:
              f"again for it; carry on with other work.")
  
  

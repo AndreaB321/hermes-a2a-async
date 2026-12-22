@@ -1,7 +1,7 @@
-From dc10f2487ebd282a7753af758a4d476d7232772c Mon Sep 17 00:00:00 2001
+From 9f75421600df703d1ecde6637b682f94c3e08b44 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:33:43 +0000
-Subject: [PATCH 06/71] feat(a2a): side question on a running task
+Subject: [PATCH 06/77] feat(a2a): side question on a running task
  (hermes/askTask, a2a_ask) and /stop-equivalent cancel (async stage 2, D8 +
  D7)
 
@@ -93,7 +93,7 @@ index df897d1804..fd74511365 100644
    task id is no longer pending). A blocking task is marked CANCELED and its
    reply dropped, but its turn is not stopped. The caller's follower injects a
 diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
-index 87157a75a7..18b14e071c 100644
+index fbb6ebae19..f329f7d6be 100644
 --- a/plugins/platforms/a2a/README.md
 +++ b/plugins/platforms/a2a/README.md
 @@ -43,6 +43,8 @@ The agent gets eight tools:
@@ -142,7 +142,7 @@ index 87157a75a7..18b14e071c 100644
  platform is not connected in this process for the calling profile (e.g. the
  CLI), when `allow_gateway_injection` is not granted, or when the call has no
 diff --git a/plugins/platforms/a2a/adapter.py b/plugins/platforms/a2a/adapter.py
-index 17dafed6d0..8881417452 100644
+index 018045b865..6fd83aa83e 100644
 --- a/plugins/platforms/a2a/adapter.py
 +++ b/plugins/platforms/a2a/adapter.py
 @@ -30,7 +30,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
@@ -163,7 +163,7 @@ index 17dafed6d0..8881417452 100644
  )
  # JSON-RPC method -> (adapter handler name, is_v1)
  _METHODS: dict[str, tuple[str, bool]] = {
-@@ -1002,30 +1004,72 @@ class A2AAdapter(BasePlatformAdapter):
+@@ -1021,30 +1023,72 @@ class A2AAdapter(BasePlatformAdapter):
              return error or _err(req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}")
          if rec["state"] in protocol.TERMINAL_STATES:
              return _err(req_id, protocol.ERR_TASK_NOT_CANCELABLE, f"task {task_id} already {rec['state']}")
@@ -376,10 +376,10 @@ index d53441fd4f..ea4e999e5f 100644
  # Anti-loop: max inbound turns per context. A2A_MAX_PINGPONG_TURNS env, capped at 20.
  _DEFAULT_MAX_PINGPONG, _HARD_MAX_PINGPONG = 5, 20
 diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
-index f3c0857b92..cedb3ab8f2 100644
+index c5dbc38568..1c9b6417bc 100644
 --- a/plugins/platforms/a2a/tools.py
 +++ b/plugins/platforms/a2a/tools.py
-@@ -344,13 +344,13 @@ def _task_target(args: dict) -> tuple[Optional[dict], str]:
+@@ -371,13 +371,13 @@ def _task_target(args: dict) -> tuple[Optional[dict], str]:
      return {"peer": agent, "rpc_url": rpc_url, "task_id": task_id, "tenant": tenant, "pending": False}, ""
  
  
@@ -396,7 +396,7 @@ index f3c0857b92..cedb3ab8f2 100644
  
  
  def _task_header(target: dict, task: dict, state: str) -> str:
-@@ -415,6 +415,32 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
+@@ -442,6 +442,32 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
              + (" No '[A2A result]' message will follow for it." if target["pending"] else ""))
  
  
@@ -429,7 +429,7 @@ index f3c0857b92..cedb3ab8f2 100644
  def a2a_task_list(args: dict | None = None, **_: Any) -> str:
      """This profile's pending async a2a_call tasks."""
      from . import follower as _follower
-@@ -530,6 +556,16 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
+@@ -557,6 +583,16 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
                           "agent": _str("Optional: the peer's configured name or URL; needed only for a task "
                                         "that is not one of this profile's pending async calls.")},
                          ["task_id"]),

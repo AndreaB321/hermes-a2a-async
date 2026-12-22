@@ -1,0 +1,735 @@
+From 6ee9ff2d979b65aa02588e68ad076c5db689caeb Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:38:18 +0000
+Subject: [PATCH 75/77] fix(a2a): hold a refused async result until its chat is
+ opened again
+
+The gateway closes a local chat some minutes after its last viewer left and then refuses the injection. After 20 refusals the result was set aside for good. It is now held, retried less and less often, delivered when on_session_open reports the chat, returned by a2a_task_get in that chat, and set aside after 7 days. Cancelling a held question drops it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/DESIGN.md             |  12 +-
+ plugins/platforms/a2a/README.md             |  11 +-
+ plugins/platforms/a2a/__init__.py           |   4 +-
+ plugins/platforms/a2a/follower.py           | 150 +++++++----
+ plugins/platforms/a2a/tools.py              |  53 +++-
+ tests/plugins/test_a2a_held_result.py       | 265 ++++++++++++++++++++
+ tests/plugins/test_a2a_orchestrate_async.py |  17 +-
+ 7 files changed, 449 insertions(+), 63 deletions(-)
+ create mode 100644 tests/plugins/test_a2a_held_result.py
+
+diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
+index f119bfb463..4e7bb52505 100644
+--- a/plugins/platforms/a2a/DESIGN.md
++++ b/plugins/platforms/a2a/DESIGN.md
+@@ -132,7 +132,8 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
+   500) stays queryable via `tasks/get` / `tasks/list`, and `tasks/subscribe`
+   reattaches to a running task's stream via store watchers. A watchdog fails
+   orphaned tasks after 5 minutes (idempotent transitions — no double
+-  counting in metrics).
++  counting in metrics). A task waiting for input is not orphaned: its question
++  is the reply, and it stays queryable (bounded with the terminal ones).
+ - **Return-immediately tasks** (`configuration.returnImmediately: true` or
+   `blocking: false`, local agent only): dispatched like any task, answered at
+   once as WORKING, and recorded by a per-task waiter thread (run in the
+@@ -331,7 +332,14 @@ dir, checks for every record that its peer is still configured at the same
+ endpoint (a record whose peer left the config or moved is reported lost
+ without a request, even while its stream is alive), sends GetTask only for
+ records whose stream is down or silent for 60 s (up to 8 at a time, 10 s
+-each) and retries refused injections. A result held back because the
++each) and retries refused injections. The gateway refuses a local chat it has
++closed, so a refusal is not final: `_refused` holds the result after 20 tries
++(`_retry_at`, doubling up to 10 minutes) and the `on_session_open` hook
++(`session_opened`) tries it at once when its chat is opened. `a2a_task_get`
++from the calling session takes a refused result instead (`hand_over`), but not
++a fan-out member's, whose group still delivers its one message. It is
++set aside as `.failed` after 7 days, or after 20 tries for a call made serving
++an inbound task, which must not stay open for days. A result held back because the
+ caller's turn still runs is retried on its own thread after 0.25 s,
+ doubling, until the tick interval, where the tick takes it over; a chained
+ call would otherwise wait for the next tick. A record past its peer's
+diff --git a/plugins/platforms/a2a/README.md b/plugins/platforms/a2a/README.md
+index 4ca7f77275..672f3136fb 100644
+--- a/plugins/platforms/a2a/README.md
++++ b/plugins/platforms/a2a/README.md
+@@ -148,8 +148,15 @@ no keepalive) for 60 s; these polls run up to 8 at a time, each waiting at most
+ 10 s. It picks up new records and delivers each result once. A result that
+ arrives while the calling session still runs a turn is tried again after
+ 0.25 s, then at doubling intervals up to 30 s.
+-A record is deleted when the gateway accepts the injection; a refused one is
+-retried every 30 s and, after 20 refusals, kept as `<task id>.json.failed`.
++A record is deleted when the gateway accepts the injection. The gateway
++refuses a chat it has closed, which it does some minutes after the last client
++left it (`sessions.orphan_end_grace_s`, 300 s by default). A refused result is
++retried every 30 s; after 20 refusals it is held: tried at growing intervals
++(up to 10 minutes) and at once when its chat is opened again. In that chat
++`a2a_task_get` returns it too, and then no message follows (except for a
++fan-out member: the group's combined message still comes). A result refused
++for 7 days is kept as `<task id>.json.failed`, and so is, after 20 refusals,
++the result of a chained call (no person opens that session).
+ 
+ A call still without a result `async_max_age` seconds after it was made
+ (`a2a_agents.<peer>.async_max_age`; 86400, i.e. 24 hours, when unset or for a
+diff --git a/plugins/platforms/a2a/__init__.py b/plugins/platforms/a2a/__init__.py
+index d73054ba7f..ee12f3c821 100644
+--- a/plugins/platforms/a2a/__init__.py
++++ b/plugins/platforms/a2a/__init__.py
+@@ -102,8 +102,10 @@ def register(ctx) -> None:
+     """Plugin entry point. Client tools register even when the inbound platform is disabled
+     so the agent can call peers without exposing itself."""
+     try:  # this profile's context injects its async a2a_call results (follower.py)
+-        from .follower import register_context
++        from .follower import on_session_open, register_context
+         register_context(ctx)
++        # A result refused while its chat was closed is delivered when the chat is opened again.
++        ctx.register_hook("on_session_open", on_session_open)
+     except Exception:
+         logger.warning("A2A: failed to register the async result context", exc_info=True)
+     try:
+diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
+index bb1aec1946..f97695ec44 100644
+--- a/plugins/platforms/a2a/follower.py
++++ b/plugins/platforms/a2a/follower.py
+@@ -56,7 +56,9 @@ PENDING_DIR = "a2a_pending"
+ POLL_INTERVAL = 30.0  # seconds between GetTask safety-net polls / directory rescans / inject retries
+ MAX_BACKOFF = 30.0  # cap of the resubscribe backoff
+ _FIRST_BACKOFF = 1.0  # the resubscribe backoff after a stream that stayed open
+-MAX_ATTEMPTS = 20  # refused injections before a record is set aside as .failed
++MAX_ATTEMPTS = 20  # refused injections, one per tick, before a result is held (retried less and less often)
++HELD_RETRY_MAX = 600.0  # cap of the wait between two tries of a held result; opening its chat tries it at once
++HELD_KEPT = 7 * 86400.0  # a result refused for this long is set aside as .failed
+ MAX_PENDING = 50  # undelivered records a follower tracks; a2a_call runs blocking beyond that
+ _STREAM_READ_TIMEOUT = 90.0  # a Hermes peer sends a keepalive every 5 s
+ _TICK_POLL_TIMEOUT = 10  # seconds of a tick's GetTask (the follow thread's own fallback poll allows 30)
+@@ -441,6 +443,7 @@ class ResultFollower:
+         self._lapsed: set[str] = set()  # inbound task ids whose result turn's end was never seen (RESULT_TURN_TIMEOUT)
+         self._busy_retry: set[str] = set()  # keys with a live prompt-retry thread (``_retry_busy``)
+         self._busy_hit: set[str] = set()  # keys whose last delivery was held back by a running turn
++        self._retry_at: dict[str, float] = {}  # key of a held result -> when the tick tries it again (``clock``)
+         self._stop = threading.Event()
+         self.running = False
+         self._last_cleanup = time.time()  # the adapter's connect() ran one
+@@ -832,7 +835,7 @@ class ResultFollower:
+             if (gid := _group_id(rec)) is None or gid in checked:
+                 continue
+             with self._lock:
+-                if self._stale(rec):
++                if self._stale(rec) or self._waits(rec):
+                     continue
+             checked.add(gid)
+             try:
+@@ -851,6 +854,8 @@ class ResultFollower:
+             streaming = self._streaming(rec)
+         gid = _group_id(rec)
+         if isinstance(result := rec.get("result"), dict):
++            if self._waits(rec):
++                return
+             if gid is None or gid not in checked:
+                 if gid is not None:
+                     checked.add(gid)
+@@ -1013,6 +1018,7 @@ class ResultFollower:
+                 self._lapsed.discard(inbound)
+             self._delivered.add(key)
+             self._records.pop(key, None)
++            self._retry_at.pop(key, None)
+             rec["delivered_at"] = self.clock()
+             try:
+                 self._write(rec)
+@@ -1023,22 +1029,87 @@ class ResultFollower:
+                     path.unlink()
+             logger.info("A2A: delivered async result of task %s (%s) from %s", tid, short_state(state), rec["peer"])
+             return True
+-        rec["attempts"] = int(rec.get("attempts", 0)) + 1
+-        if rec["attempts"] >= self.max_attempts:
+-            logger.error("A2A: result of task %s from %s was refused %d times; kept as %s.failed (check "
+-                         "plugins.entries.%s.allow_gateway_injection and the caller session)", tid, rec["peer"],
+-                         rec["attempts"], path.name, getattr(self.ctx, "plugin_id", "?"))
+-            self._write(rec)
+-            with contextlib.suppress(OSError):
+-                os.replace(path, path.with_name(path.name + ".failed"))
+-            self._delivered.add(key)
+-            self._records.pop(key, None)
+-        else:
+-            logger.warning("A2A: result of task %s not accepted for injection (attempt %d); retrying next tick",
+-                           tid, rec["attempts"])
+-            self._write(rec)
++        self._refused([rec], f"result of task {tid} from {rec['peer']}")
+         return False
+ 
++    def _refused(self, recs: list[dict], what: str) -> None:
++        """Under the lock: the injection of ``recs`` (one record, or the members of a group) was refused.
++        The gateway refuses a session it has closed, which is what it does to a chat some minutes after
++        its last viewer left, so a refusal is not final: after ``max_attempts`` tries, one per tick, the
++        result is held and tried less and less often (``HELD_RETRY_MAX``), at once when its chat is opened
++        again (``session_opened``). Refused for ``HELD_KEPT``, it is set aside as ``.failed``. The result of a
++        call made serving an inbound task is set aside after ``max_attempts``: no person opens that session,
++        and its task must not wait for days."""
++        now = self.clock()
++        attempts = max((int(rec.get("attempts", 0)) for rec in recs), default=0) + 1
++        since = min((float(rec.get("refused_since") or now) for rec in recs), default=now)
++        gone = now - since >= HELD_KEPT or (attempts >= self.max_attempts and any(_inbound_task(rec) for rec in recs))
++        for rec in recs:
++            rec["attempts"], rec["refused_since"] = attempts, since
++            self._write(rec)
++            key = _key(rec)
++            if gone:
++                path = _record_path(self.pending_dir, rec)
++                with contextlib.suppress(OSError):
++                    os.replace(path, path.with_name(path.name + ".failed"))
++                self._delivered.add(key)
++                self._records.pop(key, None)
++                self._retry_at.pop(key, None)
++            elif attempts >= self.max_attempts:
++                # The exponent is capped: the wait reaches HELD_RETRY_MAX long before 2**16 ticks.
++                self._retry_at[key] = now + min(self.poll_interval * 2 ** min(attempts - self.max_attempts, 16),
++                                                HELD_RETRY_MAX)
++        if gone:
++            logger.error("A2A: %s was refused %d times; set aside as .failed (check plugins.entries.%s."
++                         "allow_gateway_injection and the caller session)", what, attempts,
++                         getattr(self.ctx, "plugin_id", "?"))
++        elif attempts == self.max_attempts:
++            logger.warning("A2A: %s was refused %d times and is held: its chat is probably closed. It is delivered "
++                           "when that chat is opened again, and kept for %s", what, attempts, _duration(HELD_KEPT))
++        elif attempts < self.max_attempts:
++            logger.warning("A2A: %s not accepted for injection (attempt %d); retrying next tick", what, attempts)
++
++    def _waits(self, rec: dict) -> bool:
++        """``rec`` holds a result refused ``max_attempts`` times whose next try is not due yet."""
++        with self._lock:
++            return self.clock() < self._retry_at.get(_key(rec), 0.0)
++
++    def session_opened(self, session_id: str) -> None:
++        """A client opened the local chat ``session_id``: the refused results of its calls are tried now,
++        off the caller's thread, and again on every tick should the gateway not take them yet."""
++        with self._lock:
++            recs = [rec for rec in self._records.values()
++                    if isinstance(rec.get("result"), dict) and rec.get("refused_since") and _local_chat(rec) == session_id]
++            groups = {gid for rec in recs if (gid := _group_id(rec)) is not None}
++            for rec in self._records.values():  # a group's count is that of all its members, running ones too
++                if rec in recs or _group_id(rec) in groups:
++                    rec["attempts"] = 0
++                    self._retry_at.pop(_key(rec), None)
++        if recs:
++            self._run_thread(lambda: self._deliver_reopened(recs), "a2a-session-opened")
++
++    def _deliver_reopened(self, recs: list[dict]) -> None:
++        checked: set[str] = set()
++        for rec in recs:
++            try:
++                self._tick_one(rec, checked, [])
++            except Exception:
++                logger.warning("A2A: delivering the held result of task %s failed; the tick retries it",
++                               rec.get("task_id"), exc_info=True)
++
++    def hand_over(self, target: dict) -> Optional[dict]:
++        """The refused result of ``target`` (its peer, rpc url and task id), handed to the session that asked
++        for it instead of injected: its record becomes a tombstone and is returned. None when that call has
++        no refused result here (any more), or its result belongs to a fan-out group, whose one combined message
++        stays to be delivered, or to an inbound task."""
++        with self._lock:
++            rec = self._records.get(_key(target))
++            if rec is None or not isinstance(rec.get("result"), dict) or not rec.get("refused_since") \
++                    or rec.get("group") or _inbound_task(rec):
++                return None
++            self._retire([rec])
++            return dict(rec)
++
+     def _retry_busy(self, rec: dict) -> None:
+         """Under the lock: the result of ``rec`` is kept but its inbound session runs a turn. Without this
+         it would wait for the next tick (up to ``poll_interval``) although that turn usually ends within
+@@ -1107,7 +1178,8 @@ class ResultFollower:
+                 if not group_outcome(group.get("mode"), members)[0]:
+                     return False
+                 if not self._inject(rec, format_group(group, members)):
+-                    self._group_refused(members)
++                    self._refused([m for m in members if not m.get("inline")],
++                                  f"combined result of fan-out group {group['id']}")
+                     return False
+                 cancel = self._retire(members)
+                 logger.info("A2A: delivered the combined result of fan-out group %s (%d peers)", group["id"],
+@@ -1160,6 +1232,7 @@ class ResultFollower:
+             if rec.get("inline"):
+                 continue
+             key, path = _key(rec), _record_path(self.pending_dir, rec)
++            self._retry_at.pop(key, None)
+             if not isinstance(rec.get("result"), dict):
+                 rec["result"] = {"state": protocol.STATE_CANCELED, "text": ""}
+                 cancel.append(dict(rec))
+@@ -1175,29 +1248,6 @@ class ResultFollower:
+                     path.unlink()
+         return cancel
+ 
+-    def _group_refused(self, members: list[dict]) -> None:
+-        """Under the lock: the combined injection was refused. Every member record counts the attempt;
+-        at ``max_attempts`` they are all set aside as ``.failed``."""
+-        recs = [rec for rec in members if not rec.get("inline")]
+-        attempts = max((int(rec.get("attempts", 0)) for rec in recs), default=0) + 1
+-        gid = _group_id(recs[0]) if recs else "?"
+-        for rec in recs:
+-            rec["attempts"] = attempts
+-            self._write(rec)
+-            if attempts >= self.max_attempts:
+-                path = _record_path(self.pending_dir, rec)
+-                with contextlib.suppress(OSError):
+-                    os.replace(path, path.with_name(path.name + ".failed"))
+-                self._delivered.add(_key(rec))
+-                self._records.pop(_key(rec), None)
+-        if attempts >= self.max_attempts:
+-            logger.error("A2A: combined result of fan-out group %s was refused %d times; its records are kept as "
+-                         ".failed (check plugins.entries.%s.allow_gateway_injection and the caller session)", gid,
+-                         attempts, getattr(self.ctx, "plugin_id", "?"))
+-        else:
+-            logger.warning("A2A: combined result of fan-out group %s not accepted for injection (attempt %d); "
+-                           "retrying next tick", gid, attempts)
+-
+     def cancel_members(self, recs: list[dict]) -> None:
+         """Best-effort CancelTask of members no longer awaited, all at once and off the caller's path:
+         each on its own daemon thread in this profile's scope, ending when its RPC does."""
+@@ -1264,9 +1314,10 @@ class ResultFollower:
+ 
+     # ── tool-side helpers ────────────────────────────────────────────────────
+     def at_capacity(self, adding: int = 1) -> bool:
+-        """Whether ``adding`` more undelivered records would pass the ``MAX_PENDING`` this follower tracks."""
++        """Whether ``adding`` more undelivered records would pass the ``MAX_PENDING`` this follower tracks.
++        A refused result waits for its chat, not for a peer: it does not count."""
+         with self._lock:
+-            return len(self._records) + adding > MAX_PENDING
++            return sum(1 for rec in self._records.values() if not rec.get("refused_since")) + adding > MAX_PENDING
+ 
+     def injection_allowed(self) -> bool:
+         """Whether this profile's config grants the plugin gateway injection (same key the host reads)."""
+@@ -1327,6 +1378,19 @@ def _read(path: Path) -> Optional[dict]:
+     return None
+ 
+ 
++def _local_chat(rec: dict) -> str:
++    """The gateway session id of ``rec``'s caller when that is a local chat (Desktop, web, phone, CLI), else ""."""
++    origin = rec.get("origin")
++    return str(origin.get("chat_id") or "") if isinstance(origin, dict) and origin.get("platform") == "local" else ""
++
++
++def on_session_open(session_id: str = "", **_: Any) -> None:
++    """``on_session_open`` hook (a client opened a local chat; runs in the owning profile's scope):
++    results the gateway refused while that chat was closed are delivered now."""
++    if session_id and (fol := current_follower()) is not None:
++        fol.session_opened(session_id)
++
++
+ def _inbound_task(rec: Any) -> str:
+     inbound = rec.get("inbound") if isinstance(rec, dict) else None
+     return str(inbound.get("task_id") or "") if isinstance(inbound, dict) else ""
+@@ -1419,4 +1483,4 @@ def new_record(*, peer: str, rpc_url: str, task_id: str, context_id: str, tenant
+ 
+ __all__ = ["ResultFollower", "capture_caller", "current_follower", "find_delivered", "find_records", "format_group",
+            "format_result", "group_outcome",
+-           "list_delivered", "list_records", "new_record", "register_context", "start_follower", "stop_follower", "task_request", "update_record"]
++           "list_delivered", "list_records", "new_record", "on_session_open", "register_context", "start_follower", "stop_follower", "task_request", "update_record"]
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 312b1c4229..65e397412f 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -691,6 +691,8 @@ def a2a_task_get(args: dict, **_: Any) -> str:
+     target, error = _task_target(args)
+     if target is None:
+         return error
++    if target.get("refused_since") and isinstance(target.get("result"), dict):
++        return _refused_result(target)
+     try:
+         resp = _task_rpc("GetTask", target)
+     except Exception as e:  # tool boundary: the model gets the error text
+@@ -717,17 +719,43 @@ def a2a_task_get(args: dict, **_: Any) -> str:
+         else "No progress message yet; the peer is still working.")
+ 
+ 
+-def _delivered_result(rec: dict) -> str:
+-    """a2a_task_get of a task whose '[A2A result]' was already handed to the session: the kept text."""
+-    import time as _time
++def _kept_result(rec: dict) -> str:
++    """Header and body of the result kept in ``rec`` (a delivered task's tombstone, or a refused result):
++    the same body an '[A2A result]' message carries."""
++    from . import follower as _follower
+     result = rec.get("result")
+     if not isinstance(result, dict):
+         result = {}
+-    state, text = str(result.get("state") or ""), str(result.get("text") or "")
++    rec = {**rec, "peer": rec.get("peer", "?"),
++           "result": {**result, "state": str(result.get("state") or ""), "text": str(result.get("text") or "")}}
++    return f"{_task_header(rec, {}, rec['result']['state'])}\n{_follower._result_body(rec)}"
++
++
++def _refused_result(rec: dict) -> str:
++    """a2a_task_get of a finished task whose result the gateway refused to inject (the chat was closed): the
++    kept text, not another GetTask (the peer may have forgotten the task). The session it is for takes it
++    here, and no '[A2A result]' message follows; for any other session, and for a delegated child (which
++    has its parent's session key), it stays to be delivered."""
++    from hermes_cli.plugin_session import in_delegated_child
++    from . import follower as _follower
++    caller, fol = _follower.capture_caller() or {}, _follower.current_follower()
++    if caller.get("session_key") and caller["session_key"] == rec.get("session_key") and fol is not None \
++            and not in_delegated_child() and (taken := fol.hand_over(rec)) is not None:
++        return (f"{_kept_result(taken)}\n\n(This result could not be delivered while this chat was closed. This is "
++                f"its delivery: no '[A2A result]' message follows.)")
++    # Delivered between the read of the record and now.
++    if (done := next((r for r in _follower.find_delivered(rec["task_id"]) if r.get("rpc_url") == rec.get("rpc_url")), None)):
++        return _delivered_result(done)
++    group = " (the combined result of its fan-out group)" if rec.get("group") else ""
++    return (f"{_kept_result(rec)}\n\n(The gateway has refused to deliver this result so far, probably because its chat "
++            f"is closed. The follower still delivers it as an '[A2A result]' message{group}.)")
++
++
++def _delivered_result(rec: dict) -> str:
++    """a2a_task_get of a task whose '[A2A result]' was already handed to the session: the kept text."""
++    import time as _time
+     when = _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(float(rec.get("delivered_at") or 0)))
+-    body = (security.frame_peer_reply(rec.get("peer", "?"), rec["task_id"], text) if text and state != "lost"
+-            else text or "(no text)")
+-    return (f"{_task_header({**rec, 'peer': rec.get('peer', '?')}, {}, state)}\n{body}\n\n"
++    return (f"{_kept_result(rec)}\n\n"
+             f"(Delivered to this session as an '[A2A result]' message at {when}; this is the kept copy.)")
+ 
+ 
+@@ -757,8 +785,11 @@ def a2a_task_cancel(args: dict, **_: Any) -> str:
+         reason = (resp.get("error") or {}).get("message") if isinstance(resp.get("error"), dict) else ""
+         head = f"Error: task {security.safe_label(tid)} was not cancelled:"
+         return f"{head}\n{_peer_error(target, reason)}" if reason else f"{head} peer answered state {_short_state(state)}."
+-    if target["pending"]:
+-        _follower.update_record(target, state=state)
++    if target["pending"] and (rec := _follower.update_record(target, state=state)) is not None \
++            and isinstance(kept := rec.get("result"), dict) \
++            and _follower._norm_state(kept.get("state")) == protocol.STATE_INPUT_REQUIRED:
++        # The peer's question, kept but not delivered yet, was cancelled with its task.
++        _follower.update_record(target, result={**kept, "state": state, "text": ""})
+     tail = (" It counts as cancelled in the combined '[A2A result]' message of its fan-out group "
+             f"{security.safe_label(_group_of(target))}." if _group_of(target)
+             else " No '[A2A result]' message will follow for it." if target["pending"] else "")
+@@ -809,7 +840,9 @@ def a2a_task_list(args: dict | None = None, **_: Any) -> str:
+     lines = [f"Pending async A2A tasks ({len(recs)}):"] if recs else ["No pending async A2A tasks in this profile."]
+     for rec in recs:
+         state = ((rec.get("result") or {}).get("state") if isinstance(rec.get("result"), dict) else "") or rec.get("state") or ""
+-        note = " (cancelled by you)" if rec.get("caller_cancelled") else ""
++        note = " (cancelled by you)" if rec.get("caller_cancelled") else \
++            " (finished, not delivered yet: its chat was closed; a2a_task_get returns the result)" \
++            if rec.get("refused_since") and isinstance(rec.get("result"), dict) else ""
+         group = f" group={security.safe_label(_group_of(rec))}" if _group_of(rec) else ""
+         lines.append(f"  - peer={rec.get('peer', '?')} task={security.safe_label(rec['task_id'])} "
+                      f"context={security.safe_label(rec.get('context_id'))} age={int(max(0, now - float(rec.get('created_at') or now)))}s state={_short_state(state)}{group}{note}")
+diff --git a/tests/plugins/test_a2a_held_result.py b/tests/plugins/test_a2a_held_result.py
+new file mode 100644
+index 0000000000..898f207415
+--- /dev/null
++++ b/tests/plugins/test_a2a_held_result.py
+@@ -0,0 +1,265 @@
++"""A result the gateway refuses to inject, because the caller's chat was closed meanwhile: it is held
++instead of given up, delivered when the chat is opened again (``on_session_open``) or on a later try,
++returned by ``a2a_task_get``, and set aside only after ``HELD_KEPT``."""
++
++from __future__ import annotations
++
++import threading
++import time
++
++import pytest
++
++from plugins.platforms.a2a import follower, protocol, tools
++from tests.plugins.test_a2a_async_client import SESSION_KEY, FakeCtx, _config, _pending, _start
++from tests.waiting import wait_until
++
++pytestmark = pytest.mark.usefixtures("a2a_follower_cleanup")
++
++TICK = 3600.0  # no tick loop: the tests tick
++CHAT = "local-abc"
++
++
++class ClosedChat(FakeCtx):
++    """A gateway that refuses every injection until ``open`` is set, as for a chat it has closed."""
++
++    open = False
++
++    def inject_message(self, content, role="user", *, session_key=None, origin=None):
++        self._results = [self.open]
++        return super().inject_message(content, role, session_key=session_key, origin=origin)
++
++
++def _rec(peer, **extra) -> dict:
++    rec = follower.new_record(peer="peer", rpc_url=peer.url, task_id=peer.task_id, context_id=peer.context_id, tenant="",
++                              caller={"session_key": SESSION_KEY, "origin": {"platform": "local", "chat_id": CHAT}})
++    return {**rec, **extra}
++
++
++def _refused(monkeypatch, peer, tries: int = 1, **extra):
++    """(ctx, follower, record, clock) with the finished result of one call refused ``tries`` times."""
++    _config(monkeypatch, peer.url)
++    peer.state = protocol.STATE_COMPLETED
++    ctx, rec, now = ClosedChat(), _rec(peer, **extra), [time.time()]
++    fol = _start(ctx, poll_interval=30.0, max_attempts=3, clock=lambda: now[0])
++    fol._tick_loop = lambda: None
++    fol.add(rec)
++    wait_until(lambda: len(ctx.calls) == 1 and not fol._followed, what="the first refused injection")
++    for _ in range(tries - 1):
++        fol.tick()
++    assert len(ctx.calls) == tries
++    return ctx, fol, rec, now
++
++
++def test_a_refused_result_is_held_and_tried_less_and_less_often(monkeypatch, peer):
++    ctx, fol, rec, now = _refused(monkeypatch, peer, tries=3)
++    assert _pending(rec).exists() and not _pending(rec, suffix=".json.failed").exists()
++    fol.tick()
++    assert len(ctx.calls) == 3  # held: the next tick does not try it
++    now[0] += 30
++    fol.tick()
++    assert len(ctx.calls) == 4
++    now[0] += 30
++    fol.tick()
++    assert len(ctx.calls) == 4  # the wait has doubled
++    now[0] += follower.HELD_RETRY_MAX
++    ctx.open = True
++    fol.tick()
++    assert len(ctx.calls) == 5 and not _pending(rec).exists() and _pending(rec, suffix=follower.DELIVERED_SUFFIX).exists()
++
++
++def test_the_wait_between_tries_is_capped(monkeypatch, peer):
++    ctx, fol, _held, now = _refused(monkeypatch, peer, tries=3)
++    for tries in range(4, 40):
++        now[0] += follower.HELD_RETRY_MAX
++        fol.tick()
++        assert len(ctx.calls) == tries
++
++
++def test_opening_the_chat_delivers_its_held_result_at_once(monkeypatch, peer):
++    ctx, fol, rec, _now = _refused(monkeypatch, peer, tries=3)
++    ctx.open = True
++    follower.on_session_open(session_id="local-other", platform="desktop", reason="resume")
++    follower.on_session_open(session_id=CHAT, platform="desktop", reason="resume")
++    wait_until(lambda: _pending(rec, suffix=follower.DELIVERED_SUFFIX).exists(), what="the held result delivered")
++    fol.tick()
++    assert len(ctx.calls) == 4 and "FULL REPLY TEXT" in ctx.calls[-1]["content"]
++
++
++def test_opening_another_chat_does_not_try_the_result(monkeypatch, peer):
++    ctx, fol, _held, _now = _refused(monkeypatch, peer, tries=3)
++    spawned = []
++    monkeypatch.setattr(fol, "_run_thread", lambda target, name: spawned.append(name))
++    follower.on_session_open(session_id="local-other")
++    assert not spawned and len(ctx.calls) == 3
++
++
++def test_an_open_the_gateway_does_not_take_yet_is_followed_by_a_try_on_every_tick(monkeypatch, peer):
++    ctx, fol, _held, _now = _refused(monkeypatch, peer, tries=3)
++    follower.on_session_open(session_id=CHAT)
++    wait_until(lambda: len(ctx.calls) == 4, what="the try on open")
++    fol.tick()
++    assert len(ctx.calls) == 5
++
++
++def test_a_result_refused_for_the_whole_keep_time_is_set_aside(monkeypatch, peer):
++    ctx, fol, rec, now = _refused(monkeypatch, peer, tries=3)
++    now[0] += follower.HELD_KEPT
++    fol.tick()
++    assert not _pending(rec).exists() and _pending(rec, suffix=".json.failed").exists()
++    fol.tick()
++    assert len(ctx.calls) == 4
++
++
++def test_a_held_result_survives_a_restart(monkeypatch, peer):
++    ctx, fol, rec, _now = _refused(monkeypatch, peer, tries=3)
++    follower.stop_follower(fol)
++    peer.not_found = True  # the peer has restarted too: only the kept text is left
++    ctx.open = True
++    restarted = _start(ctx, poll_interval=TICK)
++    restarted.scan()
++    restarted.tick()
++    assert "FULL REPLY TEXT" in ctx.calls[-1]["content"] and not _pending(rec).exists()
++
++
++def test_a_chained_result_is_not_held(monkeypatch, peer):
++    """The inbound task that made the call must end soon, not wait days for a session nobody opens."""
++    from plugins.platforms.a2a import chain
++    monkeypatch.setattr(chain, "authorize_delivery", lambda fol, rec: True)
++    monkeypatch.setattr(chain, "delivery_gate", lambda fol, rec, allowed: chain.OPEN)
++    _ctx, fol, rec, _now = _refused(monkeypatch, peer, tries=3, inbound={"task_id": "task-in"})
++    assert _pending(rec, suffix=".json.failed").exists() and not fol.serving("task-in")
++
++
++def test_task_get_from_the_calling_chat_takes_the_held_result(monkeypatch, peer):
++    ctx, fol, rec, now = _refused(monkeypatch, peer, tries=3)
++    peer.not_found = True  # the kept text answers, not the peer
++    asked = len(peer.methods)
++    monkeypatch.setattr(follower, "capture_caller", lambda: {"session_key": SESSION_KEY, "origin": None})
++    assert "not delivered yet: its chat was closed" in tools.a2a_task_list()
++    out = tools.a2a_task_get({"task_id": peer.task_id, "agent": "peer"})
++    assert "FULL REPLY TEXT" in out and "no '[A2A result]' message follows" in out
++    assert len(peer.methods) == asked
++    now[0] += follower.HELD_RETRY_MAX
++    ctx.open = True
++    fol.tick()
++    assert len(ctx.calls) == 3 and _pending(rec, suffix=follower.DELIVERED_SUFFIX).exists()
++
++
++def test_task_get_from_another_chat_leaves_the_result_to_be_delivered(monkeypatch, peer):
++    _ctx, _fol, rec, _now = _refused(monkeypatch, peer, tries=3)
++    monkeypatch.setattr(follower, "capture_caller", lambda: {"session_key": "agent:main:local:dm:other", "origin": None})
++    out = tools.a2a_task_get({"task_id": peer.task_id})
++    assert "FULL REPLY TEXT" in out and "still delivers it" in out
++    assert _pending(rec).exists()
++
++
++def test_held_results_do_not_use_up_the_pending_limit(monkeypatch, peer):
++    _ctx, fol, _held, _now = _refused(monkeypatch, peer, tries=3)
++    assert not fol.at_capacity(follower.MAX_PENDING) and fol.at_capacity(follower.MAX_PENDING + 1)
++
++
++def test_task_get_from_a_delegated_child_leaves_the_result_to_its_parent(monkeypatch, peer):
++    """A child of ``delegate_task`` has its parent's session key; the parent must still get the result."""
++    _ctx, _fol, rec, _now = _refused(monkeypatch, peer, tries=3)
++    monkeypatch.setattr(follower, "capture_caller", lambda: {"session_key": SESSION_KEY, "origin": None})
++    monkeypatch.setattr("agent.delegation_context.is_delegated_child_context", lambda: True)
++    assert "still delivers it" in tools.a2a_task_get({"task_id": peer.task_id})
++    assert _pending(rec).exists()
++
++
++def test_a_question_handed_over_says_how_to_answer_it(monkeypatch, peer):
++    _ctx, fol, rec, _now = _refused(monkeypatch, peer, tries=3)
++    fol.update(rec, result={"state": protocol.STATE_INPUT_REQUIRED, "text": "which one?"})
++    monkeypatch.setattr(follower, "capture_caller", lambda: {"session_key": SESSION_KEY, "origin": None})
++    out = tools.a2a_task_get({"task_id": peer.task_id})
++    assert "which one?" in out and f"context_id '{peer.context_id}'" in out
++
++
++def test_task_get_that_loses_the_race_to_a_delivery_says_so(monkeypatch, peer):
++    ctx, fol, _held, now = _refused(monkeypatch, peer, tries=3)
++    monkeypatch.setattr(follower, "capture_caller", lambda: {"session_key": SESSION_KEY, "origin": None})
++    real = tools._refused_result
++
++    def delivered_meanwhile(target):
++        ctx.open = True
++        now[0] += follower.HELD_RETRY_MAX
++        fol.tick()
++        return real(target)
++
++    monkeypatch.setattr(tools, "_refused_result", delivered_meanwhile)
++    out = tools.a2a_task_get({"task_id": peer.task_id})
++    assert len(ctx.calls) == 4 and "Delivered to this session" in out and "still delivers" not in out
++
++
++def test_one_delivery_when_tick_open_and_task_get_meet(monkeypatch, peer):
++    ctx, fol, rec, now = _refused(monkeypatch, peer, tries=3)
++    monkeypatch.setattr(follower, "capture_caller", lambda: {"session_key": SESSION_KEY, "origin": None})
++    ctx.open = True
++    now[0] += follower.HELD_RETRY_MAX
++    start, outs = threading.Barrier(4), []
++
++    def run(call):
++        start.wait()
++        outs.append(call())
++
++    calls = [fol.tick, lambda: follower.on_session_open(session_id=CHAT)] + [lambda: tools.a2a_task_get({"task_id": peer.task_id, "agent": "peer"})] * 2
++    threads = [threading.Thread(target=run, args=(call,)) for call in calls]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join(30)
++    wait_until(lambda: _pending(rec, suffix=follower.DELIVERED_SUFFIX).exists(), what="the delivery")
++    fol.tick()
++    handed_over = sum("This is its delivery" in str(out) for out in outs)
++    assert len(outs) == 4 and len(ctx.calls) - 3 + handed_over == 1
++
++
++def test_a_question_cancelled_while_it_is_held_is_not_injected(monkeypatch, peer):
++    ctx, fol, rec, _now = _refused(monkeypatch, peer, tries=3)
++    fol.update(rec, result={"state": protocol.STATE_INPUT_REQUIRED, "text": "which one?"})
++    monkeypatch.setattr(tools, "_task_rpc", lambda *_a, **_kw: {"result": {"status": {"state": protocol.STATE_CANCELED}}})
++    assert "No '[A2A result]' message will follow" in tools.a2a_task_cancel({"task_id": peer.task_id})
++    ctx.open = True
++    follower.on_session_open(session_id=CHAT)
++    wait_until(lambda: not _pending(rec).exists(), what="the cancelled call retired")
++    assert len(ctx.calls) == 3
++
++
++@pytest.mark.parametrize("mode", ["first", "all"])
++def test_opening_the_chat_retries_a_held_group_and_delivers_it_once(monkeypatch, peer, mode):
++    _config(monkeypatch, peer.url)
++    ctx, now = ClosedChat(), [time.time()]
++    fol = _start(ctx, poll_interval=30.0, max_attempts=3, clock=lambda: now[0])
++    monkeypatch.setattr(fol, "_follow", lambda rec: None)
++    monkeypatch.setattr(fol, "_poll", lambda rec, timeout=30: None)
++    recs = [_rec(peer), _rec(peer, task_id="task-2")]
++    group = {"id": "g1", "mode": mode, "capability": "x",
++             "members": [{k: r[k] for k in ("peer", "rpc_url", "task_id")} for r in recs]}
++    for r in recs:
++        r["group"] = group
++    fol.add_group(recs)
++    for r in recs[:1 if mode == "first" else 2]:
++        fol._deliver(fol._records[follower._key(r)], protocol.STATE_COMPLETED, "REPLY A")
++    for _ in range(3 - len(ctx.calls)):
++        fol.tick()
++    assert len(ctx.calls) == 3
++    follower.on_session_open(session_id=CHAT)
++    wait_until(lambda: len(ctx.calls) == 4, what="the try on open")
++    fol.tick()
++    assert len(ctx.calls) == 5  # tried on every tick again
++    monkeypatch.setattr(follower, "capture_caller", lambda: {"session_key": SESSION_KEY, "origin": None})
++    assert "the combined result of its fan-out group" in tools.a2a_task_get({"task_id": recs[0]["task_id"]})
++    ctx.open = True
++    fol.tick()
++    fol.tick()
++    assert len(ctx.calls) == 6 and "REPLY A" in ctx.calls[-1]["content"]
++    assert not any(_pending(r).exists() for r in recs)
++
++
++def test_the_plugin_registers_the_session_open_hook():
++    from unittest.mock import MagicMock
++
++    from plugins.platforms.a2a import register
++    ctx = MagicMock()
++    register(ctx)
++    assert ("on_session_open", follower.on_session_open) in [c.args for c in ctx.register_hook.call_args_list]
+diff --git a/tests/plugins/test_a2a_orchestrate_async.py b/tests/plugins/test_a2a_orchestrate_async.py
+index 2d9394070c..01a7f5c6da 100644
+--- a/tests/plugins/test_a2a_orchestrate_async.py
++++ b/tests/plugins/test_a2a_orchestrate_async.py
+@@ -9,6 +9,7 @@ import contextvars
+ import json
+ import os
+ import threading
++import time
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from pathlib import Path
+ 
+@@ -599,22 +600,28 @@ def test_member_whose_record_file_is_gone_counts_as_lost(monkeypatch, peers):
+     assert "REPLY OF A" in text
+ 
+ 
+-def test_group_refused_max_attempts_times_is_set_aside(monkeypatch, peers):
++def test_group_refused_max_attempts_times_is_held_then_set_aside(monkeypatch, peers):
+     a, b = peers("a", "b")
+     _config(monkeypatch, [a, b])
+     ctx = FakeCtx(results=[False] * 5)
+-    fol = _start(ctx, poll_interval=3600, max_attempts=2)
++    now = [time.time()]
++    fol = _start(ctx, poll_interval=3600, max_attempts=2, clock=lambda: now[0])
+     _orch({})
+     a.state = protocol.STATE_COMPLETED
+     wait_until(lambda: _result_kept(a), what="member a's result kept in its record file")
+     b.state = protocol.STATE_COMPLETED
+     wait_until(lambda: ctx.calls, what="the first (refused) combined injection")
+     fol.tick()
+-    assert len(ctx.calls) == 2 and not _files()
++    assert len(ctx.calls) == 2 and len(_files()) == 2
++    fol.tick()  # held: not tried again before its wait is over
++    assert len(ctx.calls) == 2 and not _files(".failed")
++    now[0] += follower.HELD_KEPT
++    fol.tick()
++    assert len(ctx.calls) == 3 and not _files()
+     failed = _files(".failed")
+-    assert len(failed) == 2 and all(r["attempts"] == 2 for r in failed)
++    assert len(failed) == 2 and all(r["attempts"] == 3 for r in failed)
+     fol.tick()
+-    assert len(ctx.calls) == 2
++    assert len(ctx.calls) == 3
+ 
+ 
+ def test_task_get_of_a_finished_member_names_its_group(monkeypatch, peers):
+-- 
+2.47.3
+
