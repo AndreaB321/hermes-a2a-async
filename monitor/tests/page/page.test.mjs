@@ -138,7 +138,11 @@ test('the standing opening of a request becomes tags', () => {
   assert.deepEqual(s('RELAY v1 FROM: a TO: b TEXT: Consent: Maya Goal: fix it'), ['Maya', false, 'Fix it'])
   assert.deepEqual(s('Consent: Maya'), [null, false, 'Consent: Maya']) // nothing else to show
   assert.deepEqual(s('Goals for the week'), [null, false, 'Goals for the week'])
-  assert.deepEqual(s('Readonly mounts are slow'), [null, true, 'Mounts are slow'])
+  assert.deepEqual(s('Readonly mounts are slow'), [null, false, 'Readonly mounts are slow'])
+  assert.deepEqual(s('Read-only. How much space?'), [null, true, 'How much space?'])
+  assert.deepEqual(s('Read-only change nothing: list it'), [null, true, 'List it'])
+  assert.deepEqual(s('Consent: none given yet, ask first'), [null, false, 'Consent: none given yet, ask first'])
+  assert.deepEqual(s('Consent: None yet'), [null, false, 'Consent: None yet'])
   assert.deepEqual(s(null), [null, false, ''])
 })
 
@@ -188,6 +192,13 @@ test('a question waits in amber and is not counted as a problem', async () => {
   const detail = view.$('[data-a2a="detail"]')
   assert.ok(!detail.querySelector('[data-a2a="problem"]'))
   assert.match(detail.querySelector('[data-a2a="answer"]').textContent, /^QuestionWhich disk\?$/)
+})
+
+test('a question is a question also when its events cannot be loaded', async () => {
+  const view = await open({ tasks: payload([row({ state: 'input-required', question: 'open', error: 'Which disk?' })]), task: { ok: false, error: 'OSError' } })
+  await click(view.$('tr[data-key]'))
+  assert.ok(!view.$('[data-a2a="problem"]'))
+  assert.match(view.$('[data-a2a="answer"]').textContent, /^QuestionWhich disk\?$/)
 })
 
 test('the detail shows the delivered answer formatted and opens the chat of the call', async () => {
@@ -403,29 +414,60 @@ async function watch(items, { away = false, storage = new Map() } = {}) {
   const native = []
   ctx.os = { notify: input => void native.push(input) }
   document.hasFocus = () => !away
-  await page.watchAttention(ctx)()
-  return { ctx, native }
+  const check = page.watchAttention(ctx)
+  await check()
+  return { ctx, native, check }
 }
 
-test('a waiting question is announced once, in the app or, while away, by the system', async () => {
+test('in the app a waiting question is announced once, in a message that stays', async () => {
   const storage = new Map()
   await watch([item()], { storage })
-  assert.deepEqual([sdk.calls.length, sdk.calls[0][1].title, sdk.calls[0][1].message], [1, 'homelab asked a question', 'Which disk?'])
-  sdk.calls[0][1].action.onClick()
+  const [, message] = sdk.calls[0]
+  assert.deepEqual([sdk.calls.length, message.kind, message.title, message.message], [1, 'warning', 'homelab asked a question', 'Which disk?'])
+  message.action.onClick()
   assert.deepEqual(sdk.calls[1], ['openSession', 'chat-1', { profile: 'default' }])
+  await watch([item()], { storage })
+  assert.equal(sdk.calls.length, 2)
   assert.equal((await watch([item()], { storage, away: true })).native.length, 0)
-  const { native } = await watch([item(), item({ kind: 'undelivered', key: 'b' })], { storage, away: true })
-  assert.deepEqual([native.length, native[0].title, native[0].activate], [1, 'A result from homelab was not delivered', undefined])
+})
+
+test('while away the system tells once, and what it may have dropped is told again in the app', async () => {
+  const { ctx, native, check } = await watch([item({ kind: 'undelivered', chat_delivers: true })], { away: true })
+  await check()
+  assert.deepEqual([native.length, native[0].title, native[0].body, native[0].activate, sdk.calls.length], [1, 'A result from homelab was not delivered', 'Open the chat to receive it.', undefined, 0])
+  assert.equal(ctx.storage_.has('seen'), false)
+  document.hasFocus = () => true
+  await check()
+  await check()
+  assert.deepEqual([native.length, sdk.calls.map(c => c[0])], [1, ['notify']])
+})
+
+test('a system notification that was clicked is not repeated', async () => {
+  const { native, check } = await watch([item()], { away: true })
   native[0].onActivate()
-  assert.equal(sdk.calls.length, 3)
+  document.hasFocus = () => true
+  await check()
+  assert.deepEqual(sdk.calls, [['openSession', 'chat-1', { profile: 'default' }]])
 })
 
 test('several at once are one notification, and one without a chat leads to the page', async () => {
   const { native } = await watch([item(), item({ key: 'b' })], { away: true })
-  assert.deepEqual([native.length, native[0].title, native[0].activate], [1, '2 A2A calls need you', '/a2a'])
+  assert.deepEqual([native.length, native[0].title], [1, '2 A2A calls need you'])
+  native[0].onActivate()
   await watch([item({ session: null })])
-  sdk.calls[0][1].action.onClick()
-  assert.deepEqual(sdk.calls[1], ['navigate', '/a2a'])
+  sdk.calls[1][1].action.onClick()
+  assert.deepEqual([sdk.calls[0], sdk.calls[2]], [['navigate', '/a2a'], ['navigate', '/a2a']])
+})
+
+test('a chat that does not fetch its results is not said to', async () => {
+  await watch([item({ kind: 'undelivered', chat_delivers: false })])
+  assert.equal(sdk.calls[0][1].message, 'The gateway keeps trying to deliver it.')
+  const rows = [row({ state: 'undelivered', problem: true, error: 'x', chat_delivers: false }), row({ state: 'undelivered', problem: true, error: 'x', chat_delivers: true })]
+  const view = await open({ tasks: payload(rows), task: { ok: false, error: 'NotFound' } })
+  for (const [r, said] of [[rows[0], /The gateway keeps trying/], [rows[1], /Opening the chat delivers/]]) {
+    await click(view.$(`tr[data-key="${r.key}"]`))
+    assert.match(view.$('[data-a2a="detail"]').textContent, said)
+  }
 })
 
 test('a data service that cannot answer is not announced and is asked again', async () => {

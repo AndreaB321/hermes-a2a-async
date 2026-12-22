@@ -746,9 +746,12 @@ class ResultFollower:
             if not latest or latest == rec.get("progress") or now - float(rec.get("progress_at") or 0) < _PROGRESS_EVERY \
                     or "result" in rec or self._stale(rec):
                 return
+            # The tool may have marked the file from another process (``_deliver_locked``): its mark stays.
+            if (kept := _read(_record_path(self.pending_dir, rec))) is None:
+                return
             rec["progress"], rec["progress_at"] = latest, now
             try:
-                self._write(rec)
+                self._write({**rec, **{k: kept[k] for k in ("caller_cancelled",) if k in kept}})
             except OSError as e:  # only the live view reads it: the stream goes on
                 logger.debug("A2A: writing the progress of task %s failed: %s", rec["task_id"], e)
 

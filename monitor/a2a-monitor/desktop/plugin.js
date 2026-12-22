@@ -124,8 +124,9 @@ export function summarizeRequest(text) {
     rest = left[0].toUpperCase() + left.slice(1)
   }
   cut(/^RELAY\b[^]{0,300}?\bTEXT:\s*/)
-  cut(/^Consent:\s*([\p{L}\p{N}_-]{1,40})(?=[\s.,;:—–-]|$)[\s.,;:—–-]*/iu, m => (consent = m[1]))
-  cut(/^read[- ]?only\b(?:\s*[,:;(]?\s*(?:please\s+)?(?:change|do not change|modify)\s+(?:nothing|anything)\)?)?[\s.,;:—–-]+/i, () => (readOnly = true))
+  // A tag only for what the request says: a name for the consent, "read-only" as a statement of its own.
+  cut(/^[Cc]onsent:\s*(?!(?:None|No|Not|Pending|Missing|Unknown)\b)(\p{Lu}[\p{L}\p{N}_-]{0,39})(?=[\s.,;:—–-]|$)[\s.,;:—–-]*/u, m => (consent = m[1]))
+  cut(/^read[- ]?only\b(?:[\s,:;(—–-]*(?:please\s+)?(?:change\s+nothing|do not change\s+anything|modify\s+nothing)\)?[\s.,;:—–-]*|\s*[.,;:—–]+\s*|\s+-\s+)/i, () => (readOnly = true))
   cut(/^(?:goal|request|task)\s*:\s*/i)
   return { consent, readOnly, text: rest }
 }
@@ -353,6 +354,8 @@ function matches(row, words) {
   const text = [row.caller, row.peer, row.request, row.error, row.progress, row.task_id, row.rpc_id, row.context_id, stateLabel(row.state, row.question)].join(' ').toLowerCase()
   return words.every(w => text.includes(w))
 }
+
+const KEEPS_TRYING = 'The gateway keeps trying to deliver it.'
 
 // ── the chat of a call ───────────────────────────────────────────────────────
 /** Opens the chat that made the call. A result that waits for that chat is delivered when it opens. */
@@ -895,7 +898,8 @@ function DetailPanel(props) {
   const events = found ? found.events : null
   const asked = events && events.find(e => e.event === 'request' && e.text)
   const answer = events && answerOf(events)
-  const failed = row.error && (!answer || row.problem)
+  const failed = row.problem && row.error
+  const answerText = answer ? answer.text : row.question && row.error // the question, also while the events load
   const shown = new Set([asked, answer])
 
   let timeline
@@ -952,15 +956,14 @@ function DetailPanel(props) {
           'div',
           { style: { marginTop: 10 } },
           h(Button, { size: 'sm', variant: 'secondary', onClick: () => openChat(row) }, 'Open chat'),
-          row.state === 'undelivered' ? h('div', { style: Object.assign({ marginTop: 4 }, S.muted) }, 'Opening the chat delivers the waiting result.') : null
+          row.state === 'undelivered' ? h('div', { style: Object.assign({ marginTop: 4 }, S.muted) }, row.chat_delivers ? 'Opening the chat delivers the waiting result.' : KEEPS_TRYING) : null
         )
       : null,
     failed
       ? h(Section, { title: 'Problem', name: 'problem' }, h('div', { style: { color: T.problem, fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, row.error))
       : null,
     row.state === 'open' && row.progress ? h(Section, { title: 'Latest progress', name: 'latest' }, h(RichText, { text: row.progress, name: 'progress-text' })) : null,
-    answer && answer.text !== row.error ? h(Section, { title: answerTitle, name: 'answer' }, h(RichText, { text: answer.text, name: 'answer-text' })) : null,
-    answer && answer.text === row.error && !failed ? h(Section, { title: answerTitle, name: 'answer' }, h(RichText, { text: answer.text, name: 'answer-text' })) : null,
+    answerText && answerText !== failed ? h(Section, { title: answerTitle, name: 'answer' }, h(RichText, { text: answerText, name: 'answer-text' })) : null,
     h(Section, { title: 'Request', name: 'asked' }, h(RichText, { text: (asked && asked.text) || row.request || 'No request text on record', name: 'request-text' })),
     row.notes.length ? h(Section, { title: 'Chain notes' }, h('ul', { style: { margin: 0, paddingLeft: 18, fontSize: 12 } }, row.notes.map((n, i) => h('li', { key: i }, n)))) : null,
     h(Section, { title: 'Events' }, timeline),
@@ -1121,10 +1124,13 @@ export function A2AMonitorPage(props) {
 // ── notifications ────────────────────────────────────────────────────────────
 const SEEN_KEPT = 200
 
-/** Tells the user, once per call, about a result that cannot be delivered and a question nobody answered:
- *  a system notification while they are away from Hermes, a message in the app while they look at it. */
+/** Tells the user, once per call, about a result that cannot be delivered and a question nobody answered.
+ *  In the app: a message that stays until it is closed. While they are away: a system notification, which the
+ *  system may drop without a word, so the call counts as seen only when that one is clicked or the message in
+ *  the app was shown. */
 export function watchAttention(ctx) {
   let asking = false
+  const sent = new Set() // told by the system since the app started
   const check = () => {
     if (asking) return Promise.resolve()
     asking = true
@@ -1133,21 +1139,28 @@ export function watchAttention(ctx) {
         const kept = ctx.storage.get('seen', [])
         const seen = Array.isArray(kept) ? kept : []
         const id = item => item.kind + '|' + item.key
-        const fresh = got.items.filter(item => !seen.includes(id(item)))
+        const here = document.visibilityState === 'visible' && document.hasFocus()
+        const fresh = got.items.filter(item => !seen.includes(id(item)) && (here || !sent.has(id(item))))
         if (!fresh.length) return
-        ctx.storage.set('seen', seen.concat(fresh.map(id)).slice(-SEEN_KEPT))
+        const markSeen = () => ctx.storage.set('seen', seen.concat(fresh.map(id)).slice(-SEEN_KEPT))
         const one = fresh.length === 1 ? fresh[0] : null
         const title = !one ? fresh.length + ' A2A calls need you' : one.kind === 'question' ? one.peer + ' asked a question' : 'A result from ' + one.peer + ' was not delivered'
         const text = !one
           ? 'Questions without an answer or results that could not be delivered.'
           : one.kind === 'question'
             ? one.text || 'The call from ' + one.caller + ' waits for an answer.'
-            : 'Open the chat to receive it.'
+            : one.chat_delivers
+              ? 'Open the chat to receive it.'
+              : KEEPS_TRYING
         const reach = one && one.session && one.session_profile ? { label: 'Open chat', go: () => openChat(one) } : { label: 'Show', go: () => host.navigate(ROUTE) }
-        if (document.visibilityState === 'visible' && document.hasFocus()) host.notify({ kind: 'info', title, message: text, action: { label: reach.label, onClick: reach.go } })
-        else if (ctx.os && ctx.os.notify)
-          // One of the two: `activate` navigates after `onActivate` and would leave the chat again.
-          ctx.os.notify(Object.assign({ title, body: text }, reach.label === 'Open chat' ? { onActivate: reach.go } : { activate: ROUTE }))
+        if (here) {
+          host.notify({ kind: 'warning', title, message: text, action: { label: reach.label, onClick: reach.go } })
+          markSeen()
+        } else if (ctx.os && ctx.os.notify) {
+          fresh.forEach(item => sent.add(id(item)))
+          // No `activate`: it navigates after `onActivate` and would leave the chat again.
+          ctx.os.notify({ title, body: text, onActivate: () => (markSeen(), reach.go()) })
+        }
       })
       .catch(() => {}) // no connection or an older data service: the page itself says so
       .finally(() => (asking = false))

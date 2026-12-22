@@ -691,6 +691,8 @@ def _row(key: str, req: Optional[Request], s: Optional[Served], rec: Optional[Re
         "progress": clean(rec.progress, 300) or None if rec else None,
         "session": clean((req.session if req else "") or (rec.session if rec else ""), 128) or None,
         "session_profile": clean((req or rec).home, 64) if req or rec else None,
+        # Opening that chat delivers the result: only a local chat asks for its waiting results.
+        "chat_delivers": bool(state == "undelivered" and rec and rec.session),
         "turn": turn, "turn_limit": turn_limit,
         "task_id": clean(task_id, 128) or None,
         "rpc_id": (clean(req.rpc_id, 128) or None) if req else None,
@@ -742,13 +744,15 @@ def build_rows(data: Data, found: Optional[list] = None) -> list[dict]:
 
 def _mark_questions(rows: list[dict]) -> None:
     """Set ``question`` to "answered" on a question after which the same caller called the same peer again
-    in the same conversation. ``rows``: every row, newest first."""
+    in the same conversation. A call made before the question came, or one the peer refused, answers
+    nothing. ``rows``: every row, newest first."""
     latest: dict = {}  # conversation -> the start of its newest call
     for row in rows:
-        if row["context_id"]:
+        if row["context_id"] and row["state"] not in ("rejected", "refused"):
             latest.setdefault((row["caller"], row["peer"], row["context_id"]), row["start_ts"])
     for row in rows:
-        if row["question"] and latest.get((row["caller"], row["peer"], row["context_id"]), 0) > row["start_ts"]:
+        asked = row["start_ts"] + (row["duration_s"] or 0)
+        if row["question"] and latest.get((row["caller"], row["peer"], row["context_id"]), 0) > asked:
             row["question"] = "answered"
 
 

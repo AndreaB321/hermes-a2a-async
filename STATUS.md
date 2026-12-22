@@ -4,13 +4,13 @@ Built on hermes-agent `722ffa4bc4` (2026-12-21). Installed as an override in eve
 
 ## Unit tests
 
-The plugin's tests, 46 files and 760 tests, all pass on the base commit (2026-12-22). The series is 77 patches.
+The plugin's tests, 46 files and 761 tests, all pass on the base commit (2026-12-22). The series is 77 patches.
 `python scripts/check`, the lint that hermes-agent's CI runs, passes on it (21 checks, no blocking finding).
 The three places that start a plain thread (`ask.py`, `follower.py`, the blocking fan-out in `tools.py`) run
 their target in a scope they were given, and each carries an allowance comment that says so.
-`bash scripts/test_a2a_override.sh` gives 104 checks, `python3 scripts/test_a2a_tasks.py` 38 tests,
+`bash scripts/test_a2a_override.sh` gives 104 checks, `python3 scripts/test_a2a_tasks.py` 40 tests,
 `bash scripts/test_a2a_weekly_check.sh` 9, `python -m pytest monitor/tests` 27 and `npm test` in
-`monitor/tests/page` 26, all passing. GitHub Actions runs these five on every pull request and every push to `main`, and a second job that checks `patches/`
+`monitor/tests/page` 30, all passing. GitHub Actions runs these five on every pull request and every push to `main`, and a second job that checks `patches/`
 against `plugin/a2a` and `tests/` (`scripts/check_patches_sync.sh`) and runs the plugin tests on `BASE_COMMIT`
 (`.github/workflows/tests.yml`).
 

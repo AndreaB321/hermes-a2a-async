@@ -344,7 +344,7 @@ def attention_payload(root: Path, now: float) -> dict:
         if after <= now - since <= ATTENTION_SPAN:
             items.append({"key": row["key"], "kind": kind, "caller": row["caller"], "peer": row["peer"],
                           "text": tasks.clean(row["error"], 160), "session": row["session"],
-                          "session_profile": row["session_profile"]})
+                          "session_profile": row["session_profile"], "chat_delivers": row["chat_delivers"]})
     return {"ok": True, "items": items}
 
 

@@ -166,6 +166,25 @@ def test_the_latest_progress_is_kept_in_the_record_at_most_every_two_seconds(mon
     assert fol._progress == {}
 
 
+def test_progress_keeps_a_cancel_mark_made_by_another_process(monkeypatch, peer):
+    """a2a_task_cancel in a process without the follower marks the file only; the canceled task is not injected."""
+    _config(monkeypatch, peer.url)
+    steps: queue.Queue = queue.Queue()
+    peer.on_stream = _progressing(steps, peer.task_id)
+    rec = _record(peer)
+    ctx = FakeCtx()
+    fol = _start(ctx, poll_interval=TICK)
+    fol.add(rec)
+    path = _pending(rec)
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "caller_cancelled": True}), encoding="utf-8")
+    steps.put("reading the logs")
+    wait_until(lambda: _kept(rec) == "reading the logs", what="the progress kept")
+    assert json.loads(path.read_text(encoding="utf-8"))["caller_cancelled"] is True
+    fol._deliver(fol._records[follower._key(rec)], protocol.STATE_CANCELED, "")
+    steps.put(None)
+    assert not ctx.calls and not path.exists()
+
+
 def test_progress_that_cannot_be_written_does_not_end_the_stream(monkeypatch, peer):
     _config(monkeypatch, peer.url)
     steps: queue.Queue = queue.Queue()

@@ -1,4 +1,4 @@
-From 780bfca1865f8a809b8b413027e549fd2f1ba707 Mon Sep 17 00:00:00 2001
+From d41a3b9cfcd2167c39f4f0c7bbbe48b76f202a20 Mon Sep 17 00:00:00 2001
 From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 08:08:47 +0000
 Subject: [PATCH 77/77] feat(a2a): keep a running task's latest progress in its
@@ -10,11 +10,11 @@ record, so a tool that shows the calls can show what the peer is doing. Nothing 
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- plugins/platforms/a2a/DESIGN.md           |  5 +-
- plugins/platforms/a2a/README.md           |  3 +
- plugins/platforms/a2a/follower.py         | 41 +++++++++-
- tests/plugins/test_a2a_follower_upkeep.py | 94 ++++++++++++++++++++++-
- 4 files changed, 140 insertions(+), 3 deletions(-)
+ plugins/platforms/a2a/DESIGN.md           |   5 +-
+ plugins/platforms/a2a/README.md           |   3 +
+ plugins/platforms/a2a/follower.py         |  44 ++++++++-
+ tests/plugins/test_a2a_follower_upkeep.py | 113 +++++++++++++++++++++-
+ 4 files changed, 162 insertions(+), 3 deletions(-)
 
 diff --git a/plugins/platforms/a2a/DESIGN.md b/plugins/platforms/a2a/DESIGN.md
 index 4e7bb52505..4ce073ca91 100644
@@ -47,7 +47,7 @@ index 6ad52da16f..c4a9580152 100644
  ## Security
  
 diff --git a/plugins/platforms/a2a/follower.py b/plugins/platforms/a2a/follower.py
-index f97695ec44..ca07cec895 100644
+index f97695ec44..d2816ecfdd 100644
 --- a/plugins/platforms/a2a/follower.py
 +++ b/plugins/platforms/a2a/follower.py
 @@ -60,6 +60,8 @@ MAX_ATTEMPTS = 20  # refused injections, one per tick, before a result is held (
@@ -67,7 +67,7 @@ index f97695ec44..ca07cec895 100644
          self._retry_at: dict[str, float] = {}  # key of a held result -> when the tick tries it again (``clock``)
          self._stop = threading.Event()
          self.running = False
-@@ -721,13 +724,34 @@ class ResultFollower:
+@@ -721,13 +724,37 @@ class ResultFollower:
                      self._activity[_key(rec)] = self.clock()
                      line = raw.decode("utf-8", "replace").strip()
                      if not line.startswith("data:"):
@@ -94,16 +94,19 @@ index f97695ec44..ca07cec895 100644
 +            if not latest or latest == rec.get("progress") or now - float(rec.get("progress_at") or 0) < _PROGRESS_EVERY \
 +                    or "result" in rec or self._stale(rec):
 +                return
++            # The tool may have marked the file from another process (``_deliver_locked``): its mark stays.
++            if (kept := _read(_record_path(self.pending_dir, rec))) is None:
++                return
 +            rec["progress"], rec["progress_at"] = latest, now
 +            try:
-+                self._write(rec)
++                self._write({**rec, **{k: kept[k] for k in ("caller_cancelled",) if k in kept}})
 +            except OSError as e:  # only the live view reads it: the stream goes on
 +                logger.debug("A2A: writing the progress of task %s failed: %s", rec["task_id"], e)
 +
      def _with_files(self, rec: dict, outcome: tuple[str, str], artifacts: list) -> tuple[str, str]:
          """A streamed outcome plus the result files its artifacts / final Task carried (D9)."""
          found = [a for src in artifacts if isinstance(src, dict) for a in (src.get("artifacts") or [src])]
-@@ -794,6 +818,7 @@ class ResultFollower:
+@@ -794,6 +821,7 @@ class ResultFollower:
              with self._lock:
                  self._followed.discard(key)
                  self._activity.pop(key, None)
@@ -111,7 +114,7 @@ index f97695ec44..ca07cec895 100644
  
      def _stayed_open(self, key: str, opened: float) -> bool:
          """The stream opened at ``opened`` received bytes and lasted ``max_backoff``: a peer that answers
-@@ -1378,6 +1403,20 @@ def _read(path: Path) -> Optional[dict]:
+@@ -1378,6 +1406,20 @@ def _read(path: Path) -> Optional[dict]:
      return None
  
  
@@ -133,7 +136,7 @@ index f97695ec44..ca07cec895 100644
      """The gateway session id of ``rec``'s caller when that is a local chat (Desktop, web, phone, CLI), else ""."""
      origin = rec.get("origin")
 diff --git a/tests/plugins/test_a2a_follower_upkeep.py b/tests/plugins/test_a2a_follower_upkeep.py
-index 7ae04bcf0c..436ca2e1f1 100644
+index 7ae04bcf0c..5bfcd48967 100644
 --- a/tests/plugins/test_a2a_follower_upkeep.py
 +++ b/tests/plugins/test_a2a_follower_upkeep.py
 @@ -1,12 +1,13 @@
@@ -151,7 +154,7 @@ index 7ae04bcf0c..436ca2e1f1 100644
  import threading
  import time
  
-@@ -122,6 +123,97 @@ def test_tick_polls_silent_records_concurrently_with_a_short_timeout(monkeypatch
+@@ -122,6 +123,116 @@ def test_tick_polls_silent_records_concurrently_with_a_short_timeout(monkeypatch
      assert not together.broken and timeouts == [10] * n
  
  
@@ -196,6 +199,25 @@ index 7ae04bcf0c..436ca2e1f1 100644
 +    assert "checking the disks" not in ctx.calls[0]["content"] and peer.reply in ctx.calls[0]["content"]
 +    wait_until(lambda: not fol._followed, what="the follow thread ended")
 +    assert fol._progress == {}
++
++
++def test_progress_keeps_a_cancel_mark_made_by_another_process(monkeypatch, peer):
++    """a2a_task_cancel in a process without the follower marks the file only; the canceled task is not injected."""
++    _config(monkeypatch, peer.url)
++    steps: queue.Queue = queue.Queue()
++    peer.on_stream = _progressing(steps, peer.task_id)
++    rec = _record(peer)
++    ctx = FakeCtx()
++    fol = _start(ctx, poll_interval=TICK)
++    fol.add(rec)
++    path = _pending(rec)
++    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "caller_cancelled": True}), encoding="utf-8")
++    steps.put("reading the logs")
++    wait_until(lambda: _kept(rec) == "reading the logs", what="the progress kept")
++    assert json.loads(path.read_text(encoding="utf-8"))["caller_cancelled"] is True
++    fol._deliver(fol._records[follower._key(rec)], protocol.STATE_CANCELED, "")
++    steps.put(None)
++    assert not ctx.calls and not path.exists()
 +
 +
 +def test_progress_that_cannot_be_written_does_not_end_the_stream(monkeypatch, peer):

@@ -16,7 +16,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent / "a2a_tasks.py"
 ROW_FIELDS = {"key", "start", "start_ts", "caller", "peer", "mode", "state", "duration_s", "request", "error",
               "task_id", "rpc_id", "context_id", "message_id", "resumed", "notes", "link", "sources", "problem", "question", "progress",
-              "session", "session_profile", "turn", "turn_limit"}
+              "session", "session_profile", "chat_delivers", "turn", "turn_limit"}
 SUMMARY_FIELDS = {"shown", "matching", "states", "problems", "questions", "unknown", "median_duration_s", "max_duration_s", "pairs",
                   "open", "homes_read", "skipped", "skipped_by_reason"}
 
@@ -200,6 +200,30 @@ class A2aTasksTest(unittest.TestCase):
         out = self.root.run().stdout
         self.assertIn("  question: Which disk?", out)
         self.assertIn("; problems 0; open questions 1; ", out)
+
+    def test_a_call_made_before_the_question_or_refused_answers_nothing(self):
+        t = self.now - 1000
+        self.root.audit("alpha", ev(t, "outbound", "beta", "rpc-l", "long job", "request", message_id="m-l", context_id="c"),
+                        ev(t + 20, "outbound", "beta", "rpc-e", "and?", "request", message_id="m-e", context_id="c"))
+        self.root.audit("beta", ev(t + 0.1, "inbound", "alpha", "task-l", "long job", "request", message_id="m-l", context_id="c"),
+                        ev(t + 20.1, "inbound", "alpha", "task-e", "and?", "request", message_id="m-e", context_id="c"),
+                        ev(t + 25, "outbound", "alpha", "task-e", "busy", "reply", context_id="c", state="TASK_STATE_COMPLETED"),
+                        ev(t + 300, "outbound", "alpha", "task-l", "Which disk?", "reply", context_id="c",
+                           state="TASK_STATE_INPUT_REQUIRED"))
+        question = lambda: {r["request"]: r["question"] for r in self.root.json()["rows"]}["long job"]
+        self.assertEqual(question(), "open")
+        self.ask(t + 400, 7, "c", state="TASK_STATE_REJECTED", text="context busy")
+        self.assertEqual(question(), "open")
+        self.ask(t + 500, 8, "c", state="TASK_STATE_COMPLETED")
+        self.assertEqual(question(), "answered")
+
+    def test_only_a_local_chat_delivers_a_waiting_result_when_opened(self):
+        for name, platform in (("l", "local"), ("t", "telegram")):
+            self.root.record("alpha", f"{name}.json", {
+                "peer": "far", "task_id": name, "created_at": self.now - 900, "refused_since": self.now - 800, "attempts": 20,
+                "origin": {"platform": platform, "chat_id": "c1"}, "result": {"state": "TASK_STATE_COMPLETED", "text": "ok"}})
+        self.assertEqual({r["task_id"]: (r["state"], r["chat_delivers"]) for r in self.root.json()["rows"]},
+                         {"l": ("undelivered", True), "t": ("undelivered", False)})
 
     def test_turn_and_chat_of_a_call(self):
         t = self.now - 500
