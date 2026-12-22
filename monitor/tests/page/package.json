@@ -2,8 +2,8 @@
   "name": "a2a-monitor-page-tests",
   "private": true,
   "type": "module",
-  "description": "Tests of desktop/plugin.js: node --test with a real React in jsdom. Nothing here is installed with the plugin.",
-  "scripts": { "test": "node --import ./load.mjs --test" },
+  "description": "Tests of desktop/plugin.js with a real React in jsdom, in one process with a memory limit. Nothing here is installed with the plugin.",
+  "scripts": { "test": "node --max-old-space-size=512 --import ./load.mjs page.test.mjs" },
   "devDependencies": {
     "@tanstack/react-query": "5.108.4",
     "jsdom": "29.1.1",

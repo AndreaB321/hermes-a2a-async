@@ -114,6 +114,8 @@ async function type(el, value) {
   })
 }
 const at = (view, agent) => view.$(`[data-agent="${agent}"]`).getAttribute('transform').match(/-?[\d.]+/g).map(Number)
+// Never hand an element to an assertion: when it fails, node prints the element with everything React hangs
+// on it, which grows about tenfold every two levels and once took 18 GB. Compare to a boolean first.
 const button = (view, text) => view.$$('button').find(b => b.textContent === text)
 
 beforeEach(() => { pageWidth = 1300; sdk.calls.length = 0; captured.length = 0 })
@@ -184,7 +186,7 @@ test('a question waits in amber and is not counted as a problem', async () => {
   assert.equal(view.$$('tr [data-variant="destructive"]').length, 0)
   await click(view.$('tr[data-key]'))
   const detail = view.$('[data-a2a="detail"]')
-  assert.equal(detail.querySelector('[data-a2a="problem"]'), null)
+  assert.ok(!detail.querySelector('[data-a2a="problem"]'))
   assert.match(detail.querySelector('[data-a2a="answer"]').textContent, /^QuestionWhich disk\?$/)
 })
 
@@ -210,7 +212,7 @@ test('a call without a known chat has no button for it', async () => {
   const rows = [row({ session: null })]
   const view = await open({ tasks: payload(rows), task: { ok: false, error: 'NotFound' } })
   await click(view.$('tr[data-key]'))
-  assert.equal(button(view, 'Open chat'), undefined)
+  assert.ok(!button(view, 'Open chat'))
   assert.match(view.$('[data-a2a="detail"]').textContent, /no longer on record/)
 })
 
@@ -246,8 +248,8 @@ test('the detail is beside the list on a wide page and over it on a narrower one
     if (layout === 'phone') assert.equal(detail.style.width, '100%')
     if (position) assert.equal(document.activeElement.textContent, 'Close')
     await key(window.document.body, 'Escape')
-    assert.equal(view.$('[data-a2a="detail"]'), null)
-    if (position) assert.equal(document.activeElement, opener)
+    assert.ok(!view.$('[data-a2a="detail"]'), layout + ': Escape closes the detail')
+    if (position) assert.ok(document.activeElement === opener, layout + ': the focus is back')
     await view.close()
     mounted = []
   }
@@ -257,7 +259,7 @@ test('a card on a phone holds the whole call', async () => {
   pageWidth = 400
   const view = await open({ tasks: payload([row({ request: 'check the disks', state: 'failed', problem: true, error: 'no route' })]) })
   assert.match(view.$('[data-a2a="cards"] li').textContent, /maya → homelab.*12\.0s.*failed.*check the disks.*no route/)
-  assert.equal(view.$('[data-a2a="table"]'), null)
+  assert.ok(!view.$('[data-a2a="table"]'))
 })
 
 // ── the agent map ────────────────────────────────────────────────────────────
@@ -302,7 +304,7 @@ test('an agent is dragged, stays there across polls and visits, and the drag doe
   assert.deepEqual(at(again, 'hassio'), there)
   await click(button(again, 'Reset layout'))
   assert.notDeepEqual(at(again, 'hassio'), there)
-  assert.deepEqual([storage.get('layout'), button(again, 'Reset layout')], [{}, undefined])
+  assert.deepEqual([storage.get('layout'), !!button(again, 'Reset layout')], [{}, false])
 })
 
 test('a press that hardly moves is a click: it filters by the agent, and again shows all', async () => {
@@ -369,7 +371,7 @@ test('the page names the version it has, and an unchanged answer keeps the calls
   await view.poll()
   assert.match(view.ctx.asked.at(-1), new RegExp('&known=' + data.version + '$'))
   assert.doesNotMatch(view.ctx.asked[0], /known/)
-  assert.deepEqual(view.$$('tr[data-key]'), lines)
+  assert.deepEqual(view.$$('tr[data-key]').map((line, i) => line === lines[i]), [true, true])
   assert.notEqual(view.$('h2').parentNode.textContent, clock)
   await click(view.$('[data-option="7d"]'))
   assert.doesNotMatch(view.ctx.asked.at(-1), /known/) // another window: what the page has is of no use
