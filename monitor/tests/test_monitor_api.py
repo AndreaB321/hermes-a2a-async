@@ -306,8 +306,8 @@ class MonitorApiTest(unittest.TestCase):
         self.assertEqual({k: items["question"][k] for k in ("caller", "peer", "text", "session", "session_profile")},
                          {"caller": "alpha", "peer": "beta", "text": "Which disk?", "session": "chat-q",
                           "session_profile": "alpha"})
-        self.assertEqual([items["undelivered"][k] for k in ("key", "session", "chat_delivers")],
-                         ["undelivered|alpha|t-held", "chat-r", True])
+        self.assertEqual([items["undelivered"][k] for k in ("key", "session", "delivery")],
+                         ["undelivered|alpha|t-held", "chat-r", "chat"])
 
     def test_an_answered_question_needs_nobody(self):
         self.question(900)

@@ -16,7 +16,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent / "a2a_tasks.py"
 ROW_FIELDS = {"key", "start", "start_ts", "caller", "peer", "mode", "state", "duration_s", "request", "error",
               "task_id", "rpc_id", "context_id", "message_id", "resumed", "notes", "link", "sources", "problem", "question", "progress",
-              "session", "session_profile", "chat_delivers", "turn", "turn_limit"}
+              "session", "session_profile", "delivery", "turn", "turn_limit"}
 SUMMARY_FIELDS = {"shown", "matching", "states", "problems", "questions", "unknown", "median_duration_s", "max_duration_s", "pairs",
                   "open", "homes_read", "skipped", "skipped_by_reason"}
 
@@ -217,13 +217,28 @@ class A2aTasksTest(unittest.TestCase):
         self.ask(t + 500, 8, "c", state="TASK_STATE_COMPLETED")
         self.assertEqual(question(), "answered")
 
-    def test_only_a_local_chat_delivers_a_waiting_result_when_opened(self):
-        for name, platform in (("l", "local"), ("t", "telegram")):
-            self.root.record("alpha", f"{name}.json", {
+    def test_a_question_of_a_peer_whose_log_is_elsewhere(self):
+        t = self.now - 1000
+        def call(at, n, end, state, text=""):
+            self.root.audit("alpha", ev(at, "outbound", "far", f"rpc-{n}", f"call {n}", "request", context_id="c"),
+                            ev(end, "outbound", "far", f"task-{n}", text, "outcome", rpc_id=f"rpc-{n}", state=state, context_id="c"))
+        question = lambda: {r["request"]: r["question"] for r in self.root.json()["rows"]}["call 1"]
+        call(t, 1, t + 300, "TASK_STATE_INPUT_REQUIRED", "Which disk?")
+        call(t + 20, 2, t + 25, "TASK_STATE_COMPLETED")  # before the question came
+        self.assertEqual(question(), "open")
+        call(t + 400, 3, t + 401, "error", "connection refused")
+        self.assertEqual(question(), "open")
+        call(t + 500, 4, t + 510, "TASK_STATE_COMPLETED")
+        self.assertEqual(question(), "answered")
+
+    def test_what_happens_next_to_a_result_not_delivered(self):
+        for name, platform, suffix in (("l", "local", ".json"), ("t", "telegram", ".json"), ("g", "local", ".json.failed")):
+            self.root.record("alpha", name + suffix, {
                 "peer": "far", "task_id": name, "created_at": self.now - 900, "refused_since": self.now - 800, "attempts": 20,
                 "origin": {"platform": platform, "chat_id": "c1"}, "result": {"state": "TASK_STATE_COMPLETED", "text": "ok"}})
-        self.assertEqual({r["task_id"]: (r["state"], r["chat_delivers"]) for r in self.root.json()["rows"]},
-                         {"l": ("undelivered", True), "t": ("undelivered", False)})
+        self.assertEqual({r["task_id"]: (r["state"], r["delivery"]) for r in self.root.json()["rows"]},
+                         {"l": ("undelivered", "chat"), "t": ("undelivered", "retry"),
+                          "g": ("undelivered", "given-up")})
 
     def test_turn_and_chat_of_a_call(self):
         t = self.now - 500

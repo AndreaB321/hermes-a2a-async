@@ -198,6 +198,7 @@ class Record:
     session: str = ""  # the calling chat, when it is a local one
     progress: str = ""  # the peer's latest status text while the task runs
     refused_since: Optional[float] = None
+    given_up: bool = False  # set aside: the gateway tries no more to deliver it
     served: Optional[Served] = None
     request: Optional[Request] = None
     link: list = field(default_factory=list)
@@ -481,6 +482,7 @@ def read_records(home: str, path: Path, data: Data) -> None:
             data.skipped["bad record"] += 1
             continue
         result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+        given_up = kind == "undelivered"
         if kind == "pending" and result and rec.get("refused_since"):  # held until its chat is opened again
             kind = "undelivered"
         text = result.get("text")
@@ -491,7 +493,7 @@ def read_records(home: str, path: Path, data: Data) -> None:
                                    delivered_at=_number(rec.get("delivered_at")),
                                    session=_str(origin, "chat_id") if origin.get("platform") == "local" else "",
                                    progress=_str(rec, "progress") if kind == "pending" and not result else "",
-                                   refused_since=_number(rec.get("refused_since"))))
+                                   refused_since=_number(rec.get("refused_since")), given_up=given_up))
 
 
 def load(root: Path, audit: Optional[Callable[[str, Path, Data], None]] = None) -> Data:
@@ -663,6 +665,8 @@ def _row(key: str, req: Optional[Request], s: Optional[Served], rec: Optional[Re
         end = s.reply_ts
     elif rec and rec.delivered_at is not None:
         end = rec.delivered_at
+    elif end is None and out and state in QUESTION_STATES:  # a peer whose log is elsewhere: the question came then
+        end = out.ts
     notes = [f"{short_state(st)}: {clean(text, 0 if full else 200)}"
              for _ts, st, text in sorted(data.chains.get(task_id, ()))
              if task_id and short_state(st) in ("failed", "canceled")]
@@ -691,8 +695,10 @@ def _row(key: str, req: Optional[Request], s: Optional[Served], rec: Optional[Re
         "progress": clean(rec.progress, 300) or None if rec else None,
         "session": clean((req.session if req else "") or (rec.session if rec else ""), 128) or None,
         "session_profile": clean((req or rec).home, 64) if req or rec else None,
-        # Opening that chat delivers the result: only a local chat asks for its waiting results.
-        "chat_delivers": bool(state == "undelivered" and rec and rec.session),
+        # What happens next to a result not delivered. "chat": opening its chat delivers it (only a local chat
+        # asks for its waiting results); "retry": the gateway tries again; "given-up": nothing more.
+        "delivery": None if state != "undelivered" or not rec else "given-up" if rec.given_up
+        else "chat" if rec.session else "retry",
         "turn": turn, "turn_limit": turn_limit,
         "task_id": clean(task_id, 128) or None,
         "rpc_id": (clean(req.rpc_id, 128) or None) if req else None,
@@ -744,11 +750,11 @@ def build_rows(data: Data, found: Optional[list] = None) -> list[dict]:
 
 def _mark_questions(rows: list[dict]) -> None:
     """Set ``question`` to "answered" on a question after which the same caller called the same peer again
-    in the same conversation. A call made before the question came, or one the peer refused, answers
-    nothing. ``rows``: every row, newest first."""
+    in the same conversation. A call made before the question came, or one that ended as a problem (the
+    peer may never have read it), answers nothing. ``rows``: every row, newest first."""
     latest: dict = {}  # conversation -> the start of its newest call
     for row in rows:
-        if row["context_id"] and row["state"] not in ("rejected", "refused"):
+        if row["context_id"] and not row["problem"]:
             latest.setdefault((row["caller"], row["peer"], row["context_id"]), row["start_ts"])
     for row in rows:
         asked = row["start_ts"] + (row["duration_s"] or 0)

@@ -142,7 +142,8 @@ test('the standing opening of a request becomes tags', () => {
   assert.deepEqual(s('Read-only. How much space?'), [null, true, 'How much space?'])
   assert.deepEqual(s('Read-only change nothing: list it'), [null, true, 'List it'])
   assert.deepEqual(s('Consent: none given yet, ask first'), [null, false, 'Consent: none given yet, ask first'])
-  assert.deepEqual(s('Consent: None yet'), [null, false, 'Consent: None yet'])
+  for (const text of ['Consent: None yet', 'Consent: NOT given yet', 'Consent: Awaiting Maya']) assert.deepEqual(s(text), [null, false, text])
+  assert.equal(s('Read-only, change nothing except the log level')[2], 'Change nothing except the log level')
   assert.deepEqual(s(null), [null, false, ''])
 })
 
@@ -432,10 +433,11 @@ test('in the app a waiting question is announced once, in a message that stays',
 })
 
 test('while away the system tells once, and what it may have dropped is told again in the app', async () => {
-  const { ctx, native, check } = await watch([item({ kind: 'undelivered', chat_delivers: true })], { away: true })
+  const { ctx, native, check } = await watch([item({ kind: 'undelivered', delivery: 'chat' })], { away: true })
   await check()
   assert.deepEqual([native.length, native[0].title, native[0].body, native[0].activate, sdk.calls.length], [1, 'A result from homelab was not delivered', 'Open the chat to receive it.', undefined, 0])
   assert.equal(ctx.storage_.has('seen'), false)
+  assert.equal((await watch([item({ kind: 'undelivered' })], { away: true, storage: ctx.storage_ })).native.length, 0) // another window
   document.hasFocus = () => true
   await check()
   await check()
@@ -450,6 +452,18 @@ test('a system notification that was clicked is not repeated', async () => {
   assert.deepEqual(sdk.calls, [['openSession', 'chat-1', { profile: 'default' }]])
 })
 
+test('two system notifications clicked one after the other are both settled', async () => {
+  const items = [item()]
+  const { native, check } = await watch(items, { away: true })
+  items.push(item({ key: 'b' }))
+  await check()
+  native.forEach(input => input.onActivate())
+  sdk.calls.length = 0
+  document.hasFocus = () => true
+  await check()
+  assert.deepEqual([native.length, sdk.calls], [2, []])
+})
+
 test('several at once are one notification, and one without a chat leads to the page', async () => {
   const { native } = await watch([item(), item({ key: 'b' })], { away: true })
   assert.deepEqual([native.length, native[0].title], [1, '2 A2A calls need you'])
@@ -459,12 +473,12 @@ test('several at once are one notification, and one without a chat leads to the 
   assert.deepEqual([sdk.calls[0], sdk.calls[2]], [['navigate', '/a2a'], ['navigate', '/a2a']])
 })
 
-test('a chat that does not fetch its results is not said to', async () => {
-  await watch([item({ kind: 'undelivered', chat_delivers: false })])
+test('what is said about a result not delivered is what will happen to it', async () => {
+  await watch([item({ kind: 'undelivered', delivery: 'retry' })])
   assert.equal(sdk.calls[0][1].message, 'The gateway keeps trying to deliver it.')
-  const rows = [row({ state: 'undelivered', problem: true, error: 'x', chat_delivers: false }), row({ state: 'undelivered', problem: true, error: 'x', chat_delivers: true })]
+  const rows = [row({ state: 'undelivered', problem: true, error: 'x', delivery: 'given-up' }), row({ state: 'undelivered', problem: true, error: 'x', delivery: 'chat' })]
   const view = await open({ tasks: payload(rows), task: { ok: false, error: 'NotFound' } })
-  for (const [r, said] of [[rows[0], /The gateway keeps trying/], [rows[1], /Opening the chat delivers/]]) {
+  for (const [r, said] of [[rows[0], /The gateway gave up delivering it/], [rows[1], /Open the chat to receive it/]]) {
     await click(view.$(`tr[data-key="${r.key}"]`))
     assert.match(view.$('[data-a2a="detail"]').textContent, said)
   }

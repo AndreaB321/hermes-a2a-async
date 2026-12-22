@@ -8,9 +8,9 @@ The plugin's tests, 46 files and 761 tests, all pass on the base commit (2026-12
 `python scripts/check`, the lint that hermes-agent's CI runs, passes on it (21 checks, no blocking finding).
 The three places that start a plain thread (`ask.py`, `follower.py`, the blocking fan-out in `tools.py`) run
 their target in a scope they were given, and each carries an allowance comment that says so.
-`bash scripts/test_a2a_override.sh` gives 104 checks, `python3 scripts/test_a2a_tasks.py` 40 tests,
+`bash scripts/test_a2a_override.sh` gives 104 checks, `python3 scripts/test_a2a_tasks.py` 41 tests,
 `bash scripts/test_a2a_weekly_check.sh` 9, `python -m pytest monitor/tests` 27 and `npm test` in
-`monitor/tests/page` 30, all passing. GitHub Actions runs these five on every pull request and every push to `main`, and a second job that checks `patches/`
+`monitor/tests/page` 31, all passing. GitHub Actions runs these five on every pull request and every push to `main`, and a second job that checks `patches/`
 against `plugin/a2a` and `tests/` (`scripts/check_patches_sync.sh`) and runs the plugin tests on `BASE_COMMIT`
 (`.github/workflows/tests.yml`).
 
