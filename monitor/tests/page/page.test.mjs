@@ -78,6 +78,8 @@ function makeCtx(answers, storage = new Map()) {
       return structuredClone(answer)
     },
     storage: { get: (key, initial) => (storage.has(key) ? structuredClone(storage.get(key)) : initial), set: (key, value) => void storage.set(key, structuredClone(value)), remove: key => void storage.delete(key) },
+    disposers: [],
+    onDispose(run) { this.disposers.push(run) },
     setInterval(run, ms) { this.timers.push([run, ms]) },
     setTimeout(run, ms) { this.timers.push([run, ms]) }
   }
@@ -491,12 +493,85 @@ test('a data service that cannot answer is not announced and is asked again', as
   assert.equal(ctx.asked.length, 2)
 })
 
+// ── the dot beside the sidebar entry ─────────────────────────────────────────
+const dotNow = () => document.documentElement.getAttribute('data-a2a-dot')
+async function dot(t, first = []) {
+  let answer = payload(first)
+  const ctx = makeCtx({ tasks: q => (answer instanceof Error || q.get('known') !== answer.version ? answer : { ok: true, unchanged: true, version: answer.version, generated_ts: answer.generated_ts }) })
+  const check = page.watchDot(ctx)
+  t.after(() => ctx.disposers.forEach(run => run()))
+  await check()
+  return { ctx, check, rows: async (rows, over) => { answer = rows instanceof Error ? rows : payload(rows, over); await check() } }
+}
+
+test('the dot is red while a call runs, then green or yellow by how it ended', async t => {
+  const old = row({ state: 'failed', problem: true })
+  const d = await dot(t, [old])
+  assert.equal(dotNow(), null) // what ended before the first look is not news
+  const call = over => row({ key: 'call', ...over })
+  await d.rows([old, call({ state: 'open' })])
+  assert.equal(dotNow(), 'running')
+  await d.rows([old, call()])
+  assert.equal(dotNow(), 'done')
+  await d.check() // an unchanged answer keeps it
+  assert.match(d.ctx.asked.at(-1), /known=v/)
+  assert.equal(dotNow(), 'done')
+  await d.rows([old, call({ state: 'undelivered', problem: true }), row({})])
+  assert.equal(dotNow(), 'problem') // a later success does not hide a failure
+  await d.rows([old, call({ state: 'undelivered', problem: true }), row({ state: 'open' })])
+  assert.equal(dotNow(), 'running')
+})
+
+test('a blocking call is running while it has no reply yet, and a problem when none came', async t => {
+  const d = await dot(t)
+  const call = row({ state: 'no-reply', problem: true, mode: 'blocking', duration_s: null, start_ts: NOW - 5 })
+  await d.rows([call])
+  assert.equal(dotNow(), 'running')
+  await d.rows([call], { generated_ts: NOW + 1000 })
+  assert.equal(dotNow(), 'problem')
+})
+
+test('a question and an unknown outcome are neither green nor yellow', async t => {
+  const d = await dot(t)
+  await d.rows([row({ state: 'input-required', question: 'open' }), row({ state: 'sent', start_ts: NOW - 5000 })])
+  assert.equal(dotNow(), null)
+})
+
+test('opening the A2A page settles the dot, and it stays off afterwards', async t => {
+  const d = await dot(t)
+  const ended = [row({ state: 'failed', problem: true })]
+  await d.rows(ended)
+  assert.equal(dotNow(), 'problem')
+  const view = await open({ tasks: payload(ended) })
+  await d.check()
+  assert.equal(dotNow(), null)
+  await view.close()
+  mounted = []
+  await d.check()
+  assert.equal(dotNow(), null)
+  await d.rows([...ended, row({})])
+  assert.equal(dotNow(), 'done')
+})
+
+test('without an answer there is no dot, and removing the plugin removes it', async t => {
+  const d = await dot(t)
+  await d.rows([row({ state: 'open' })])
+  await d.rows(new Error('offline'))
+  assert.equal(dotNow(), null)
+  await d.rows([row({ state: 'open' })])
+  assert.equal(dotNow(), 'running')
+  const styles = document.head.querySelectorAll('style').length
+  d.ctx.disposers.forEach(run => run())
+  assert.deepEqual([dotNow(), document.head.querySelectorAll('style').length], [null, styles - 1])
+})
+
 // ── the package ──────────────────────────────────────────────────────────────
 test('the plugin registers its page and its place in the sidebar', () => {
   const ctx = makeCtx({})
   let made
   ctx.registerMany = list => (made = list)
   page.default.register(ctx)
+  ctx.disposers.forEach(run => run())
   assert.deepEqual([page.default.id, made.map(c => [c.area, c.data.path])], ['a2a-monitor', [['routes', '/a2a'], ['sidebar-nav', '/a2a']]])
 })
 
