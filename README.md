@@ -56,6 +56,9 @@ now. The picture is the page with sample data.
 - **Summary**: calls, calls open now, problems, questions waiting for an answer and the usual (median) duration
   in the chosen window (1 hour, 24 hours, 7 days); refused files and calls with an unknown outcome when there
   are any.
+- **Dot beside the A2A entry** of the sidebar, visible from every page of the app: blinking red while a call
+  runs, steady green when the calls that ended since you last opened the A2A page went well, blinking yellow
+  when one of them went wrong. Opening the A2A page clears green and yellow.
 - **Agent map**: one circle per agent and one arrow per pair, labelled with its number of calls. An arrow is
   dashed and moving while a call on it is open, and red when its last call was a problem. Drag an agent, or use
   the arrow keys, to place it where you want; the places are kept on that device until "Reset layout". Clicking
@@ -458,7 +461,10 @@ The monitor is read-only: its data routes (`GET /api/plugins/a2a-monitor/tasks`,
 async records under the Hermes root (`$HERMES_ROOT`, else the root of `$HERMES_HOME`, else `~/.hermes`),
 write nothing and call no gateway. The page (`monitor/a2a-monitor/desktop/plugin.js`) adds an **A2A** entry to
 the sidebar of the Webapp and of the native Desktop app, and polls the calls every 2 seconds while it is
-on screen. For the notifications it asks `/attention` once a minute while the app is open. Install both on the Hermes host, restart the gateway (it mounts data routes only at start), then
+on screen. For the notifications it asks `/attention` once a minute while the app is open, and for the dot in
+the sidebar it asks `/tasks` every 3 seconds while the app is visible. The app has no API for a mark on a
+sidebar entry, so the dot is a style that finds the entry by the app's own attributes: an app update that
+renames them makes the dot disappear and nothing else. Install both on the Hermes host, restart the gateway (it mounts data routes only at start), then
 reload the app:
 
 ```bash

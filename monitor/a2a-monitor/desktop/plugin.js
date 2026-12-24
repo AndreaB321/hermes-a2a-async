@@ -17,6 +17,11 @@ const ROUTE = '/a2a'
 const POLL_MS = 2000
 const DETAIL_POLL_MS = 5000
 const ATTENTION_POLL_MS = 60000
+const DOT_POLL_MS = 3000
+const DOT_WINDOW = '24h'
+// A blocking call has no record of its own while it runs: its lines look like those of a call without a
+// reply. Until this many seconds after its start it counts as running.
+const BLOCKING_MAX_S = 900
 const LIMIT = 200
 const ALL = '__all__' // Radix Select refuses an empty-string item value
 const LIVE_STATES = new Set(['open', 'working', 'submitted'])
@@ -995,6 +1000,11 @@ const isWindow = v => WINDOWS.some(w => w[0] === v)
 
 export function A2AMonitorPage(props) {
   const ctx = props.ctx
+  useEffect(() => {
+    look.open += 1
+    look.pending = true
+    return () => void (look.open -= 1)
+  }, [])
   const [box, width] = useWidth(1200)
   const phone = width < PHONE_BELOW
   const beside = width >= SIDE_BY_SIDE_FROM
@@ -1175,6 +1185,86 @@ export function watchAttention(ctx) {
   return check
 }
 
+// ── the dot beside the sidebar entry ─────────────────────────────────────────
+// The app's sidebar entry takes only an icon and a label, so the dot is a style that follows an attribute of
+// the root element. First selector: the label in the classic sidebar. Second: the icon in the redesigned one,
+// where the app puts its own dots.
+const DOT_ATTR = 'data-a2a-dot'
+const DOT_CSS = `
+[${DOT_ATTR}] :is([data-tour="sidebar-nav-${PLUGIN_ID}:nav"], .portal-nav-row[aria-label="A2A"] .portal-nav-row-icon)::after { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--a2a-dot); }
+[${DOT_ATTR}] [data-tour="sidebar-nav-${PLUGIN_ID}:nav"]::after { margin-left: 6px; vertical-align: middle; }
+[${DOT_ATTR}] .portal-nav-row[aria-label="A2A"] .portal-nav-row-icon::after { position: absolute; top: -2px; right: -4px; }
+[${DOT_ATTR}="running"] { --a2a-dot: var(--ui-red); }
+[${DOT_ATTR}="problem"] { --a2a-dot: color-mix(in srgb, var(--ui-yellow) 40%, gold); }
+[${DOT_ATTR}="done"] { --a2a-dot: var(--ui-green); }
+@media (prefers-reduced-motion: no-preference) {
+  [${DOT_ATTR}="running"] [data-tour="sidebar-nav-${PLUGIN_ID}:nav"]::after, [${DOT_ATTR}="problem"] [data-tour="sidebar-nav-${PLUGIN_ID}:nav"]::after,
+  [${DOT_ATTR}="running"] .portal-nav-row[aria-label="A2A"] .portal-nav-row-icon::after, [${DOT_ATTR}="problem"] .portal-nav-row[aria-label="A2A"] .portal-nav-row-icon::after { animation: a2a-blink 0.6s ease-in-out infinite alternate; }
+}
+@keyframes a2a-blink { to { opacity: 0.15; } }
+`
+// Whether the A2A page is on screen, or was opened since the last poll: what it lists has then been seen.
+const look = { open: 0, pending: false }
+
+function isRunning(row, now) {
+  if (row.state === 'open') return true
+  return ['sent', 'no-reply', 'working', 'submitted'].includes(row.state) && now - row.start_ts < BLOCKING_MAX_S
+}
+
+/** "running" while any call runs; else, of the calls that ended since the A2A page was last on screen,
+ *  "problem" when one went wrong and "done" when all went well; else null. `ended`: every call that ended,
+ *  with how it ended, so a result that turns out undeliverable later is news again. */
+export function dotState(rows, now, seen) {
+  const settled = rows.filter(r => !isRunning(r, now) && (r.problem || DONE_STATES.has(r.state)))
+  const id = r => (r.problem ? 'problem|' : 'done|') + r.key
+  const fresh = seen ? settled.filter(r => !seen.includes(id(r))) : []
+  const state = rows.some(r => isRunning(r, now)) ? 'running' : fresh.some(r => r.problem) ? 'problem' : fresh.length ? 'done' : null
+  return { state, ended: settled.map(id) }
+}
+
+export function watchDot(ctx) {
+  const root = document.documentElement
+  const style = document.createElement('style')
+  style.textContent = DOT_CSS
+  document.head.appendChild(style)
+  let gone = false
+  const show = state => {
+    if (gone || !state) root.removeAttribute(DOT_ATTR)
+    else if (root.getAttribute(DOT_ATTR) !== state) root.setAttribute(DOT_ATTR, state)
+  }
+  ctx.onDispose(() => {
+    gone = true
+    style.remove()
+    show(null)
+  })
+  let asking = false
+  let held = null
+  const check = () => {
+    if (asking || document.visibilityState === 'hidden') return Promise.resolve()
+    asking = true
+    return getJSON(ctx, '/tasks?since=' + DOT_WINDOW + '&limit=' + LIMIT + '&problems=0' + (held ? '&known=' + encodeURIComponent(held.version) : ''))
+      .then(got => {
+        if (!got.unchanged) held = { version: got.version, rows: got.rows }
+        const kept = ctx.storage.get('dotSeen', null)
+        const seen = Array.isArray(kept) ? kept : null
+        const { state, ended } = dotState(held.rows, got.generated_ts, seen)
+        // The first time ever, what already ended is not news.
+        if (!seen || look.open || look.pending) {
+          look.pending = false
+          if (!seen || ended.join() !== seen.join()) ctx.storage.set('dotSeen', ended)
+          show(state === 'running' ? state : null)
+        } else show(state)
+      })
+      .catch(() => {
+        held = null
+        show(null) // what the calls do is not known: no dot
+      })
+      .finally(() => (asking = false))
+  }
+  ctx.setInterval(check, DOT_POLL_MS)
+  return check
+}
+
 export default {
   id: PLUGIN_ID, // must match the package and backend namespace: ctx.rest('/tasks') -> /api/plugins/a2a-monitor/tasks
   name: 'A2A monitor',
@@ -1184,5 +1274,6 @@ export default {
       { id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: ROUTE, label: 'A2A', codicon: 'pulse' } }
     ])
     watchAttention(ctx)
+    watchDot(ctx)
   }
 }
