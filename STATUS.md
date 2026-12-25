@@ -210,7 +210,8 @@ with `a2a_task_get` still comes again in the group's combined message.
 - The same rule belongs in the caller's `SOUL.md` (README, "Instructions for the calling agent").
 - Live, after the restart, two orchestrator profiles with both changes: each closed the turn with one line (139 and
   111 characters) although the question asked for an opinion. A follow-up question during the wait got "I do not know
-  yet". Each gave one full answer, after the result. One run each.
+  yet". One of the two then gave one full answer after the result; the other run was cancelled before its result, so
+  its final answer was not observed. One run each.
 
 ## Known limits
 
