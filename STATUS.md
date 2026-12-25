@@ -208,6 +208,9 @@ with `a2a_task_get` still comes again in the group's combined message.
 - The reply to an accepted async call ended with "carry on with other work", and callers answered the user before the
   result. The reply now asks for one short line and no provisional answer, hypothesis or summary of the request.
 - The same rule belongs in the caller's `SOUL.md` (README, "Instructions for the calling agent").
+- Live, after the restart, two orchestrator profiles with both changes: each closed the turn with one line (139 and
+  111 characters) although the question asked for an opinion. A follow-up question during the wait got "I do not know
+  yet". Each gave one full answer, after the result. One run each.
 
 ## Known limits
 
