@@ -331,6 +331,7 @@ def test_async_peer_with_follower_returns_task_id_fast(monkeypatch, peer):
     out = _call({})
     assert time.monotonic() - t0 < 1.0
     assert "Task task-1 accepted" in out and "[A2A result] peer=peer task=task-1" in out
+    assert "You do not have the answer yet" in out and "Do not give a provisional answer" in out
     assert peer.sends[-1]["configuration"] == {"returnImmediately": True}
     rec = json.loads(_pending(_called(peer)).read_text())
     assert rec["session_key"] == SESSION_KEY and rec["rpc_url"] == peer.url.rstrip("/")

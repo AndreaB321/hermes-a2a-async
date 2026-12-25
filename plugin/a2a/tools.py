@@ -440,6 +440,15 @@ def a2a_call(args: dict, **_: Any) -> str:
     return out
 
 
+# Ends the reply to an accepted async call. Without it a caller fills the wait with a provisional answer, which
+# the result then repeats or contradicts.
+_AWAIT_RESULT = (
+    "Do not poll or call again for it. You do not have the answer yet: finish any work that does not depend on it, "
+    "then end the turn with one short line saying whom you asked and that you will answer when the result arrives. "
+    "Do not give a provisional answer, a guess, a hypothesis or a summary of the request, also if the user asks about "
+    "it before the result arrives. Add only what the user must act on now.")
+
+
 def _follow_reply(fol: Any, caller: dict, agent: str, peer: dict, sent: tuple) -> tuple[str, str]:
     """(tool text, refusal) of an async call's reply: the answer given at once, or its task followed;
     the refusal (``UNUSABLE_TASK_ID``, ``REUSED_TASK_ID``, ``UNREADABLE_STATUS``, ``RECORD_NOT_WRITTEN``)
@@ -476,8 +485,7 @@ def _follow_reply(fol: Any, caller: dict, agent: str, peer: dict, sent: tuple) -
                 f"unaffected."), _follower.REUSED_TASK_ID
     return (f"[{agent} · context {security.safe_label(reply_ctx)} · {_follower.short_state(state)}]\n"
             f"Task {shown_task} accepted; the peer is working on it asynchronously. Its result will arrive later "
-            f"as a new message starting with '[A2A result] peer={agent} task={shown_task}'. Do not poll or call "
-            f"again for it; carry on with other work."), ""
+            f"as a new message starting with '[A2A result] peer={agent} task={shown_task}'. {_AWAIT_RESULT}"), ""
 
 
 def _not_followable(agent: str, shown_task: str, why: str) -> str:
@@ -1065,7 +1073,7 @@ def _start_fanout(fol: Any, caller: dict, group: dict, matches: list[tuple[str, 
     return "\n".join([f"Fan-out '{group['capability']}' (mode {group['mode']}) sent asynchronously to "
                       f"{len(matches)} peer(s) as group {gid}:", *_fanout_lines(group, lines),
                       f"The combined result of all of them will arrive later as ONE new message starting with "
-                      f"'[A2A result] group={gid}'. Do not poll or call again for it; carry on with other work."])
+                      f"'[A2A result] group={gid}'. {_AWAIT_RESULT}"])
 
 
 def _fanout_members(sent: list[tuple[str, Any]], matches: list[tuple[str, dict]],
