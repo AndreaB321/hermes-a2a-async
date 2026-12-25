@@ -1187,19 +1187,21 @@ export function watchAttention(ctx) {
 
 // ── the dot beside the sidebar entry ─────────────────────────────────────────
 // The app's sidebar entry takes only an icon and a label, so the dot is a style that follows an attribute of
-// the root element. First selector: the label in the classic sidebar. Second: the icon in the redesigned one,
-// where the app puts its own dots.
+// the root element. It sits to the right of the label, in the classic sidebar and in the redesigned one. The
+// redesigned one hides its labels when folded: there the dot goes on the corner of the icon.
 const DOT_ATTR = 'data-a2a-dot'
+const DOT_ROW = '.portal-nav-row[aria-label="A2A"]'
+const DOT_LABEL = `:is([data-tour="sidebar-nav-${PLUGIN_ID}:nav"], [data-expanded="true"] ${DOT_ROW} .portal-nav-row-label)::after`
+const DOT_ICON = `[data-slot="global-nav"]:not([data-expanded="true"]) ${DOT_ROW} .portal-nav-row-icon::after`
 const DOT_CSS = `
-[${DOT_ATTR}] :is([data-tour="sidebar-nav-${PLUGIN_ID}:nav"], .portal-nav-row[aria-label="A2A"] .portal-nav-row-icon)::after { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--a2a-dot); }
-[${DOT_ATTR}] [data-tour="sidebar-nav-${PLUGIN_ID}:nav"]::after { margin-left: 6px; vertical-align: middle; }
-[${DOT_ATTR}] .portal-nav-row[aria-label="A2A"] .portal-nav-row-icon::after { position: absolute; top: -2px; right: -4px; }
+[${DOT_ATTR}] ${DOT_LABEL}, [${DOT_ATTR}] ${DOT_ICON} { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--a2a-dot); }
+[${DOT_ATTR}] ${DOT_LABEL} { margin-left: 6px; vertical-align: middle; }
+[${DOT_ATTR}] ${DOT_ICON} { position: absolute; top: -2px; right: -4px; }
 [${DOT_ATTR}="running"] { --a2a-dot: var(--ui-red); }
 [${DOT_ATTR}="problem"] { --a2a-dot: color-mix(in srgb, var(--ui-yellow) 40%, gold); }
 [${DOT_ATTR}="done"] { --a2a-dot: var(--ui-green); }
 @media (prefers-reduced-motion: no-preference) {
-  [${DOT_ATTR}="running"] [data-tour="sidebar-nav-${PLUGIN_ID}:nav"]::after, [${DOT_ATTR}="problem"] [data-tour="sidebar-nav-${PLUGIN_ID}:nav"]::after,
-  [${DOT_ATTR}="running"] .portal-nav-row[aria-label="A2A"] .portal-nav-row-icon::after, [${DOT_ATTR}="problem"] .portal-nav-row[aria-label="A2A"] .portal-nav-row-icon::after { animation: a2a-blink 0.6s ease-in-out infinite alternate; }
+  :is([${DOT_ATTR}="running"], [${DOT_ATTR}="problem"]) ${DOT_LABEL}, :is([${DOT_ATTR}="running"], [${DOT_ATTR}="problem"]) ${DOT_ICON} { animation: a2a-blink 0.6s ease-in-out infinite alternate; }
 }
 @keyframes a2a-blink { to { opacity: 0.15; } }
 `

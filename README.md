@@ -56,9 +56,10 @@ now. The picture is the page with sample data.
 - **Summary**: calls, calls open now, problems, questions waiting for an answer and the usual (median) duration
   in the chosen window (1 hour, 24 hours, 7 days); refused files and calls with an unknown outcome when there
   are any.
-- **Dot beside the A2A entry** of the sidebar, visible from every page of the app: blinking red while a call
-  runs, steady green when the calls that ended since you last opened the A2A page went well, blinking yellow
-  when one of them went wrong. Opening the A2A page clears green and yellow.
+- **Dot to the right of the A2A entry** of the sidebar (on its icon when the sidebar is folded), visible from
+  every page of the app: blinking red while a call runs, steady green when the calls that ended since you last
+  opened the A2A page went well, blinking yellow when one of them went wrong. Opening the A2A page clears green
+  and yellow.
 - **Agent map**: one circle per agent and one arrow per pair, labelled with its number of calls. An arrow is
   dashed and moving while a call on it is open, and red when its last call was a problem. Drag an agent, or use
   the arrow keys, to place it where you want; the places are kept on that device until "Reset layout". Clicking
