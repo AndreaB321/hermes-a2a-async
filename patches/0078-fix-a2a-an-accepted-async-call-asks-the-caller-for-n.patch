@@ -1,0 +1,84 @@
+From 83bfe7e4d52c345c8a0db6aac0b892b85981ec63 Mon Sep 17 00:00:00 2001
+From: AndreaB321 <48698293+AndreaB321@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 06:53:04 +0000
+Subject: [PATCH] fix(a2a): an accepted async call asks the caller for no
+ provisional answer
+
+The reply to an accepted async call ended with "carry on with other work". Callers filled the wait with a
+provisional answer, which the result then repeated or contradicted. It now says that the answer is not there
+yet, and asks for one short line and the end of the turn once independent work is done. The same text ends the
+reply of an async fan-out.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ plugins/platforms/a2a/tools.py              | 14 +++++++++++---
+ tests/plugins/test_a2a_async_client.py      |  1 +
+ tests/plugins/test_a2a_orchestrate_async.py |  1 +
+ 3 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 9f3439c9b0..ae5f11a2b2 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -440,6 +440,15 @@ def a2a_call(args: dict, **_: Any) -> str:
+     return out
+ 
+ 
++# Ends the reply to an accepted async call. Without it a caller fills the wait with a provisional answer, which
++# the result then repeats or contradicts.
++_AWAIT_RESULT = (
++    "Do not poll or call again for it. You do not have the answer yet: finish any work that does not depend on it, "
++    "then end the turn with one short line saying whom you asked and that you will answer when the result arrives. "
++    "Do not give a provisional answer, a guess, a hypothesis or a summary of the request, also if the user asks about "
++    "it before the result arrives. Add only what the user must act on now.")
++
++
+ def _follow_reply(fol: Any, caller: dict, agent: str, peer: dict, sent: tuple) -> tuple[str, str]:
+     """(tool text, refusal) of an async call's reply: the answer given at once, or its task followed;
+     the refusal (``UNUSABLE_TASK_ID``, ``REUSED_TASK_ID``, ``UNREADABLE_STATUS``, ``RECORD_NOT_WRITTEN``)
+@@ -476,8 +485,7 @@ def _follow_reply(fol: Any, caller: dict, agent: str, peer: dict, sent: tuple) -
+                 f"unaffected."), _follower.REUSED_TASK_ID
+     return (f"[{agent} · context {security.safe_label(reply_ctx)} · {_follower.short_state(state)}]\n"
+             f"Task {shown_task} accepted; the peer is working on it asynchronously. Its result will arrive later "
+-            f"as a new message starting with '[A2A result] peer={agent} task={shown_task}'. Do not poll or call "
+-            f"again for it; carry on with other work."), ""
++            f"as a new message starting with '[A2A result] peer={agent} task={shown_task}'. {_AWAIT_RESULT}"), ""
+ 
+ 
+ def _not_followable(agent: str, shown_task: str, why: str) -> str:
+@@ -1065,7 +1073,7 @@ def _start_fanout(fol: Any, caller: dict, group: dict, matches: list[tuple[str,
+     return "\n".join([f"Fan-out '{group['capability']}' (mode {group['mode']}) sent asynchronously to "
+                       f"{len(matches)} peer(s) as group {gid}:", *_fanout_lines(group, lines),
+                       f"The combined result of all of them will arrive later as ONE new message starting with "
+-                      f"'[A2A result] group={gid}'. Do not poll or call again for it; carry on with other work."])
++                      f"'[A2A result] group={gid}'. {_AWAIT_RESULT}"])
+ 
+ 
+ def _fanout_members(sent: list[tuple[str, Any]], matches: list[tuple[str, dict]],
+diff --git a/tests/plugins/test_a2a_async_client.py b/tests/plugins/test_a2a_async_client.py
+index 6853b748b8..4a84868b51 100644
+--- a/tests/plugins/test_a2a_async_client.py
++++ b/tests/plugins/test_a2a_async_client.py
+@@ -331,6 +331,7 @@ def test_async_peer_with_follower_returns_task_id_fast(monkeypatch, peer):
+     out = _call({})
+     assert time.monotonic() - t0 < 1.0
+     assert "Task task-1 accepted" in out and "[A2A result] peer=peer task=task-1" in out
++    assert "You do not have the answer yet" in out and "Do not give a provisional answer" in out
+     assert peer.sends[-1]["configuration"] == {"returnImmediately": True}
+     rec = json.loads(_pending(_called(peer)).read_text())
+     assert rec["session_key"] == SESSION_KEY and rec["rpc_url"] == peer.url.rstrip("/")
+diff --git a/tests/plugins/test_a2a_orchestrate_async.py b/tests/plugins/test_a2a_orchestrate_async.py
+index 01a7f5c6da..7515ed56a6 100644
+--- a/tests/plugins/test_a2a_orchestrate_async.py
++++ b/tests/plugins/test_a2a_orchestrate_async.py
+@@ -168,6 +168,7 @@ def test_async_fanout_returns_task_ids_and_group_at_once(monkeypatch, peers):
+     gid = _files()[0]["group"]["id"]
+     assert f"as group {gid}:" in out and "  - a: task task-a accepted (working)" in out
+     assert "  - b: task task-b accepted (working)" in out and f"ONE new message starting with '[A2A result] group={gid}'" in out
++    assert "You do not have the answer yet" in out and "Do not give a provisional answer" in out
+     assert a.sends[-1]["configuration"] == {"returnImmediately": True} == b.sends[-1]["configuration"]
+     recs = sorted(_files(), key=lambda r: r["peer"])
+     assert [r["peer"] for r in recs] == ["a", "b"] and all(r["group"]["id"] == gid for r in recs)
+-- 
+2.47.3
+

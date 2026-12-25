@@ -329,13 +329,16 @@ a2a_agents:
 
 The tools describe the mechanism themselves: the description of `a2a_call` says that an async call returns a
 task id at once, the reply to the call says that the result will arrive as a message starting with
-`[A2A result]`, and that message says it was written by another agent. The mode comes from the peer's `async`
+`[A2A result]` and asks for no provisional answer before it, and that message says it was written by another agent. The mode comes from the peer's `async`
 setting, so the agent does not choose it.
 
 What the tools cannot know belongs in the agent's instruction file (`SOUL.md`):
 
 - After an async call, tell the user in one line that the request is in progress and end the turn. Report the
   result when the `[A2A result]` message arrives. Do not send the task again and do not poll.
+- No provisional answer, hypothesis or list of what was asked before the result: the user would get two answers
+  that can contradict each other. State this as an exception if the file also has a rule that asks for complete
+  final messages, because that rule otherwise wins.
 - Pass `wait=true` when the next step needs the answer within the same turn, or when the user is waiting for a
   short confirmation.
 - One task at a time per conversation with each peer.

@@ -4,7 +4,7 @@ Built on hermes-agent `722ffa4bc4` (2026-12-21). Installed as an override in eve
 
 ## Unit tests
 
-The plugin's tests, 46 files and 761 tests, all pass on the base commit (2026-12-22). The series is 77 patches.
+The plugin's tests, 46 files and 761 tests, all pass on the base commit (2026-12-22). The series is 78 patches.
 `python scripts/check`, the lint that hermes-agent's CI runs, passes on it (21 checks, no blocking finding).
 The three places that start a plain thread (`ask.py`, `follower.py`, the blocking fan-out in `tools.py`) run
 their target in a scope they were given, and each carries an allowance comment that says so.
@@ -202,6 +202,12 @@ fixed; the second passed with three low-severity items, two fixed and one listed
 
 One independent review: one high and two medium findings, four low; all fixed. A fan-out member's text read
 with `a2a_task_get` still comes again in the group's combined message.
+
+## No provisional answers (2026-12-25)
+
+- The reply to an accepted async call ended with "carry on with other work", and callers answered the user before the
+  result. The reply now asks for one short line and no provisional answer, hypothesis or summary of the request.
+- The same rule belongs in the caller's `SOUL.md` (README, "Instructions for the calling agent").
 
 ## Known limits
 

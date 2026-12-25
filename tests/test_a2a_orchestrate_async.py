@@ -168,6 +168,7 @@ def test_async_fanout_returns_task_ids_and_group_at_once(monkeypatch, peers):
     gid = _files()[0]["group"]["id"]
     assert f"as group {gid}:" in out and "  - a: task task-a accepted (working)" in out
     assert "  - b: task task-b accepted (working)" in out and f"ONE new message starting with '[A2A result] group={gid}'" in out
+    assert "You do not have the answer yet" in out and "Do not give a provisional answer" in out
     assert a.sends[-1]["configuration"] == {"returnImmediately": True} == b.sends[-1]["configuration"]
     recs = sorted(_files(), key=lambda r: r["peer"])
     assert [r["peer"] for r in recs] == ["a", "b"] and all(r["group"]["id"] == gid for r in recs)
